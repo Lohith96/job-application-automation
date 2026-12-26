@@ -22,6 +22,7 @@ from .db import (
     get_job,
     init_db,
     list_jobs,
+    remember_search_order,
     seen_job_ids,
     update_job,
     upsert_job,
@@ -238,6 +239,7 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
         raise HTTPException(502, str(exc)) from exc
 
     page1_ids = [c.job_id for c in cards]
+    ranks = {job_id: index for index, job_id in enumerate(page1_ids, start=1)}
     new_cards = [c for c in cards if c.job_id not in skip]
     stored = []
     errors = []
@@ -262,6 +264,7 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
                 "location": card.location,
                 "jd_snapshot": jd,
                 "time_filter": time_filter,
+                "search_rank": ranks.get(card.job_id, 0),
                 "status": "new",
                 **evaluation,
             }
@@ -274,6 +277,7 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
             part for part in (card.role, card.company, card.location) if part
         )
         stored.append(store_card(card, jd))
+    remember_search_order(page1_ids)
 
     details_pending = bool(body.fetch_details and new_cards)
     if details_pending:
