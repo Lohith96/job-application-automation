@@ -94,6 +94,14 @@ export default function App() {
   }, [selectedId, jobs]);
 
   useEffect(() => {
+    if (!busy.startsWith("Fetching")) return;
+    const timer = setInterval(() => {
+      api.linkedinStatus().then(setLinkedin).catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [busy]);
+
+  useEffect(() => {
     if (applyState?.status && !["applied", "error", "idle", "stopped"].includes(applyState.status)) {
       const timer = setInterval(() => {
         api.applyStatus().then(setApplyState).catch(() => {});
@@ -184,7 +192,8 @@ export default function App() {
                 {" "}
                 {linkedin.signed_in ? "Signed in." : "Sign in when asked, then resume."}
                 <div className="muted">{linkedin.message}</div>
-                <div className="muted">The LinkedIn login window opens on the computer running this app.</div>
+                {linkedin.page_url && <div className="muted">LinkedIn window: {linkedin.page_url}</div>}
+                <div className="muted">After sign-in, click Fetch Page 1. The LinkedIn window should leave the feed and open the job search.</div>
               </div>
               <div className="row">
                 <button
@@ -274,7 +283,7 @@ export default function App() {
               {visibleJobs.length > 0 && !linkedin.signed_in && (
                 <p className="muted">These cards are from an earlier public/guest fetch. Sign in and fetch again to load your LinkedIn results.</p>
               )}
-              {jobs.length === 0 && <p className="muted">No jobs stored yet. Sign in to LinkedIn, then Fetch Page 1.</p>}
+              {jobs.length === 0 && <p className="muted">No jobs stored yet. Sign in to LinkedIn, then click Fetch Page 1. The LinkedIn window should open the job search, not stay on the feed.</p>}
               {jobs.length > 0 && visibleJobs.length === 0 && (
                 <p className="muted">
                   {jobs.length} jobs were fetched, but every one is filtered. Check Show filtered postings to review them.

@@ -295,6 +295,7 @@ class LinkedInSession:
             "signed_in": False,
             "message": "LinkedIn is not signed in yet.",
             "login_required": True,
+            "page_url": "",
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -336,9 +337,44 @@ class LinkedInSession:
         path.mkdir(parents=True, exist_ok=True)
         return str(path)
 
+    def _page_is_open(self) -> bool:
+        try:
+            return bool(self._context and self._page and not self._page.is_closed())
+        except Exception:
+            return False
+
+    def _reset_browser(self) -> None:
+        try:
+            if self._context:
+                self._context.close()
+        except Exception:
+            pass
+        try:
+            if self._playwright:
+                self._playwright.stop()
+        except Exception:
+            pass
+        self._context = None
+        self._playwright = None
+        self._page = None
+
     def _launch(self) -> Page:
-        if self._page and self._context:
-            return self._page
+        if self._page_is_open():
+            pages = []
+            try:
+                pages = [page for page in self._context.pages if not page.is_closed()]
+            except Exception:
+                pages = []
+            if pages:
+                linkedin_pages = [page for page in pages if "linkedin.com" in (page.url or "")]
+                self._page = (linkedin_pages or pages)[-1]
+                try:
+                    self._page.bring_to_front()
+                except Exception:
+                    pass
+                self._set(page_url=self._page.url)
+                return self._page
+        self._reset_browser()
         headed = os.environ.get("LINKEDIN_HEADLESS", "").lower() not in {"1", "true", "yes"}
         self._playwright = sync_playwright().start()
         self._context = self._playwright.chromium.launch_persistent_context(
@@ -348,6 +384,11 @@ class LinkedInSession:
             args=["--disable-blink-features=AutomationControlled"],
         )
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+        try:
+            self._page.bring_to_front()
+        except Exception:
+            pass
+        self._set(page_url=self._page.url)
         return self._page
 
     def _cookies_signed_in(self) -> bool:
@@ -433,10 +474,15 @@ class LinkedInSession:
             page = self._launch()
             page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1500)
+            self._set(page_url=page.url)
             if not self._refresh_signed_in_flag(page):
                 self._set(
                     status="waiting_for_login",
                     message="LinkedIn is still asking for sign-in, 2FA, or CAPTCHA. Finish that in the browser, then Resume again.",
+                )
+            else:
+                self._set(
+                    message="Signed in. Click Fetch Page 1. The LinkedIn window will leave the feed and open the job search.",
                 )
             return self.snapshot()
 
@@ -471,6 +517,11 @@ class LinkedInSession:
         def work() -> list[JobCard]:
             page = self._launch()
             url = signed_in_search_url(keywords, location, time_filter, job_type)
+            self._set(
+                status="searching",
+                message="Opening the LinkedIn job search in the browser window.",
+                page_url=page.url,
+            )
             responses = []
 
             def on_response(response) -> None:
@@ -487,6 +538,7 @@ class LinkedInSession:
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2000)
+                self._set(page_url=page.url, message=f"LinkedIn window opened {page.url}")
                 if not self._refresh_signed_in_flag(page):
                     self._set(
                         status="waiting_for_login",
@@ -494,6 +546,11 @@ class LinkedInSession:
                     )
                     raise LinkedInLoginRequired(
                         "Sign in to LinkedIn in the browser window, then click Resume and fetch again."
+                    )
+                if "/jobs/" not in page.url:
+                    raise LinkedInError(
+                        "LinkedIn did not open the job search. The browser window is on "
+                        + page.url
                     )
                 self._wait_for_results(page)
                 self._scroll_results(page)
