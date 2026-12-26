@@ -392,7 +392,7 @@ export default function App() {
                     const result = await api.approveJd(selectedId);
                     if (result.mode === "paste") {
                       setPastePrompt(result.prompt);
-                      setNotice("Copy the prompt into your AI chat, then paste the JSON back.");
+                      setNotice("Copy the prompt into your AI chat, then paste the JSON back. If ChatGPT turns the prompt into Pasted text.txt, send: Follow the instructions in the attached text. Return only the JSON object.");
                     } else {
                       setPastePrompt("");
                       setNotice(`Tailored resume is ${result.result.pages} page.`);
@@ -469,6 +469,20 @@ export default function App() {
                   onClick={() => navigator.clipboard.writeText(pastePrompt)}
                 >
                   Copy prompt
+                </button>
+                <p className="muted">
+                  If ChatGPT turns the prompt into Pasted text.txt, send this with the attachment:
+                  Follow the instructions in the attached text. Return only the JSON object.
+                </p>
+                <button
+                  className="btn secondary"
+                  onClick={() =>
+                    navigator.clipboard.writeText(
+                      "Follow the instructions in the attached text. Return only the JSON object."
+                    )
+                  }
+                >
+                  Copy ChatGPT instruction
                 </button>
                 <textarea
                   placeholder='Paste JSON: {"summary":"...","bullets":[...],"skills":[...]}'

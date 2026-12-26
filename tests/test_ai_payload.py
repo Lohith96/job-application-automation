@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import json
 
-from backend.ai.adapter import PROVIDERS, available_providers, get_adapter
+from backend.ai.adapter import (
+    CHATGPT_ATTACHMENT_INSTRUCTION,
+    PROVIDERS,
+    _chatgpt_prompt_became_attachment,
+    available_providers,
+    get_adapter,
+)
 from backend.ai.payload import (
     FORBIDDEN_MARKERS,
     build_prompt,
@@ -56,6 +62,17 @@ def test_all_required_providers_are_registered():
     }
     assert required <= ids
     assert set(PROVIDERS) >= required
+
+
+def test_chatgpt_attachment_prompt_asks_for_json_only():
+    assert "attached text" in CHATGPT_ATTACHMENT_INSTRUCTION
+    assert "JSON" in CHATGPT_ATTACHMENT_INSTRUCTION
+
+    class Page:
+        def inner_text(self, _selector):
+            return "Pasted text.txt Document\nWhat would you like me to do with the attached text?"
+
+    assert _chatgpt_prompt_became_attachment(Page())
 
 
 def test_mock_adapter_returns_slot_json(fixture_resume):

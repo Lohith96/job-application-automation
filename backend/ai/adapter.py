@@ -14,6 +14,10 @@ from ..paths import DATA_DIR
 from ..settings_store import load_config
 from .payload import SYSTEM_PROMPT, build_prompt, extract_json_object
 
+CHATGPT_ATTACHMENT_INSTRUCTION = (
+    "Follow the instructions in the attached text. Return only the JSON object, with no markdown."
+)
+
 PROVIDERS = [
     "paste",
     "mock",
@@ -366,18 +370,26 @@ class AIAdapter:
                     "provider login window, sign in, then retry."
                 )
             filled = False
+            composer = None
             for sel in spec["inputs"]:
                 loc = page.locator(sel).first
                 if loc.count():
                     loc.click()
                     loc.fill(prompt[:12000])
                     filled = True
+                    composer = loc
                     break
-            if not filled:
+            if not filled or composer is None:
                 context.close()
                 raise AIError(
                     f"Could not find the chat input on {spec['url']}. Use Copy/Paste JSON mode."
                 )
+            page.wait_for_timeout(600)
+            # ChatGPT turns a long paste into Pasted text.txt and then asks what to do
+            # with it unless the message also contains an instruction.
+            if provider == "chatgpt_web" and _chatgpt_prompt_became_attachment(page):
+                composer.click()
+                composer.fill(CHATGPT_ATTACHMENT_INSTRUCTION)
             sent = False
             for sel in spec["send"]:
                 loc = page.locator(sel).first
@@ -398,6 +410,15 @@ class AIAdapter:
         if "{" not in text:
             raise AIError("Browser session did not return JSON. Use Copy/Paste JSON mode.")
         return text
+
+
+def _chatgpt_prompt_became_attachment(page: Any) -> bool:
+    try:
+        body = page.inner_text("body")
+    except Exception:
+        return False
+    lowered = body.lower()
+    return "pasted text" in lowered or "attached text" in lowered
 
 
 def get_adapter(provider: str | None = None) -> AIAdapter:
