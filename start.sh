@@ -54,6 +54,10 @@ if [[ ! -d frontend/node_modules ]]; then
 fi
 (cd frontend && npm run build)
 
+if ! python -c 'from backend.pdf_pages import renderer_name; raise SystemExit(0 if renderer_name() else 1)'; then
+  echo "Warning: Microsoft Word or LibreOffice is needed to tailor a resume and keep it to one page." >&2
+fi
+
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8787}"
 echo "Job Search Studio running at http://${HOST}:${PORT}"

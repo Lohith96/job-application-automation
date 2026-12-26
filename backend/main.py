@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -37,7 +37,7 @@ from .filenames import resume_filename
 from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited
 from .linkedin_signed import SESSION, LinkedInLoginRequired
 from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
-from .pdf_pages import convert_docx_to_pdf
+from .pdf_pages import PdfRenderError, convert_docx_to_pdf
 from .resume_docx import compare_formatting, parse_resume
 from .scoring import evaluate_job
 from .settings_store import (
@@ -61,6 +61,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(PdfRenderError)
+async def pdf_render_error(_request, exc: PdfRenderError) -> JSONResponse:
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 class FetchRequest(BaseModel):
