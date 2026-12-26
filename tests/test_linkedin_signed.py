@@ -104,6 +104,49 @@ with sync_playwright() as playwright:
     assert lines[-3:] == ["True", "False", "True"]
 
 
+def test_selected_full_time_chip_counts_as_the_employment_filter():
+    html = """
+    <html><body>
+      <div>
+        <button type="button">Past 24 hours</button>
+        <button type="button">Full-time</button>
+        <button type="button">Company</button>
+        <button type="button">Easy Apply</button>
+      </div>
+      <p>Full-time</p>
+      <button type="button" id="apply">Apply</button>
+      <script>window.applied = false; document.getElementById('apply').onclick = () => { window.applied = true; };</script>
+    </body></html>
+    """
+    script = r"""
+import sys
+from playwright.sync_api import sync_playwright
+from backend.linkedin_signed import apply_employment_filter, employment_filter_selected
+html = sys.stdin.read()
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.set_content(html)
+    print(employment_filter_selected(page, "F"))
+    apply_employment_filter(page, "F")
+    print(page.evaluate('window.applied'))
+    browser.close()
+"""
+    import subprocess
+    import sys
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        input=html,
+        text=True,
+        capture_output=True,
+        cwd=str(__import__("pathlib").Path(__file__).resolve().parent.parent),
+    )
+    assert completed.returncode == 0, completed.stderr
+    lines = [line for line in completed.stdout.splitlines() if line]
+    assert lines[-2:] == ["True", "False"]
+
+
 def test_parse_signed_in_cards_keeps_personalized_order():
     cards = parse_signed_in_cards(
         [

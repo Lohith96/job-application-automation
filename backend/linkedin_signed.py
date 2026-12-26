@@ -158,9 +158,51 @@ EMPLOYMENT_MENU_JS = """
 """
 
 
+EMPLOYMENT_CHIP_JS = """
+(label) => {
+  const roots = [];
+  const walk = (root) => {
+    roots.push(root);
+    root.querySelectorAll('*').forEach((el) => {
+      if (el.shadowRoot) walk(el.shadowRoot);
+    });
+  };
+  walk(document);
+  const queryAll = (selector) => roots.flatMap((root) => [...root.querySelectorAll(selector)]);
+  const text = (el) => (el && (el.innerText || '') || '').replace(/\\s+/g, ' ').trim();
+  const visible = (el) => {
+    const style = el.ownerDocument.defaultView.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && el.getClientRects().length > 0;
+  };
+  const normalize = (value) => value.replace(/[^A-Za-z-]+/g, '').toLowerCase();
+  const wanted = normalize(label);
+  const inFilterBar = (el) => {
+    let node = el;
+    for (let i = 0; i < 7 && node; i++) {
+      const value = text(node);
+      if (value.length < 900 && /(Past 24 hours|Past week|Company|Easy Apply|Employment type|All filters)/i.test(value)) {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  };
+  const chips = queryAll('button, [role="button"]').filter((el) => visible(el) && inFilterBar(el));
+  const selected = chips.some((el) => normalize(text(el)) === wanted && text(el).length < 24);
+  const menuButton = chips.some((el) => /employment type/i.test(text(el)) && text(el).length < 32);
+  return {selected, menuButton};
+}
+"""
+
+
 def _employment_menu_state(page: Page, job_type: str = "F") -> dict[str, bool]:
     state = page.evaluate(EMPLOYMENT_MENU_JS, employment_filter_label(job_type)) or {}
     return {"open": bool(state.get("open")), "checked": bool(state.get("checked"))}
+
+
+def _employment_chip_state(page: Page, job_type: str = "F") -> dict[str, bool]:
+    state = page.evaluate(EMPLOYMENT_CHIP_JS, employment_filter_label(job_type)) or {}
+    return {"selected": bool(state.get("selected")), "menuButton": bool(state.get("menuButton"))}
 
 
 def _open_employment_menu(page: Page) -> None:
@@ -170,6 +212,13 @@ def _open_employment_menu(page: Page) -> None:
     if not button.count():
         button = page.get_by_text(re.compile(r"^Employment type$", re.I))
     if not button.count():
+        # A selected Full-time chip replaces the Employment type button.
+        chip = page.get_by_role("button", name=re.compile(r"^Full-time$", re.I))
+        if chip.count():
+            chip.first.click(timeout=4000)
+            page.wait_for_timeout(400)
+            if _employment_menu_state(page)["open"]:
+                return
         raise LinkedInError("LinkedIn did not show the Employment type filter.")
     button.first.click(timeout=4000)
     page.wait_for_timeout(400)
@@ -185,7 +234,15 @@ def _close_employment_menu(page: Page) -> None:
 
 
 def employment_filter_selected(page: Page, job_type: str = "F") -> bool:
-    """Return whether the Employment type menu has the requested box checked."""
+    """Return whether LinkedIn is already filtering to the requested employment type.
+
+    After Full-time is selected, the results page replaces the Employment type
+    button with a Full-time chip.
+    """
+    if _employment_chip_state(page, job_type)["selected"]:
+        return True
+    if not _employment_chip_state(page, job_type)["menuButton"] and not _employment_menu_state(page, job_type)["open"]:
+        return False
     _open_employment_menu(page)
     checked = _employment_menu_state(page, job_type)["checked"]
     _close_employment_menu(page)
@@ -200,6 +257,8 @@ def apply_employment_filter(page: Page, job_type: str = "F") -> None:
     only clicks inside that menu.
     """
     label = employment_filter_label(job_type)
+    if _employment_chip_state(page, job_type)["selected"]:
+        return
     _open_employment_menu(page)
     state = _employment_menu_state(page, job_type)
     if not state["checked"]:
