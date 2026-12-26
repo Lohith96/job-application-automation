@@ -146,6 +146,83 @@ def test_job_ids_from_html_prefers_card_keys():
         "4496133934",
         "4496133999",
     ]
+    assert job_ids_from_html("urn:li:fsd_jobPosting:4496133934") == ["4496133934"]
+
+
+def test_clicking_search_result_cards_reads_current_job_id():
+    html = """
+    <html><body>
+      <div id="results">
+        <div>
+          <p>Sr. Site Reliability Engineer (SRE)</p>
+          <p>SCIENTIFIC GAMES</p>
+          <p>Alpharetta, GA</p>
+          <p>Viewed</p>
+          <p>Be an early applicant</p>
+        </div>
+        <hr>
+        <div>
+          <p>Senior Cloud Infrastructure Architect</p>
+          <p>ByteDance</p>
+          <p>San Jose, CA (On-site)</p>
+          <p>2 hours ago</p>
+          <p>Be an early applicant</p>
+        </div>
+        <hr>
+        <div>
+          <p>Senior Cloud Services Engineer</p>
+          <p>Humana</p>
+          <p>Fort Lauderdale, FL (Remote)</p>
+          <p>6 hours ago</p>
+          <p>Be an early applicant</p>
+        </div>
+      </div>
+      <script>
+        const ids = ["4496133934", "4496133999", "4496133888"];
+        [...document.querySelectorAll("#results > div")].forEach((card, index) => {
+          card.addEventListener("click", () => {
+            const url = new URL(location.href);
+            url.searchParams.set("currentJobId", ids[index]);
+            history.replaceState({}, "", url);
+          });
+        });
+      </script>
+    </body></html>
+    """
+    script = r"""
+import json, sys
+from playwright.sync_api import sync_playwright
+from backend.linkedin_signed import LinkedInSession
+html = sys.stdin.read()
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.goto("https://example.com/jobs/search-results/")
+    page.set_content(html)
+    cards = LinkedInSession()._collect_cards_by_click(page)
+    print(json.dumps([
+        {"job_id": card.job_id, "role": card.role, "company": card.company, "location": card.location}
+        for card in cards
+    ]))
+    browser.close()
+"""
+    import json
+    import subprocess
+    import sys
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        input=html,
+        text=True,
+        capture_output=True,
+        cwd=str(__import__("pathlib").Path(__file__).resolve().parent.parent),
+    )
+    assert completed.returncode == 0, completed.stderr
+    cards = json.loads(completed.stdout)
+    assert [card["job_id"] for card in cards] == ["4496133934", "4496133999", "4496133888"]
+    assert cards[0]["company"] == "SCIENTIFIC GAMES"
+    assert cards[1]["company"] == "ByteDance"
+    assert cards[2]["role"] == "Senior Cloud Services Engineer"
 
 
 def test_fetch_requires_signed_in_linkedin(monkeypatch):
