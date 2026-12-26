@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,17 +23,33 @@ class TailorError(RuntimeError):
     pass
 
 
-def shorten_text(text: str, pct: float = 0.12) -> str:
-    words = (text or "").split()
-    if len(words) <= 8:
-        return text
-    keep = max(8, int(round(len(words) * (1.0 - pct))))
-    if keep >= len(words):
-        keep = len(words) - 1
-    trimmed = " ".join(words[:keep]).rstrip(",;: ")
+def _finish_sentence(text: str) -> str:
+    trimmed = (text or "").strip().rstrip(",;: ")
     if trimmed and trimmed[-1] not in ".!?":
         trimmed += "."
     return trimmed
+
+
+def shorten_text(text: str, pct: float = 0.12) -> str:
+    raw = (text or "").strip()
+    words = raw.split()
+    if len(words) <= 8:
+        return raw
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", raw) if part.strip()]
+    if len(sentences) > 1:
+        return " ".join(sentences[:-1])
+    for separator in ("; ", ", "):
+        if separator in raw:
+            head = raw.rsplit(separator, 1)[0].strip()
+            if 8 <= len(head.split()) < len(words):
+                return _finish_sentence(head)
+    keep = max(8, int(round(len(words) * (1.0 - pct))))
+    if keep >= len(words):
+        keep = len(words) - 1
+    clipped = words[:keep]
+    while len(clipped) > 8 and re.fullmatch(r"\d+(?:\.\d+)?%?", clipped[-1].rstrip(".,;:")):
+        clipped.pop()
+    return _finish_sentence(" ".join(clipped))
 
 
 def _working_docx(job_id: str) -> Path:

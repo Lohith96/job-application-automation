@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api.js";
 
 const VIEWS = [
@@ -21,24 +21,14 @@ function ResumePreview({ preview, diff, showDiff }) {
       {preview.paragraphs.map((line) => {
         const change = line.slot_id ? changes[line.slot_id] : null;
         return (
-          <p key={line.index} className={`resume-line ${line.kind}`}>
-            {showDiff && change
-              ? change.tokens.map((tok, idx) => (
-                  <span
-                    key={idx}
-                    className={
-                      tok.op === "insert"
-                        ? "diff-insert"
-                        : tok.op === "delete"
-                          ? "diff-delete"
-                          : ""
-                    }
-                  >
-                    {tok.text}{" "}
-                  </span>
-                ))
-              : line.text}
-          </p>
+          <div key={line.index}>
+            <p className={`resume-line ${line.kind}${showDiff && change ? " changed" : ""}`}>
+              {line.text}
+            </p>
+            {showDiff && change && (
+              <p className="resume-line diff-before">Was: {change.before}</p>
+            )}
+          </div>
         );
       })}
     </div>
@@ -54,7 +44,7 @@ export default function App() {
   const [jobs, setJobs] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
-  const [showDiff, setShowDiff] = useState(true);
+  const [showDiff, setShowDiff] = useState(false);
   const [pastePrompt, setPastePrompt] = useState("");
   const [pasteJson, setPasteJson] = useState("");
   const [revision, setRevision] = useState("");
@@ -65,6 +55,7 @@ export default function App() {
   const [includeFiltered, setIncludeFiltered] = useState(false);
   const [linkedin, setLinkedin] = useState({ signed_in: false, message: "LinkedIn is not signed in yet." });
   const [detailsPending, setDetailsPending] = useState(false);
+  const resumePreviewRef = useRef(null);
   const [keys, setKeys] = useState({ openai: false, anthropic: false, xai: false });
   const [secrets, setSecrets] = useState({ openai_api_key: "", anthropic_api_key: "", xai_api_key: "" });
 
@@ -449,7 +440,7 @@ export default function App() {
                   </p>
                   <div className="jd">{selected.jd_snapshot}</div>
                 </div>
-                <div className="pane">
+                <div className="pane" ref={resumePreviewRef}>
                   <h2>Resume preview</h2>
                   <ResumePreview
                     preview={detail?.tailored_resume || detail?.base_resume}
@@ -484,20 +475,33 @@ export default function App() {
                 >
                   Copy ChatGPT instruction
                 </button>
-                <textarea
-                  placeholder='Paste JSON: {"summary":"...","bullets":[...],"skills":[...]}'
-                  value={pasteJson}
-                  onChange={(e) => setPasteJson(e.target.value)}
-                />
+                <label>
+                  Paste ChatGPT's JSON reply here, not the prompt
+                  <textarea
+                    placeholder='Paste JSON: {"summary":"...","bullets":[...],"skills":[...]}'
+                    value={pasteJson}
+                    onChange={(e) => setPasteJson(e.target.value)}
+                  />
+                </label>
+                {error && <div className="banner error">{error}</div>}
                 <button
                   className="btn"
                   disabled={!selectedId || !!busy}
                   onClick={() =>
                     run("Applying pasted JSON", async () => {
-                      await api.pasteTailor(selectedId, pasteJson);
+                      const result = await api.pasteTailor(selectedId, pasteJson);
                       setPastePrompt("");
                       setPasteJson("");
                       setDetail(await api.job(selectedId));
+                      const trimmed = (result.result.history || []).some(
+                        (step) => step.action === "trim_12pct"
+                      );
+                      setNotice(
+                        trimmed
+                          ? `Resume preview updated and kept to ${result.result.pages} page. Some lines were shortened to stay on one page. Click Approve Resume to save the file.`
+                          : `Resume preview updated and kept to ${result.result.pages} page. Click Approve Resume to save the file.`
+                      );
+                      resumePreviewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                     })
                   }
                 >
