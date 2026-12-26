@@ -42,5 +42,6 @@
   "apply_daily_cap": 25,
   "apply_delay_ms_min": 450,
   "apply_delay_ms_max": 1400,
-  "headed_browser": true
+  "headed_browser": true,
+  "search_mode": "signed_in"
 }

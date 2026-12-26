@@ -40,6 +40,9 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  linkedinStatus: () => request("/api/linkedin/status"),
+  linkedinLogin: () => request("/api/linkedin/login", { method: "POST" }),
+  linkedinResume: () => request("/api/linkedin/resume", { method: "POST" }),
   jobs: (includeFiltered = true) =>
     request(`/api/jobs?include_filtered=${includeFiltered ? "true" : "false"}`),
   job: (id) => request(`/api/jobs/${id}`),

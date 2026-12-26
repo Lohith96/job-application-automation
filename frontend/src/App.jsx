@@ -63,22 +63,25 @@ export default function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [includeFiltered, setIncludeFiltered] = useState(false);
+  const [linkedin, setLinkedin] = useState({ signed_in: false, message: "LinkedIn is not signed in yet." });
 
   const selected = jobs.find((j) => j.job_id === selectedId) || detail?.job;
 
   async function refresh() {
-    const [cfg, prof, prov, res, jobList] = await Promise.all([
+    const [cfg, prof, prov, res, jobList, li] = await Promise.all([
       api.config(),
       api.profile(),
       api.providers(),
       api.resume(),
       api.jobs(true),
+      api.linkedinStatus(),
     ]);
     setConfig(cfg);
     setProfile(prof);
     setProviders(prov.providers || []);
     setResume(res);
     setJobs(jobList.jobs || []);
+    setLinkedin(li);
   }
 
   useEffect(() => {
@@ -148,7 +151,7 @@ export default function App() {
           <div>
             <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
             <div className="muted">
-              {view === "fetch" && "Pull Page 1 LinkedIn jobs, score them against the uploaded resume, and hide dealbreakers."}
+              {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume."}
               {view === "review" && "Approve a JD, tailor the original .docx, keep it to one page, then apply."}
               {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
               {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
@@ -176,6 +179,41 @@ export default function App() {
         {view === "fetch" && config && (
           <section className="stack">
             <div className="card stack">
+              <div className="banner">
+                Fetch uses your signed-in LinkedIn search, not the public guest results.
+                {" "}
+                {linkedin.signed_in ? "Signed in." : "Sign in when asked, then resume."}
+                <div className="muted">{linkedin.message}</div>
+                <div className="muted">The LinkedIn login window opens on the computer running this app.</div>
+              </div>
+              <div className="row">
+                <button
+                  className="btn secondary"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("Opening LinkedIn login", async () => {
+                      const state = await api.linkedinLogin();
+                      setLinkedin(state);
+                      setNotice(state.message);
+                    })
+                  }
+                >
+                  Sign in to LinkedIn
+                </button>
+                <button
+                  className="btn teal"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("Checking LinkedIn login", async () => {
+                      const state = await api.linkedinResume();
+                      setLinkedin(state);
+                      setNotice(state.message);
+                    })
+                  }
+                >
+                  Resume after login
+                </button>
+              </div>
               <div className="grid-2">
                 <label>
                   Keywords
@@ -223,7 +261,7 @@ export default function App() {
                         time_filter: config.time_filter,
                       });
                       setNotice(
-                        `Page 1 returned ${result.page1_count} jobs; ${result.new_count} new after SQLite dedupe.`
+                        `Signed-in Page 1 returned ${result.page1_count} jobs; ${result.new_count} new after SQLite dedupe.`
                       );
                     })
                   }
@@ -233,7 +271,10 @@ export default function App() {
               </div>
             </div>
             <div className="card">
-              {visibleJobs.length === 0 && <p className="muted">No jobs stored yet. Fetch Page 1 to begin.</p>}
+              {visibleJobs.length > 0 && !linkedin.signed_in && (
+                <p className="muted">These cards are from an earlier public/guest fetch. Sign in and fetch again to load your LinkedIn results.</p>
+              )}
+              {visibleJobs.length === 0 && <p className="muted">No jobs stored yet. Sign in to LinkedIn, then Fetch Page 1.</p>}
               {visibleJobs.map((job) => (
                 <div className="job" key={job.job_id}>
                   <div>

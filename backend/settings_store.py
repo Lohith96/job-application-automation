@@ -54,6 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "apply_delay_ms_min": 450,
     "apply_delay_ms_max": 1400,
     "headed_browser": True,
+    "search_mode": "signed_in",
 }
 
 DEFAULT_PROFILE: dict[str, Any] = {
