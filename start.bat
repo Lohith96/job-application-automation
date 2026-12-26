@@ -2,6 +2,20 @@
 setlocal
 cd /d "%~dp0"
 
+py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+if errorlevel 1 (
+  echo Python 3.11 or newer is required.
+  exit /b 1
+)
+
+if exist .venv\Scripts\python.exe (
+  .venv\Scripts\python.exe -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+  if errorlevel 1 (
+    echo Recreating the virtualenv because the existing one is unusable.
+    rmdir /s /q .venv
+  )
+)
+
 if not exist .venv (
   py -3 -m venv .venv
 )
