@@ -15,7 +15,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .ai.adapter import PasteRequired, available_providers, get_adapter
-from .ai.payload import build_tailor_payload, payload_token_estimate
+from .ai.payload import (
+    build_tailor_payload,
+    extract_json_object,
+    payload_token_estimate,
+    validate_tailor_json,
+)
 from .apply.engine import ENGINE
 from .db import (
     export_rows,
@@ -426,12 +431,37 @@ def approve_jd(job_id: str) -> dict[str, Any]:
 def paste_tailor(job_id: str, body: PasteRequest) -> dict[str, Any]:
     job = require_job(job_id)
     try:
-        pasted = json.loads(body.json_text)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(400, f"Pasted JSON is invalid: {exc}") from exc
+        pasted = extract_json_object(body.json_text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            400,
+            "Paste ChatGPT's JSON reply here, not the prompt. The reply should start with {\"summary\":.",
+        ) from exc
+    if "slots" in pasted or pasted.get("task") in {"tailor_resume", "revise_resume"}:
+        raise HTTPException(
+            400,
+            "That paste is the prompt, not ChatGPT's reply. Send the prompt to ChatGPT, then paste the JSON it returns.",
+        )
+    if not (
+        isinstance(pasted.get("summary"), str)
+        or pasted.get("bullets")
+        or pasted.get("skills")
+    ):
+        raise HTTPException(
+            400,
+            "The pasted JSON has no summary, bullets, or skills. Paste ChatGPT's reply, which uses those fields.",
+        )
+    resume_path = current_resume_path()
+    allowed = {slot.id for slot in parse_resume(resume_path).slots}
+    matched = validate_tailor_json(pasted, allowed)
+    if not matched.get("summary") and not matched["bullets"] and not matched["skills"]:
+        raise HTTPException(
+            400,
+            "The pasted JSON did not match any resume slots. Copy the ids from the prompt, such as bullet_7 and skill_30.",
+        )
     try:
         result = tailor_resume(
-            base_docx=current_resume_path(),
+            base_docx=resume_path,
             job_id=job_id,
             jd_text=job["jd_snapshot"],
             adapter=get_adapter("paste"),

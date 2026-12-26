@@ -84,3 +84,29 @@ def test_shorten_text_reduces_length():
     text = " ".join(["word"] * 40)
     shorter = shorten_text(text, 0.12)
     assert len(shorter.split()) < len(text.split())
+
+
+def test_shorten_text_keeps_complete_sentences_and_metrics():
+    summary = (
+        "Lead DevSecOps Engineer with 6+ years of experience in cloud security, "
+        "Kubernetes, infrastructure automation, and CI/CD. Leads a team of 4 engineers, "
+        "securing production workloads, strengthening compliance controls, and maintaining "
+        "99.99% availability. Experienced in AI/ML infrastructure. CEH and ECSA certified."
+    )
+    shorter = shorten_text(summary, 0.12)
+    assert "99.99% availability." in shorter
+    assert "CEH and ECSA certified." not in shorter
+    assert "99.99%." not in shorter
+    tighter = shorten_text(shorten_text(shorter, 0.12), 0.12)
+    assert tighter.endswith(".")
+    assert "99.99%." not in tighter
+    assert "availability" in shorter
+    bullet = (
+        "Lead a team of 4 DevSecOps engineers, driving secure engineering practices, "
+        "reviewing code and pipelines, and mentoring engineers, improving delivery "
+        "velocity by 30% and meeting 100% of release commitments."
+    )
+    trimmed = shorten_text(bullet, 0.12)
+    assert trimmed.endswith(".")
+    assert not trimmed.endswith("100%.")
+    assert len(trimmed.split()) < len(bullet.split())
