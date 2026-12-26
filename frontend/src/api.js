@@ -1,0 +1,71 @@
+async function request(path, options = {}) {
+  const response = await fetch(path, options);
+  const contentType = response.headers.get("content-type") || "";
+  const body = contentType.includes("application/json")
+    ? await response.json()
+    : await response.text();
+  if (!response.ok) {
+    const detail = typeof body === "object" ? body.detail || JSON.stringify(body) : body;
+    throw new Error(detail || `Request failed (${response.status})`);
+  }
+  return body;
+}
+
+export const api = {
+  health: () => request("/api/health"),
+  providers: () => request("/api/providers"),
+  config: () => request("/api/config"),
+  saveConfig: (data) =>
+    request("/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data }),
+    }),
+  profile: () => request("/api/profile"),
+  saveProfile: (data) =>
+    request("/api/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data }),
+    }),
+  resume: () => request("/api/resume/current"),
+  uploadResume: (file) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request("/api/resume/upload", { method: "POST", body: form });
+  },
+  fetchJobs: (payload) =>
+    request("/api/jobs/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  jobs: (includeFiltered = true) =>
+    request(`/api/jobs?include_filtered=${includeFiltered ? "true" : "false"}`),
+  job: (id) => request(`/api/jobs/${id}`),
+  skip: (id) => request(`/api/jobs/${id}/skip`, { method: "POST" }),
+  approveJd: (id) => request(`/api/jobs/${id}/approve-jd`, { method: "POST" }),
+  pasteTailor: (id, json_text) =>
+    request(`/api/jobs/${id}/paste-tailor`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ json_text }),
+    }),
+  revise: (id, instruction) =>
+    request(`/api/jobs/${id}/revise`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction }),
+    }),
+  approveResume: (id) => request(`/api/jobs/${id}/approve-resume`, { method: "POST" }),
+  apply: (id, payload = {}) =>
+    request(`/api/jobs/${id}/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  applyStatus: () => request("/api/apply/status"),
+  applyResume: () => request("/api/apply/resume", { method: "POST" }),
+  applyStop: () => request("/api/apply/stop", { method: "POST" }),
+  tracker: () => request("/api/tracker"),
+};

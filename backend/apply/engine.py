@@ -1,0 +1,498 @@
+from __future__ import annotations
+
+import queue
+import random
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
+
+from ..db import daily_apply_count, increment_daily_apply, log_apply_event, update_job
+from ..paths import DATA_DIR
+from ..settings_store import load_config, load_profile
+
+WALL_PATTERNS = {
+    "signin": [
+        r"sign in",
+        r"log in",
+        r"login",
+        r"sign-in",
+        r"welcome back",
+    ],
+    "signup": [
+        r"sign up",
+        r"create (an )?account",
+        r"register",
+        r"join now",
+        r"new to linkedin",
+    ],
+    "2fa": [
+        r"two[- ]factor",
+        r"2fa",
+        r"verification code",
+        r"one[- ]time (code|password)",
+        r"authenticator",
+        r"enter the code",
+    ],
+    "captcha": [
+        r"captcha",
+        r"i'?m not a robot",
+        r"verify you are human",
+        r"unusual traffic",
+        r"hcaptcha",
+        r"recaptcha",
+    ],
+}
+
+
+def detect_wall(text: str, url: str = "") -> str | None:
+    blob = f"{url} {text}".lower()
+    # Prefer stronger signals first.
+    for kind in ("captcha", "2fa", "signup", "signin"):
+        for pat in WALL_PATTERNS[kind]:
+            if re.search(pat, blob):
+                # Avoid false positives on pages that merely mention "sign in" in a footer
+                # while the application form is already visible.
+                if kind in {"signin", "signup"}:
+                    if re.search(r"type=[\"']password[\"']", blob) or "password" in blob:
+                        return kind
+                    if any(tok in url.lower() for tok in ("login", "signin", "signup", "auth")):
+                        return kind
+                    continue
+                return kind
+    if any(tok in url.lower() for tok in ("/login", "/signin", "/sign-in", "/auth")):
+        return "signin"
+    if any(tok in url.lower() for tok in ("/signup", "/register", "/sign-up")):
+        return "signup"
+    return None
+
+
+@dataclass
+class ApplyState:
+    status: str = "idle"
+    job_id: str = ""
+    message: str = ""
+    wall: str | None = None
+    confirmation: str = ""
+    screenshot: str = ""
+    events: list[dict[str, str]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "job_id": self.job_id,
+            "message": self.message,
+            "wall": self.wall,
+            "confirmation": self.confirmation,
+            "screenshot": self.screenshot,
+            "events": self.events,
+        }
+
+
+class ApplyEngine:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.state = ApplyState()
+        self._playwright: Playwright | None = None
+        self._context: BrowserContext | None = None
+        self._page: Page | None = None
+        self._resume_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._apply_url: str = ""
+        self._resume_path: str = ""
+        self._jd: str = ""
+        self._answers: dict[str, str] = {}
+        self._user_actions: queue.Queue = queue.Queue()
+
+    def run_on_page(self, fn: Callable[[Page], Any], timeout: float = 30.0) -> Any:
+        """Run a callback on the Playwright thread while a session is paused or active."""
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        self._user_actions.put((fn, done, box))
+        if not done.wait(timeout):
+            raise TimeoutError("Timed out waiting for the apply browser thread")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _drain_user_actions(self, page: Page) -> None:
+        while True:
+            try:
+                fn, done, box = self._user_actions.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                box["value"] = fn(page)
+            except Exception as exc:
+                box["error"] = exc
+            done.set()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self.state.to_dict()
+
+    def _set(self, **kwargs: Any) -> None:
+        with self._lock:
+            for key, value in kwargs.items():
+                setattr(self.state, key, value)
+            if "message" in kwargs:
+                self.state.events.append(
+                    {"status": self.state.status, "message": str(kwargs["message"])}
+                )
+
+    def start(
+        self,
+        *,
+        job_id: str,
+        apply_url: str,
+        resume_path: str,
+        jd_text: str,
+        answers: dict[str, str] | None = None,
+        headless: bool | None = None,
+    ) -> dict[str, Any]:
+        cfg = load_config()
+        cap = int(cfg.get("apply_daily_cap") or 25)
+        if daily_apply_count() >= cap:
+            raise RuntimeError(f"Daily apply cap of {cap} reached")
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("An apply session is already running")
+        self._resume_event.clear()
+        self._stop_event.clear()
+        self._apply_url = apply_url
+        self._resume_path = resume_path
+        self._jd = jd_text
+        self._answers = answers or {}
+        self.state = ApplyState(status="launching", job_id=job_id, message="Launching browser")
+        headed = cfg.get("headed_browser", True) if headless is None else (not headless)
+        self._thread = threading.Thread(
+            target=self._run,
+            kwargs={"headless": not headed if headless is None else headless},
+            daemon=True,
+        )
+        self._thread.start()
+        return self.snapshot()
+
+    def resume_after_user(self) -> dict[str, Any]:
+        self._resume_event.set()
+        self._set(status="resuming", message="Resuming after user completed the wall")
+        return self.snapshot()
+
+    def stop(self) -> dict[str, Any]:
+        self._stop_event.set()
+        self._resume_event.set()
+        self._cleanup()
+        self._set(status="stopped", message="Apply session stopped")
+        return self.snapshot()
+
+    def _pace(self) -> None:
+        cfg = load_config()
+        lo = int(cfg.get("apply_delay_ms_min") or 450)
+        hi = int(cfg.get("apply_delay_ms_max") or 1400)
+        if hi < lo:
+            hi = lo
+        time.sleep(random.uniform(lo, hi) / 1000.0)
+
+    def _launch(self, headless: bool) -> Page:
+        profile = DATA_DIR / "browser" / "apply"
+        profile.mkdir(parents=True, exist_ok=True)
+        self._playwright = sync_playwright().start()
+        self._context = self._playwright.chromium.launch_persistent_context(
+            user_data_dir=str(profile),
+            headless=headless,
+            viewport={"width": 1280, "height": 900},
+            accept_downloads=True,
+        )
+        page = self._context.pages[0] if self._context.pages else self._context.new_page()
+        self._page = page
+        return page
+
+    def _cleanup(self) -> None:
+        try:
+            if self._context:
+                self._context.close()
+        except Exception:
+            pass
+        try:
+            if self._playwright:
+                self._playwright.stop()
+        except Exception:
+            pass
+        self._context = None
+        self._playwright = None
+        self._page = None
+
+    def _page_text(self, page: Page) -> str:
+        try:
+            html = page.content()
+        except Exception:
+            html = ""
+        try:
+            text = page.inner_text("body")
+        except Exception:
+            text = ""
+        return f"{html}\n{text}"
+
+    def _wait_if_wall(self, page: Page) -> None:
+        while not self._stop_event.is_set():
+            wall = detect_wall(self._page_text(page), page.url)
+            # If the application form is already present, do not treat footer sign-in as a wall.
+            if wall and page.locator("input[type='file'], form#apply-form, form[action*='apply']").count():
+                if wall in {"signin", "signup"} and page.locator("input[type='password']").count() == 0:
+                    wall = None
+            if not wall:
+                return
+            shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_wall.png"
+            shot.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                page.screenshot(path=str(shot), full_page=True)
+            except Exception:
+                pass
+            self._set(
+                status="paused",
+                wall=wall,
+                message=(
+                    f"Paused for {wall}. Complete sign-in/sign-up/2FA/CAPTCHA in the "
+                    "visible browser window, then click Resume."
+                ),
+                screenshot=str(shot),
+            )
+            log_apply_event(self.state.job_id, "paused", wall)
+            while not self._resume_event.is_set() and not self._stop_event.is_set():
+                self._drain_user_actions(page)
+                self._resume_event.wait(0.2)
+            self._resume_event.clear()
+            self._drain_user_actions(page)
+            if self._stop_event.is_set():
+                return
+            self._set(status="checking", wall=None, message="Checking whether the wall is cleared")
+            page.wait_for_timeout(800)
+
+    def _fill_profile(self, page: Page) -> None:
+        profile = load_profile()
+        mapping = [
+            (["name", "full_name", "fullname", "applicant"], profile.get("full_name")),
+            (["email", "e-mail"], profile.get("email")),
+            (["phone", "mobile", "tel"], profile.get("phone")),
+            (["linkedin"], profile.get("linkedin_url")),
+            (["location", "city"], profile.get("location")),
+            (["salary", "compensation"], profile.get("salary_expectation")),
+            (["authorization", "work auth", "eligible"], profile.get("work_authorization")),
+            (["relocat"], profile.get("relocation_preferences")),
+            (["notice"], profile.get("notice_period")),
+            (["website", "portfolio"], profile.get("website")),
+            (["years", "experience"], profile.get("years_of_experience")),
+        ]
+        inputs = page.locator("input, textarea, select")
+        count = inputs.count()
+        for i in range(count):
+            el = inputs.nth(i)
+            try:
+                tag = el.evaluate("e => e.tagName.toLowerCase()")
+                typ = (el.get_attribute("type") or "").lower()
+                if typ in {"hidden", "submit", "button", "file", "checkbox", "radio"}:
+                    continue
+                ident = " ".join(
+                    filter(
+                        None,
+                        [
+                            el.get_attribute("name"),
+                            el.get_attribute("id"),
+                            el.get_attribute("placeholder"),
+                            el.get_attribute("aria-label"),
+                            el.get_attribute("autocomplete"),
+                        ],
+                    )
+                ).lower()
+                label_text = ""
+                try:
+                    label_text = el.evaluate(
+                        """e => {
+                          const id = e.id;
+                          if (id) {
+                            const lab = document.querySelector(`label[for="${id}"]`);
+                            if (lab) return lab.innerText;
+                          }
+                          const parent = e.closest('label');
+                          return parent ? parent.innerText : '';
+                        }"""
+                    )
+                except Exception:
+                    label_text = ""
+                hay = f"{ident} {label_text}".lower()
+                value = None
+                for keys, candidate in mapping:
+                    if candidate and any(k in hay for k in keys):
+                        value = str(candidate)
+                        break
+                if value:
+                    if tag == "select":
+                        try:
+                            el.select_option(label=value)
+                        except Exception:
+                            pass
+                    else:
+                        el.fill(value)
+                    self._pace()
+            except Exception:
+                continue
+
+        # Sponsorship / relocation radios or selects
+        sponsorship = "no" if not profile.get("requires_sponsorship") else "yes"
+        for sel in page.locator("select").all():
+            try:
+                name = ((sel.get_attribute("name") or "") + (sel.get_attribute("id") or "")).lower()
+                if "sponsor" in name:
+                    sel.select_option(label=re.compile(sponsorship, re.I))
+            except Exception:
+                pass
+
+    def _upload_resume(self, page: Page, resume_path: str) -> None:
+        file_inputs = page.locator("input[type='file']")
+        if file_inputs.count() == 0:
+            return
+        file_inputs.first.set_input_files(resume_path)
+        self._pace()
+
+    def _answer_questions(self, page: Page) -> None:
+        profile = load_profile()
+        textareas = page.locator("textarea")
+        for i in range(textareas.count()):
+            el = textareas.nth(i)
+            try:
+                current = el.input_value()
+                if current.strip():
+                    continue
+                label = ""
+                try:
+                    label = el.evaluate(
+                        """e => {
+                          const id = e.id;
+                          if (id) {
+                            const lab = document.querySelector(`label[for="${id}"]`);
+                            if (lab) return lab.innerText;
+                          }
+                          return e.getAttribute('aria-label') || e.getAttribute('placeholder') || '';
+                        }"""
+                    )
+                except Exception:
+                    label = el.get_attribute("name") or "question"
+                answer = self._answers.get(label) or self._draft_answer(label, profile)
+                el.fill(answer)
+                self._pace()
+            except Exception:
+                continue
+
+    def _draft_answer(self, question: str, profile: dict[str, Any]) -> str:
+        q = (question or "").lower()
+        if "sponsor" in q:
+            return "No" if not profile.get("requires_sponsorship") else "Yes"
+        if "authoriz" in q or "eligible" in q:
+            return str(profile.get("work_authorization") or "Yes")
+        if "relocat" in q:
+            return str(profile.get("relocation_preferences") or "Yes")
+        if "salary" in q or "compensation" in q:
+            return str(profile.get("salary_expectation") or "")
+        snippet = (self._jd or "")[:280]
+        name = profile.get("full_name") or "the applicant"
+        return (
+            f"{name} is a strong fit for this role based on the posted requirements. "
+            f"Relevant background: {snippet}"
+        ).strip()
+
+    def _submit(self, page: Page) -> None:
+        candidates = [
+            "button[type='submit']",
+            "input[type='submit']",
+            "button:has-text('Submit')",
+            "button:has-text('Apply')",
+            "button:has-text('Send application')",
+        ]
+        for sel in candidates:
+            loc = page.locator(sel)
+            if loc.count():
+                loc.first.click()
+                self._pace()
+                return
+        raise RuntimeError("Could not find a submit/apply button")
+
+    def _confirmation(self, page: Page) -> str:
+        page.wait_for_timeout(800)
+        text = ""
+        try:
+            text = page.inner_text("body")
+        except Exception:
+            text = ""
+        return text[:2000]
+
+    def _run(self, headless: bool) -> None:
+        job_id = self.state.job_id
+        try:
+            page = self._launch(headless=headless)
+            log_apply_event(job_id, "launch", self._apply_url)
+            self._set(status="opening", message=f"Opening {self._apply_url}")
+            page.goto(self._apply_url, wait_until="domcontentloaded", timeout=60000)
+            self._pace()
+            self._wait_if_wall(page)
+            if self._stop_event.is_set():
+                return
+            # Some boards land on a job page with an Apply button first.
+            apply_btn = page.locator("a:has-text('Apply'), button:has-text('Apply')")
+            if apply_btn.count() and page.locator("input[type='file']").count() == 0:
+                try:
+                    apply_btn.first.click()
+                    self._pace()
+                    page.wait_for_timeout(600)
+                except Exception:
+                    pass
+            self._wait_if_wall(page)
+            if self._stop_event.is_set():
+                return
+            self._set(status="filling", message="Filling profile fields")
+            self._fill_profile(page)
+            self._set(status="uploading", message="Uploading tailored resume")
+            self._upload_resume(page, self._resume_path)
+            self._set(status="questions", message="Drafting screening answers")
+            self._answer_questions(page)
+            self._wait_if_wall(page)
+            if self._stop_event.is_set():
+                return
+            self._set(status="submitting", message="Submitting application")
+            self._submit(page)
+            page.wait_for_timeout(1000)
+            confirmation = self._confirmation(page)
+            shot = DATA_DIR / "screenshots" / f"{job_id}_confirmation.png"
+            shot.parent.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(shot), full_page=True)
+            increment_daily_apply()
+            log_apply_event(job_id, "submitted", confirmation[:500])
+            try:
+                update_job(
+                    job_id,
+                    status="applied",
+                    confirmation_notes=confirmation[:1500],
+                    confirmation_screenshot=str(shot),
+                )
+            except KeyError:
+                pass
+            self._set(
+                status="applied",
+                message="Application submitted",
+                confirmation=confirmation,
+                screenshot=str(shot),
+                wall=None,
+            )
+        except Exception as exc:
+            log_apply_event(job_id, "error", str(exc))
+            self._set(status="error", message=str(exc))
+        finally:
+            # Keep the browser open while paused; close after terminal states.
+            if self.state.status in {"applied", "error", "stopped"}:
+                self._cleanup()
+
+
+ENGINE = ApplyEngine()

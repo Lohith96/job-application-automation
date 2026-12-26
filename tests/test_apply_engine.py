@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from pathlib import Path
+
+import uvicorn
+
+from backend.apply.engine import ENGINE, detect_wall
+from backend.db import init_db, update_job, upsert_job
+from backend.mock_ats import create_mock_ats
+from backend.settings_store import save_profile
+
+
+def _free_port() -> int:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def test_detect_wall_signals():
+    assert detect_wall("Please sign in <input type='password'>", "https://example.com/login") == "signin"
+    assert detect_wall("Create account / Sign up <input type='password'>", "https://example.com/signup") == "signup"
+    assert detect_wall("Enter the verification code for two-factor authentication", "https://example.com") == "2fa"
+    assert detect_wall("Please complete the CAPTCHA to verify you are human", "https://example.com") == "captcha"
+
+
+def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
+    init_db()
+    save_profile(
+        {
+            "full_name": "Alex Example",
+            "email": "alex.example@email.com",
+            "phone": "+1 (555) 010-0100",
+            "linkedin_url": "https://www.linkedin.com/in/example",
+            "work_authorization": "Authorized to work in the United States",
+            "salary_expectation": "160000",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    resume_copy = tmp_path / "Lohith_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    upsert_job(
+        {
+            "job_id": "apply-1",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/apply",
+            "jd_snapshot": "Senior Cloud Engineer AWS Kubernetes",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+
+    ENGINE.start(
+        job_id="apply-1",
+        apply_url=f"http://127.0.0.1:{port}/apply",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer AWS Kubernetes",
+        headless=True,
+    )
+
+    paused = False
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "paused":
+            paused = True
+            break
+        if state["status"] in {"error", "applied"}:
+            break
+        time.sleep(0.2)
+    assert paused, ENGINE.snapshot()
+    assert ENGINE.snapshot()["wall"] in {"signin", "signup"}
+
+    def complete_login(page):
+        page.fill("input[name='email']", "alex.example@email.com")
+        page.fill("input[name='password']", "password123")
+        page.click("button[type='submit']")
+        page.wait_for_timeout(500)
+
+    ENGINE.run_on_page(complete_login)
+    ENGINE.resume_after_user()
+
+    deadline = time.time() + 40
+    final = ENGINE.snapshot()
+    while time.time() < deadline:
+        final = ENGINE.snapshot()
+        if final["status"] in {"applied", "error"}:
+            break
+        time.sleep(0.2)
+    try:
+        ENGINE.stop()
+    except Exception:
+        pass
+    server.should_exit = True
+    assert final["status"] == "applied", final
+    assert "Application submitted" in (final.get("confirmation") or "")
+    assert Path(final["screenshot"]).exists()
