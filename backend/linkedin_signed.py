@@ -13,8 +13,14 @@ from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwrigh
 from .linkedin_client import TIME_FILTERS, JobCard, LinkedInError, parse_detail_html, parse_search_html
 from .paths import DATA_DIR
 
-SIGNED_IN_SEARCH = "https://www.linkedin.com/jobs/search/"
+SIGNED_IN_SEARCH = "https://www.linkedin.com/jobs/search-results/"
 LOGIN_URL = "https://www.linkedin.com/login"
+PAGE1_LIMIT = 25
+CARD_TEXT_SKIP = re.compile(
+    r"^(viewed|promoted|easy apply|saved|applied|actively hiring)\b|"
+    r"\b(ago|applicant|applicants|benefit|benefits|alumni)\b",
+    re.I,
+)
 
 
 class LinkedInLoginRequired(LinkedInError):
@@ -42,10 +48,79 @@ def signed_in_search_url(
 def job_id_from_href(href: str) -> str | None:
     if not href:
         return None
-    match = re.search(r"/jobs/view/(?:[^/?]*?-)?(\d{8,})", href) or re.search(
-        r"currentJobId=(\d{8,})", href
+    match = (
+        re.search(r"/jobs/view/(?:[^/?]*?-)?(\d{8,})", href)
+        or re.search(r"currentJobId=(\d{8,})", href)
+        or re.search(r"job-card-component-ref-(\d{8,})", href)
     )
     return match.group(1) if match else None
+
+
+def parse_semantic_card_text(text: str) -> dict[str, str]:
+    """Read title, company, and location from a signed-in search card.
+
+    The current LinkedIn results page has no stable class names. Cards expose
+    plain lines: title, company, location, then badges such as Viewed or
+    "6 hours ago".
+    """
+    lines: list[str] = []
+    for raw in (text or "").splitlines():
+        line = re.sub(r"\s+", " ", raw).strip()
+        line = re.sub(r"^Selected,\s*", "", line)
+        line = re.sub(r"\s*\(Verified job\)\s*$", "", line, flags=re.I).strip()
+        if not line:
+            continue
+        if lines and line == lines[-1]:
+            continue
+        if lines and CARD_TEXT_SKIP.search(line):
+            continue
+        lines.append(line)
+    posted = ""
+    posted_match = re.search(r"(\d+\s+(?:minute|hour|day|week|month)s?\s+ago)", text or "", re.I)
+    if posted_match:
+        posted = posted_match.group(1)
+    return {
+        "role": lines[0] if lines else "",
+        "company": lines[1] if len(lines) > 1 else "",
+        "location": lines[2] if len(lines) > 2 else "",
+        "posted": posted,
+    }
+
+
+def job_ids_from_html(html: str, limit: int = PAGE1_LIMIT) -> list[str]:
+    ids: list[str] = []
+    seen: set[str] = set()
+    patterns = (
+        r"job-card-component-ref-(\d{8,})",
+        r'"jobId"\s*:\s*"(\d{8,})"',
+        r"currentJobId=(\d{8,})",
+        r"/jobs/view/(?:[^/?\"']*?-)?(\d{8,})",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, html or ""):
+            job_id = match.group(1)
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+            ids.append(job_id)
+            if len(ids) >= limit:
+                return ids
+        if ids:
+            return ids
+    return ids
+
+
+def cards_from_job_ids(job_ids: list[str]) -> list[JobCard]:
+    return [
+        JobCard(
+            job_id=job_id,
+            role="",
+            company="",
+            location="",
+            url=f"https://www.linkedin.com/jobs/view/{job_id}",
+        )
+        for job_id in job_ids
+    ]
 
 
 def parse_signed_in_cards(raw_cards: list[dict[str, str]]) -> list[JobCard]:
@@ -56,14 +131,19 @@ def parse_signed_in_cards(raw_cards: list[dict[str, str]]) -> list[JobCard]:
         if not job_id or job_id in seen:
             continue
         seen.add(job_id)
+        parsed = parse_semantic_card_text(item.get("text") or "")
+        role = (item.get("role") or "").strip() or parsed["role"]
+        company = (item.get("company") or "").strip() or parsed["company"]
+        location = (item.get("location") or "").strip() or parsed["location"]
+        posted = (item.get("posted") or "").strip() or parsed["posted"]
         cards.append(
             JobCard(
                 job_id=job_id,
-                role=(item.get("role") or "").strip(),
-                company=(item.get("company") or "").strip(),
-                location=(item.get("location") or "").strip(),
+                role=role,
+                company=company,
+                location=location,
                 url=item.get("url") or f"https://www.linkedin.com/jobs/view/{job_id}",
-                posted=(item.get("posted") or "").strip(),
+                posted=posted,
             )
         )
     return cards
@@ -83,9 +163,27 @@ SCRAPE_JS = """
     const view = href.match(/\\/jobs\\/view\\/(?:[^/?]*?-)?(\\d{8,})/);
     if (view) return view[1];
     const current = href.match(/currentJobId=(\\d{8,})/);
-    return current ? current[1] : '';
+    if (current) return current[1];
+    const component = href.match(/job-card-component-ref-(\\d{8,})/);
+    return component ? component[1] : '';
   };
   const text = (el) => (el && (el.innerText || el.textContent) || '').replace(/\\s+/g, ' ').trim();
+
+  // Signed-in LinkedIn now renders /jobs/search-results/ cards as buttons.
+  // The job id is in componentkey, and the card usually has no /jobs/view/ link.
+  document.querySelectorAll('[componentkey^="job-card-component-ref-"]').forEach((el) => {
+    const key = el.getAttribute('componentkey') || '';
+    const jobId = (key.match(/job-card-component-ref-(\\d{8,})/) || [])[1] || '';
+    push({
+      job_id: jobId,
+      role: '',
+      company: '',
+      location: '',
+      url: jobId ? ('https://www.linkedin.com/jobs/view/' + jobId) : '',
+      posted: '',
+      text: el.innerText || el.textContent || '',
+    });
+  });
 
   document.querySelectorAll('[data-occludable-job-id], [data-job-id], [data-chameleon-result-urn], .job-card-container, .jobs-search-results__list-item').forEach((el) => {
     const urn = el.getAttribute('data-occludable-job-id')
@@ -288,6 +386,36 @@ class LinkedInSession:
 
         return self._call(work)
 
+    def _wait_for_results(self, page: Page) -> None:
+        try:
+            page.wait_for_function(
+                """() => {
+                  if (document.querySelector('[componentkey^="job-card-component-ref-"]')) return true;
+                  if (document.querySelector('[data-occludable-job-id], .job-card-container, .base-search-card, a[href*="/jobs/view/"]')) return true;
+                  return /"jobId"\\s*:\\s*"\\d{8,}"/.test(document.documentElement.innerHTML);
+                }""",
+                timeout=25000,
+            )
+        except Exception:
+            page.wait_for_timeout(1500)
+
+    def _scroll_results(self, page: Page) -> None:
+        # Page 1 is virtualized. Scroll the results pane so later cards mount.
+        for _ in range(12):
+            page.evaluate(
+                """() => {
+                  const cards = document.querySelectorAll('[componentkey^="job-card-component-ref-"], [data-occludable-job-id], .job-card-container, .base-search-card');
+                  const last = cards[cards.length - 1];
+                  if (last) last.scrollIntoView({block: 'end'});
+                  const root = document.querySelector('[componentkey="SearchResultsMainContent"]') || document.body;
+                  const scrollers = [...root.querySelectorAll('div')].filter((el) => el.scrollHeight > el.clientHeight + 80);
+                  scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+                  if (scrollers[0]) scrollers[0].scrollTop += 1600;
+                  else window.scrollBy(0, 1600);
+                }"""
+            )
+            page.wait_for_timeout(350)
+
     def search_page1(
         self,
         keywords: str = "Senior Cloud Engineer",
@@ -308,16 +436,21 @@ class LinkedInSession:
                 raise LinkedInLoginRequired(
                     "Sign in to LinkedIn in the browser window, then click Resume and fetch again."
                 )
-            # Signed-in results are virtualized; scroll the list so Page 1 cards load.
-            for _ in range(10):
-                page.mouse.wheel(0, 2200)
-                page.wait_for_timeout(350)
+            self._wait_for_results(page)
+            self._scroll_results(page)
             raw = page.evaluate(SCRAPE_JS)
             cards = parse_signed_in_cards(raw or [])
+            html = page.content()
             if not cards:
-                cards = parse_search_html(page.content())
+                cards = parse_search_html(html)
             if not cards:
-                raise LinkedInError("Signed-in LinkedIn search returned no job cards")
+                cards = cards_from_job_ids(job_ids_from_html(html + "\n" + page.url))
+            cards = cards[:PAGE1_LIMIT]
+            if not cards:
+                raise LinkedInError(
+                    "Signed-in LinkedIn search returned no job cards from "
+                    + page.url
+                )
             self._set(
                 status="signed_in",
                 signed_in=True,

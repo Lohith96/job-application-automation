@@ -5,6 +5,8 @@ from fastapi.testclient import TestClient
 from backend.db import init_db
 from backend.linkedin_signed import (
     LinkedInLoginRequired,
+    job_ids_from_html,
+    parse_semantic_card_text,
     parse_signed_in_cards,
     signed_in_search_url,
 )
@@ -13,7 +15,7 @@ from backend.main import app
 
 def test_signed_in_search_url_uses_member_jobs_page():
     url = signed_in_search_url("Senior Cloud Engineer", "United States", "24h", "F")
-    assert url.startswith("https://www.linkedin.com/jobs/search/?")
+    assert url.startswith("https://www.linkedin.com/jobs/search-results/?")
     assert "keywords=Senior+Cloud+Engineer" in url
     assert "location=United+States" in url
     assert "f_TPR=r86400" in url
@@ -50,6 +52,100 @@ def test_parse_signed_in_cards_keeps_personalized_order():
     assert [c.job_id for c in cards] == ["4501111111", "4502222222"]
     assert cards[0].company == "SCIENTIFIC GAMES"
     assert cards[1].role.startswith("Senior Cloud Infrastructure")
+
+
+def test_semantic_card_text_matches_signed_in_results():
+    scientific = parse_semantic_card_text(
+        "Sr. Site Reliability Engineer (SRE)\n"
+        "Sr. Site Reliability Engineer (SRE)\n"
+        "SCIENTIFIC GAMES\n"
+        "Alpharetta, GA\n"
+        "Viewed\n"
+        "Be an early applicant"
+    )
+    assert scientific["role"] == "Sr. Site Reliability Engineer (SRE)"
+    assert scientific["company"] == "SCIENTIFIC GAMES"
+    assert scientific["location"] == "Alpharetta, GA"
+
+    huma = parse_semantic_card_text(
+        "Senior Cloud Services Engineer\n"
+        "Humana\n"
+        "Fort Lauderdale, FL (Remote)\n"
+        "$106.9K/yr - $147K/yr · 401(k), +1 benefit\n"
+        "You'd be a top applicant\n"
+        "6 hours ago · Be an early applicant"
+    )
+    assert huma["role"] == "Senior Cloud Services Engineer"
+    assert huma["company"] == "Humana"
+    assert huma["location"] == "Fort Lauderdale, FL (Remote)"
+    assert huma["posted"] == "6 hours ago"
+
+
+def test_scrape_js_reads_search_results_cards_without_view_links():
+    html = """
+    <html><body>
+      <div componentkey="SearchResultsMainContent">
+        <div role="button" componentkey="job-card-component-ref-4496133934">
+          <p>Sr. Site Reliability Engineer (SRE)</p>
+          <p>SCIENTIFIC GAMES</p>
+          <p>Alpharetta, GA</p>
+          <p>Viewed</p>
+        </div>
+        <div role="button" componentkey="job-card-component-ref-4496133999">
+          <p>Senior Cloud Infrastructure Architect</p>
+          <p>ByteDance</p>
+          <p>San Jose, CA (On-site)</p>
+          <p>2 hours ago</p>
+        </div>
+      </div>
+    </body></html>
+    """
+    # Playwright's sync API needs its own process. Other tests already start a browser.
+    script = r"""
+import json, sys
+from playwright.sync_api import sync_playwright
+from backend.linkedin_signed import SCRAPE_JS
+html = sys.stdin.read()
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.set_content(html)
+    print(json.dumps(page.evaluate(SCRAPE_JS)))
+    browser.close()
+"""
+    import json
+    import subprocess
+    import sys
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        input=html,
+        text=True,
+        capture_output=True,
+        cwd=str(__import__("pathlib").Path(__file__).resolve().parent.parent),
+    )
+    assert completed.returncode == 0, completed.stderr
+    raw = json.loads(completed.stdout)
+    cards = parse_signed_in_cards(raw)
+    assert [card.job_id for card in cards] == ["4496133934", "4496133999"]
+    assert cards[0].company == "SCIENTIFIC GAMES"
+    assert cards[0].role.startswith("Sr. Site Reliability")
+    assert cards[1].company == "ByteDance"
+    assert cards[1].location.startswith("San Jose")
+    assert "jobs/view/4496133934" in cards[0].url
+
+
+def test_job_ids_from_html_prefers_card_keys():
+    html = """
+    <div componentkey="job-card-component-ref-4496133934"></div>
+    <div componentkey="job-card-component-ref-4496133999"></div>
+    <script>{"jobId":"11111111","currentJobId":"22222222"}</script>
+    """
+    assert job_ids_from_html(html) == ["4496133934", "4496133999"]
+    assert job_ids_from_html('{"jobId":"4496133934","jobId":"4496133999"}') == [
+        "4496133934",
+        "4496133999",
+    ]
 
 
 def test_fetch_requires_signed_in_linkedin(monkeypatch):
