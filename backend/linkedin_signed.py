@@ -92,7 +92,9 @@ def job_ids_from_html(html: str, limit: int = PAGE1_LIMIT) -> list[str]:
     seen: set[str] = set()
     patterns = (
         r"job-card-component-ref-(\d{8,})",
-        r'"jobId"\s*:\s*"(\d{8,})"',
+        r"urn:li:(?:fsd_)?jobPosting:(\d{8,})",
+        r'"jobPostingId"\s*:\s*"?(\d{8,})"?',
+        r'"jobId"\s*:\s*"?(\d{8,})"?',
         r"currentJobId=(\d{8,})",
         r"/jobs/view/(?:[^/?\"']*?-)?(\d{8,})",
     )
@@ -168,10 +170,19 @@ SCRAPE_JS = """
     return component ? component[1] : '';
   };
   const text = (el) => (el && (el.innerText || el.textContent) || '').replace(/\\s+/g, ' ').trim();
+  const roots = [];
+  const walk = (root) => {
+    roots.push(root);
+    root.querySelectorAll('*').forEach((el) => {
+      if (el.shadowRoot) walk(el.shadowRoot);
+    });
+  };
+  walk(document);
+  const queryAll = (selector) => roots.flatMap((root) => [...root.querySelectorAll(selector)]);
 
   // Signed-in LinkedIn now renders /jobs/search-results/ cards as buttons.
   // The job id is in componentkey, and the card usually has no /jobs/view/ link.
-  document.querySelectorAll('[componentkey^="job-card-component-ref-"]').forEach((el) => {
+  queryAll('[componentkey^="job-card-component-ref-"]').forEach((el) => {
     const key = el.getAttribute('componentkey') || '';
     const jobId = (key.match(/job-card-component-ref-(\\d{8,})/) || [])[1] || '';
     push({
@@ -185,7 +196,7 @@ SCRAPE_JS = """
     });
   });
 
-  document.querySelectorAll('[data-occludable-job-id], [data-job-id], [data-chameleon-result-urn], .job-card-container, .jobs-search-results__list-item').forEach((el) => {
+  queryAll('[data-occludable-job-id], [data-job-id], [data-chameleon-result-urn], .job-card-container, .jobs-search-results__list-item').forEach((el) => {
     const urn = el.getAttribute('data-occludable-job-id')
       || el.getAttribute('data-job-id')
       || el.getAttribute('data-chameleon-result-urn')
@@ -205,7 +216,7 @@ SCRAPE_JS = """
     });
   });
 
-  document.querySelectorAll('div.base-search-card, li').forEach((el) => {
+  queryAll('div.base-search-card, li').forEach((el) => {
     const link = el.querySelector('a[href*="/jobs/view/"], a.base-card__full-link');
     if (!link) return;
     const jobId = idFromHref(link.href);
@@ -222,6 +233,51 @@ SCRAPE_JS = """
     });
   });
   return jobs;
+}
+"""
+
+FIND_CARDS_JS = """
+() => {
+  const roots = [];
+  const walk = (root) => {
+    roots.push(root);
+    root.querySelectorAll('*').forEach((el) => {
+      if (el.shadowRoot) walk(el.shadowRoot);
+    });
+  };
+  walk(document);
+  const queryAll = (selector) => roots.flatMap((root) => [...root.querySelectorAll(selector)]);
+  const looksLikeCard = (el) => {
+    const value = (el.innerText || '').trim();
+    if (value.length < 28 || value.length > 1800) return false;
+    return /(ago|applicant|Easy Apply|Viewed|Promoted|Actively|\\$[0-9])/i.test(value);
+  };
+  const cards = [];
+  const seen = new Set();
+  const add = (el) => {
+    if (!el || seen.has(el) || !looksLikeCard(el)) return;
+    if ([...el.children].some((child) => looksLikeCard(child))) return;
+    seen.add(el);
+    const marker = String(cards.length);
+    el.setAttribute('data-jss-card', marker);
+    const key = el.getAttribute('componentkey') || '';
+    const jobId = (key.match(/job-card-component-ref-(\\d{8,})/) || [])[1] || '';
+    cards.push({ marker, job_id: jobId, text: el.innerText || '' });
+  };
+  queryAll('[componentkey^="job-card-component-ref-"]').forEach(add);
+  if (!cards.length) {
+    const lists = queryAll('div').filter((div) => {
+      const kids = [...div.children];
+      const cardKids = kids.filter((el) => el.tagName === 'DIV' && looksLikeCard(el));
+      const rules = kids.filter((el) => el.tagName === 'HR').length;
+      return cardKids.length >= 2 && (rules >= 1 || cardKids.length >= 3);
+    });
+    lists.sort((a, b) => b.children.length - a.children.length);
+    const list = lists[0];
+    if (list) [...list.children].forEach((el) => { if (el.tagName === 'DIV') add(el); });
+  }
+  if (!cards.length) queryAll('div, li, article').forEach(add);
+  return cards;
 }
 """
 
@@ -392,6 +448,7 @@ class LinkedInSession:
                 """() => {
                   if (document.querySelector('[componentkey^="job-card-component-ref-"]')) return true;
                   if (document.querySelector('[data-occludable-job-id], .job-card-container, .base-search-card, a[href*="/jobs/view/"]')) return true;
+                  if (/\\b\\d+\\+?\\s+results\\b/i.test(document.body ? document.body.innerText : '')) return true;
                   return /"jobId"\\s*:\\s*"\\d{8,}"/.test(document.documentElement.innerHTML);
                 }""",
                 timeout=25000,
@@ -401,20 +458,8 @@ class LinkedInSession:
 
     def _scroll_results(self, page: Page) -> None:
         # Page 1 is virtualized. Scroll the results pane so later cards mount.
-        for _ in range(12):
-            page.evaluate(
-                """() => {
-                  const cards = document.querySelectorAll('[componentkey^="job-card-component-ref-"], [data-occludable-job-id], .job-card-container, .base-search-card');
-                  const last = cards[cards.length - 1];
-                  if (last) last.scrollIntoView({block: 'end'});
-                  const root = document.querySelector('[componentkey="SearchResultsMainContent"]') || document.body;
-                  const scrollers = [...root.querySelectorAll('div')].filter((el) => el.scrollHeight > el.clientHeight + 80);
-                  scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
-                  if (scrollers[0]) scrollers[0].scrollTop += 1600;
-                  else window.scrollBy(0, 1600);
-                }"""
-            )
-            page.wait_for_timeout(350)
+        for _ in range(8):
+            self._scroll_results_once(page)
 
     def search_page1(
         self,
@@ -426,31 +471,69 @@ class LinkedInSession:
         def work() -> list[JobCard]:
             page = self._launch()
             url = signed_in_search_url(keywords, location, time_filter, job_type)
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(2000)
-            if not self._refresh_signed_in_flag(page):
-                self._set(
-                    status="waiting_for_login",
-                    message="Signed-in LinkedIn search needs a login. Sign in in the browser window, then Resume.",
-                )
-                raise LinkedInLoginRequired(
-                    "Sign in to LinkedIn in the browser window, then click Resume and fetch again."
-                )
-            self._wait_for_results(page)
-            self._scroll_results(page)
-            raw = page.evaluate(SCRAPE_JS)
-            cards = parse_signed_in_cards(raw or [])
-            html = page.content()
-            if not cards:
-                cards = parse_search_html(html)
-            if not cards:
-                cards = cards_from_job_ids(job_ids_from_html(html + "\n" + page.url))
-            cards = cards[:PAGE1_LIMIT]
-            if not cards:
-                raise LinkedInError(
-                    "Signed-in LinkedIn search returned no job cards from "
-                    + page.url
-                )
+            responses = []
+
+            def on_response(response) -> None:
+                try:
+                    url = response.url
+                    if "linkedin.com" not in url or response.status != 200:
+                        return
+                    if any(token in url for token in ("job", "voyager", "search", "graphql")):
+                        responses.append(response)
+                except Exception:
+                    return
+
+            page.on("response", on_response)
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(2000)
+                if not self._refresh_signed_in_flag(page):
+                    self._set(
+                        status="waiting_for_login",
+                        message="Signed-in LinkedIn search needs a login. Sign in in the browser window, then Resume.",
+                    )
+                    raise LinkedInLoginRequired(
+                        "Sign in to LinkedIn in the browser window, then click Resume and fetch again."
+                    )
+                self._wait_for_results(page)
+                self._scroll_results(page)
+                raw = page.evaluate(SCRAPE_JS)
+                cards = parse_signed_in_cards(raw or [])
+                if len(cards) < 3:
+                    clicked = self._collect_cards_by_click(page)
+                    if len(clicked) > len(cards):
+                        cards = clicked
+                html = page.content()
+                if not cards:
+                    cards = parse_search_html(html)
+                if not cards:
+                    blobs = []
+                    for response in responses:
+                        try:
+                            blobs.append(response.text())
+                        except Exception:
+                            continue
+                    blob = "\n".join([html, page.url, *blobs])
+                    cards = cards_from_job_ids(job_ids_from_html(blob))
+                cards = cards[:PAGE1_LIMIT]
+                if not cards:
+                    debug_dir = self._save_debug(page)
+                    title = ""
+                    try:
+                        title = page.title()
+                    except Exception:
+                        title = ""
+                    raise LinkedInError(
+                        "Signed-in LinkedIn search returned no job cards from "
+                        + page.url
+                        + (f" ({title})" if title else "")
+                        + f". A debug snapshot was saved in {debug_dir}."
+                    )
+            finally:
+                try:
+                    page.remove_listener("response", on_response)
+                except Exception:
+                    pass
             self._set(
                 status="signed_in",
                 signed_in=True,
@@ -459,7 +542,90 @@ class LinkedInSession:
             )
             return cards
 
-        return self._call(work)
+        return self._call(work, timeout=300)
+
+    def _collect_cards_by_click(self, page: Page) -> list[JobCard]:
+        """Read job ids from the current results page.
+
+        Newer signed-in cards often have no link and no id attribute. Clicking a
+        card sets currentJobId in the address bar, which is the id LinkedIn shows.
+        """
+        found: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for _ in range(8):
+            cards = page.evaluate(FIND_CARDS_JS) or []
+            new_this_round = 0
+            for card in cards:
+                marker = str(card.get("marker") or "")
+                text = card.get("text") or ""
+                job_id = str(card.get("job_id") or "")
+                if not job_id and marker:
+                    before = job_id_from_href(page.url) or ""
+                    try:
+                        page.locator(f'[data-jss-card="{marker}"]').first.scroll_into_view_if_needed()
+                        page.locator(f'[data-jss-card="{marker}"]').first.click(timeout=3000)
+                        page.wait_for_function(
+                            """(prev) => {
+                              const id = new URL(location.href).searchParams.get('currentJobId') || '';
+                              return Boolean(id) && id !== prev;
+                            }""",
+                            arg=before,
+                            timeout=2500,
+                        )
+                    except Exception:
+                        pass
+                    after = job_id_from_href(page.url) or ""
+                    if after and after != before:
+                        job_id = after
+                    elif after and not found:
+                        job_id = after
+                if not job_id or job_id in seen:
+                    continue
+                seen.add(job_id)
+                found.append(
+                    {
+                        "job_id": job_id,
+                        "text": text,
+                        "url": f"https://www.linkedin.com/jobs/view/{job_id}",
+                    }
+                )
+                new_this_round += 1
+                if len(found) >= PAGE1_LIMIT:
+                    return parse_signed_in_cards(found)
+            self._scroll_results_once(page)
+            if found and new_this_round == 0:
+                break
+        return parse_signed_in_cards(found)
+
+    def _scroll_results_once(self, page: Page) -> None:
+        page.evaluate(
+            """() => {
+              const cards = document.querySelectorAll('[data-jss-card], [componentkey^="job-card-component-ref-"], [data-occludable-job-id], .job-card-container, .base-search-card');
+              const last = cards[cards.length - 1];
+              if (last) last.scrollIntoView({block: 'end'});
+              const root = document.querySelector('[componentkey="SearchResultsMainContent"], [data-testid="lazy-column"]') || document.body;
+              const scrollers = [...root.querySelectorAll('div')].filter((el) => el.scrollHeight > el.clientHeight + 80);
+              scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+              if (scrollers[0]) scrollers[0].scrollTop += 1600;
+              else window.scrollBy(0, 1600);
+            }"""
+        )
+        page.wait_for_timeout(400)
+
+    def _save_debug(self, page: Page) -> str:
+        folder = DATA_DIR / "linkedin-debug"
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            page.screenshot(path=str(folder / "last-search.png"), full_page=True)
+        except Exception:
+            pass
+        try:
+            (folder / "last-search.html").write_text(page.content(), encoding="utf-8")
+            (folder / "last-search.txt").write_text(page.inner_text("body")[:20000], encoding="utf-8")
+            (folder / "last-search-url.txt").write_text(page.url, encoding="utf-8")
+        except Exception:
+            pass
+        return str(folder)
 
     def fetch_detail(self, job_id: str) -> dict[str, str]:
         def work() -> dict[str, str]:

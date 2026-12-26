@@ -274,7 +274,12 @@ export default function App() {
               {visibleJobs.length > 0 && !linkedin.signed_in && (
                 <p className="muted">These cards are from an earlier public/guest fetch. Sign in and fetch again to load your LinkedIn results.</p>
               )}
-              {visibleJobs.length === 0 && <p className="muted">No jobs stored yet. Sign in to LinkedIn, then Fetch Page 1.</p>}
+              {jobs.length === 0 && <p className="muted">No jobs stored yet. Sign in to LinkedIn, then Fetch Page 1.</p>}
+              {jobs.length > 0 && visibleJobs.length === 0 && (
+                <p className="muted">
+                  {jobs.length} jobs were fetched, but every one is filtered. Check Show filtered postings to review them.
+                </p>
+              )}
               {visibleJobs.map((job) => (
                 <div className="job" key={job.job_id}>
                   <div>
