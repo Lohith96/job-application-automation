@@ -1,0 +1,15 @@
+{
+  "full_name": "Alex Example",
+  "email": "alex.example@email.com",
+  "phone": "+1 (555) 010-0100",
+  "linkedin_url": "https://www.linkedin.com/in/example",
+  "location": "United States",
+  "work_authorization": "Authorized to work in the United States",
+  "requires_sponsorship": false,
+  "salary_expectation": "160000",
+  "willing_to_relocate": true,
+  "relocation_preferences": "Open to remote or hybrid roles in the United States",
+  "years_of_experience": "6",
+  "notice_period": "2 weeks",
+  "website": ""
+}

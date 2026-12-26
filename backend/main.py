@@ -1,0 +1,546 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .ai.adapter import PasteRequired, available_providers, get_adapter
+from .ai.payload import build_tailor_payload, payload_token_estimate
+from .apply.engine import ENGINE
+from .db import (
+    export_rows,
+    get_job,
+    init_db,
+    list_jobs,
+    seen_job_ids,
+    update_job,
+    upsert_job,
+    utcnow,
+)
+from .filenames import resume_filename
+from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited
+from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
+from .pdf_pages import convert_docx_to_pdf
+from .resume_docx import compare_formatting, parse_resume
+from .scoring import evaluate_job
+from .settings_store import (
+    env_keys,
+    load_config,
+    load_profile,
+    output_dir,
+    save_config,
+    save_profile,
+)
+from .tailor import TailorError, preview_payload, tailor_resume
+
+ensure_data_dirs()
+init_db()
+
+app = FastAPI(title="Job Search Automation", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class FetchRequest(BaseModel):
+    keywords: str | None = None
+    location: str | None = None
+    time_filter: str | None = None
+    fetch_details: bool = True
+
+
+class ConfigUpdate(BaseModel):
+    data: dict[str, Any]
+
+
+class ProfileUpdate(BaseModel):
+    data: dict[str, Any]
+
+
+class ReviseRequest(BaseModel):
+    instruction: str = Field(min_length=1)
+
+
+class PasteRequest(BaseModel):
+    json_text: str
+
+
+class ApplyRequest(BaseModel):
+    apply_url: str | None = None
+    headless: bool | None = None
+
+
+def current_resume_path() -> Path:
+    cfg_path = DATA_DIR / "current_resume.txt"
+    if cfg_path.exists():
+        path = Path(cfg_path.read_text(encoding="utf-8").strip())
+        if path.exists():
+            return path
+    raise HTTPException(400, "Upload a .docx resume first")
+
+
+def set_current_resume(path: Path) -> None:
+    (DATA_DIR / "current_resume.txt").write_text(str(path), encoding="utf-8")
+
+
+def require_job(job_id: str) -> dict[str, Any]:
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, f"Unknown job {job_id}")
+    return job
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "service": "job-search-automation"}
+
+
+@app.get("/api/providers")
+def providers() -> dict[str, Any]:
+    return {"providers": available_providers(), "keys": env_keys(), "active": load_config().get("ai_provider")}
+
+
+@app.get("/api/config")
+def get_config() -> dict[str, Any]:
+    return load_config()
+
+
+@app.put("/api/config")
+def put_config(body: ConfigUpdate) -> dict[str, Any]:
+    return save_config(body.data)
+
+
+@app.get("/api/profile")
+def get_profile() -> dict[str, Any]:
+    return load_profile()
+
+
+@app.put("/api/profile")
+def put_profile(body: ProfileUpdate) -> dict[str, Any]:
+    return save_profile(body.data)
+
+
+@app.post("/api/resume/upload")
+async def upload_resume(file: UploadFile = File(...)) -> dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".docx"):
+        raise HTTPException(400, "Resume must be a .docx file")
+    dest = DATA_DIR / "resumes" / "base_resume.docx"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("wb") as fh:
+        shutil.copyfileobj(file.file, fh)
+    parsed = parse_resume(dest)
+    if not parsed.slots:
+        raise HTTPException(400, "Could not find resume bullet or skill slots in the .docx")
+    set_current_resume(dest)
+    pdf = convert_docx_to_pdf(dest, DATA_DIR / "pdfs" / "base_resume.pdf")
+    from .pdf_pages import count_pdf_pages
+
+    pages = count_pdf_pages(pdf)
+    return {
+        "path": str(dest),
+        "name": parsed.name,
+        "slot_count": len(parsed.slots),
+        "pages": pages,
+        "preview": parsed.paragraphs,
+        "slots": parsed.payload_slots(),
+    }
+
+
+@app.get("/api/resume/current")
+def resume_current() -> dict[str, Any]:
+    try:
+        path = current_resume_path()
+    except HTTPException:
+        return {"loaded": False}
+    parsed = parse_resume(path)
+    return {
+        "loaded": True,
+        "path": str(path),
+        "name": parsed.name,
+        "preview": parsed.paragraphs,
+        "slots": parsed.payload_slots(),
+    }
+
+
+@app.post("/api/jobs/fetch")
+def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
+    cfg = load_config()
+    keywords = body.keywords or cfg.get("keywords") or "Senior Cloud Engineer"
+    location = body.location or cfg.get("location") or "United States"
+    time_filter = body.time_filter or cfg.get("time_filter") or "24h"
+    try:
+        resume = parse_resume(current_resume_path())
+    except HTTPException:
+        resume = None
+    client = LinkedInClient(min_interval=float(cfg.get("linkedin_min_interval_seconds") or 1.4))
+    skip = seen_job_ids()
+    try:
+        cards = client.search_page1(
+            keywords=keywords,
+            location=location,
+            time_filter=time_filter,
+            job_type=str(cfg.get("job_type") or "F"),
+        )
+    except LinkedInRateLimited as exc:
+        raise HTTPException(429, str(exc)) from exc
+    except LinkedInError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+    page1_ids = [c.job_id for c in cards]
+    new_cards = [c for c in cards if c.job_id not in skip]
+    stored = []
+    errors = []
+    for card in new_cards:
+        jd = card.jd_snapshot
+        if body.fetch_details:
+            try:
+                detail = client.fetch_detail(card.job_id)
+                card.role = detail.get("role") or card.role
+                card.company = detail.get("company") or card.company
+                card.location = detail.get("location") or card.location
+                jd = detail.get("jd_snapshot") or jd
+            except LinkedInRateLimited as exc:
+                errors.append(str(exc))
+                jd = jd or f"{card.role}\n{card.company}\n{card.location}"
+            except LinkedInError as exc:
+                errors.append(f"{card.job_id}: {exc}")
+                jd = jd or f"{card.role}\n{card.company}\n{card.location}"
+        evaluation = {
+            "fit_score": 0,
+            "fit_reasons": ["Upload a resume to score this posting"],
+            "filter_flags": [],
+            "filtered_out": False,
+        }
+        if resume is not None:
+            evaluation = evaluate_job(
+                resume, company=card.company, role=card.role, jd=jd, config=cfg
+            )
+        job = upsert_job(
+            {
+                "job_id": card.job_id,
+                "company": card.company,
+                "role": card.role,
+                "url": card.url,
+                "location": card.location,
+                "jd_snapshot": jd,
+                "time_filter": time_filter,
+                "status": "new",
+                **evaluation,
+            }
+        )
+        stored.append(job)
+    return {
+        "keywords": keywords,
+        "location": location,
+        "time_filter": time_filter,
+        "page1_count": len(cards),
+        "page1_ids": page1_ids,
+        "new_count": len(stored),
+        "skipped_duplicates": len(cards) - len(new_cards),
+        "jobs": stored,
+        "errors": errors,
+    }
+
+
+@app.get("/api/jobs")
+def jobs(include_filtered: bool = True, status: str | None = None) -> dict[str, Any]:
+    return {"jobs": list_jobs(status=status, include_filtered=include_filtered)}
+
+
+@app.get("/api/jobs/{job_id}")
+def job_detail(job_id: str) -> dict[str, Any]:
+    job = require_job(job_id)
+    base = None
+    tailored = None
+    try:
+        base = preview_payload(current_resume_path())
+    except HTTPException:
+        base = None
+    tailored_path = DATA_DIR / "tailored" / f"{job_id}.docx"
+    if tailored_path.exists():
+        tailored = preview_payload(tailored_path)
+    return {"job": job, "base_resume": base, "tailored_resume": tailored}
+
+
+@app.post("/api/jobs/{job_id}/skip")
+def skip_job(job_id: str) -> dict[str, Any]:
+    require_job(job_id)
+    return update_job(job_id, status="skipped", reviewed_at=utcnow())
+
+
+@app.post("/api/jobs/{job_id}/approve-jd")
+def approve_jd(job_id: str) -> dict[str, Any]:
+    job = require_job(job_id)
+    base = current_resume_path()
+    update_job(job_id, status="approved_jd", reviewed_at=utcnow())
+    adapter = get_adapter()
+    try:
+        result = tailor_resume(
+            base_docx=base,
+            job_id=job_id,
+            jd_text=job["jd_snapshot"],
+            adapter=adapter,
+        )
+    except PasteRequired as exc:
+        parsed = parse_resume(base)
+        payload = build_tailor_payload(parsed.payload_slots(), job["jd_snapshot"])
+        return {
+            "mode": "paste",
+            "prompt": exc.prompt,
+            "payload": payload,
+            "token_estimate": payload_token_estimate(payload),
+            "job": get_job(job_id),
+        }
+    except TailorError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, str(exc)) from exc
+    job = update_job(
+        job_id,
+        status="tailored",
+        tailored_slots=result["slots"],
+        diff_json=result["diff"],
+    )
+    return {"mode": "auto", "job": job, "result": _public_tailor(result)}
+
+
+@app.post("/api/jobs/{job_id}/paste-tailor")
+def paste_tailor(job_id: str, body: PasteRequest) -> dict[str, Any]:
+    job = require_job(job_id)
+    try:
+        pasted = json.loads(body.json_text)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, f"Pasted JSON is invalid: {exc}") from exc
+    try:
+        result = tailor_resume(
+            base_docx=current_resume_path(),
+            job_id=job_id,
+            jd_text=job["jd_snapshot"],
+            adapter=get_adapter("paste"),
+            pasted_json=pasted,
+        )
+    except TailorError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    job = update_job(
+        job_id,
+        status="tailored",
+        tailored_slots=result["slots"],
+        diff_json=result["diff"],
+    )
+    return {"mode": "paste", "job": job, "result": _public_tailor(result)}
+
+
+@app.post("/api/jobs/{job_id}/revise")
+def revise_job(job_id: str, body: ReviseRequest) -> dict[str, Any]:
+    job = require_job(job_id)
+    adapter = get_adapter()
+    current = job.get("tailored_slots") or parse_resume(current_resume_path()).payload_slots()
+    try:
+        result = tailor_resume(
+            base_docx=current_resume_path(),
+            job_id=job_id,
+            jd_text=job["jd_snapshot"],
+            adapter=adapter,
+            instruction=body.instruction,
+            current_slots=current,
+        )
+    except PasteRequired as exc:
+        return {
+            "mode": "paste",
+            "prompt": exc.prompt,
+            "job": job,
+        }
+    except TailorError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    job = update_job(
+        job_id,
+        status="tailored",
+        tailored_slots=result["slots"],
+        diff_json=result["diff"],
+    )
+    return {"mode": "auto", "job": job, "result": _public_tailor(result)}
+
+
+@app.post("/api/jobs/{job_id}/paste-revise")
+def paste_revise(job_id: str, body: PasteRequest) -> dict[str, Any]:
+    return paste_tailor(job_id, body)
+
+
+@app.post("/api/jobs/{job_id}/approve-resume")
+def approve_resume(job_id: str) -> dict[str, Any]:
+    job = require_job(job_id)
+    tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
+    if not tailored.exists():
+        raise HTTPException(400, "Tailor the resume before approving it")
+    cfg = load_config()
+    filename = resume_filename(
+        str(cfg.get("resume_filename_prefix") or "Lohith_resume"),
+        job["company"],
+        job["role"],
+        ".docx",
+    )
+    dest = output_dir() / filename
+    shutil.copy2(tailored, dest)
+    pdf_dest = ""
+    if cfg.get("save_pdf", True):
+        pdf_name = resume_filename(
+            str(cfg.get("resume_filename_prefix") or "Lohith_resume"),
+            job["company"],
+            job["role"],
+            ".pdf",
+        )
+        pdf_path = output_dir() / pdf_name
+        convert_docx_to_pdf(dest, pdf_path)
+        pdf_dest = str(pdf_path)
+    fmt = compare_formatting(current_resume_path(), dest)
+    job = update_job(
+        job_id,
+        status="resume_approved",
+        saved_resume_path=str(dest),
+        saved_pdf_path=pdf_dest,
+    )
+    return {"job": job, "saved_resume_path": str(dest), "saved_pdf_path": pdf_dest, "formatting": fmt}
+
+
+@app.get("/api/jobs/{job_id}/preview")
+def job_preview(job_id: str) -> dict[str, Any]:
+    require_job(job_id)
+    tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
+    path = tailored if tailored.exists() else current_resume_path()
+    return preview_payload(path)
+
+
+@app.get("/api/jobs/{job_id}/pdf")
+def job_pdf(job_id: str):
+    require_job(job_id)
+    pdf = DATA_DIR / "pdfs" / f"{job_id}.pdf"
+    if not pdf.exists():
+        tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
+        source = tailored if tailored.exists() else current_resume_path()
+        convert_docx_to_pdf(source, pdf)
+    return FileResponse(pdf, media_type="application/pdf")
+
+
+@app.post("/api/jobs/{job_id}/apply")
+def apply_job(job_id: str, body: ApplyRequest) -> dict[str, Any]:
+    job = require_job(job_id)
+    if job["status"] not in {"resume_approved", "applied"}:
+        raise HTTPException(400, "Approve the resume before applying")
+    resume_path = job.get("saved_resume_path") or ""
+    if not resume_path or not Path(resume_path).exists():
+        raise HTTPException(400, "Saved resume file is missing")
+    url = body.apply_url or job.get("url")
+    try:
+        state = ENGINE.start(
+            job_id=job_id,
+            apply_url=url,
+            resume_path=resume_path,
+            jd_text=job.get("jd_snapshot") or "",
+            headless=body.headless,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return state
+
+
+@app.get("/api/apply/status")
+def apply_status() -> dict[str, Any]:
+    return ENGINE.snapshot()
+
+
+@app.post("/api/apply/resume")
+def apply_resume() -> dict[str, Any]:
+    return ENGINE.resume_after_user()
+
+
+@app.post("/api/apply/stop")
+def apply_stop() -> dict[str, Any]:
+    return ENGINE.stop()
+
+
+@app.get("/api/tracker")
+def tracker() -> dict[str, Any]:
+    jobs = list_jobs(include_filtered=True)
+    counts: dict[str, int] = {}
+    for job in jobs:
+        counts[job["status"]] = counts.get(job["status"], 0) + 1
+    return {"jobs": jobs, "counts": counts}
+
+
+@app.get("/api/tracker/export.csv")
+def tracker_csv():
+    rows = export_rows()
+    buf = io.StringIO()
+    fieldnames = [
+        "job_id",
+        "company",
+        "role",
+        "url",
+        "location",
+        "fit_score",
+        "filter_flags",
+        "status",
+        "saved_resume_path",
+        "saved_pdf_path",
+        "confirmation_notes",
+        "created_at",
+        "updated_at",
+        "reviewed_at",
+        "jd_snapshot",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=job_tracker.csv"},
+    )
+
+
+def _public_tailor(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "docx_path": result["docx_path"],
+        "pdf_path": result["pdf_path"],
+        "pages": result["pages"],
+        "slots": result["slots"],
+        "preview": result["preview"],
+        "diff": result["diff"],
+        "history": result["history"],
+    }
+
+
+if FRONTEND_DIST.exists():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+
+    @app.get("/{full_path:path}")
+    def spa(full_path: str):
+        index = FRONTEND_DIST / "index.html"
+        file_path = FRONTEND_DIST / full_path
+        if full_path and file_path.exists() and file_path.is_file():
+            return FileResponse(file_path)
+        if index.exists():
+            return FileResponse(index)
+        return HTMLResponse("<h1>Frontend is not built</h1>", status_code=503)
+else:
+
+    @app.get("/")
+    def root():
+        return {
+            "ok": True,
+            "message": "Backend is running. Build the frontend with `npm run build` in frontend/.",
+        }

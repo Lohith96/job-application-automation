@@ -1,3 +1,147 @@
-# New repo
+# Job Search Studio
 
-This repo was created by a Cursor cloud agent.
+Local web application for a one-page `.docx` resume workflow:
+
+1. Fetch LinkedIn Page 1 jobs for a keyword search.
+2. Pre-filter and score each posting against the uploaded resume.
+3. Review the JD beside the resume, tailor bullets/skills in place, and keep the file to one page.
+4. Save `Lohith_resume_{company}_{role}.docx` and optionally apply with Playwright.
+
+The uploaded `.docx` is the only resume source of truth. There is no separate master experience bank.
+
+## Requirements
+
+- Python 3.11+
+- Node.js 18+
+- LibreOffice (`soffice`) for headless PDF conversion and the 1-page check
+- Playwright Chromium (installed by the start script)
+
+### macOS
+
+```bash
+brew install python node libreoffice
+xcode-select --install   # if needed for native wheels
+./start.sh
+```
+
+If LibreOffice is installed as an app bundle, the backend also looks for:
+
+`/Applications/LibreOffice.app/Contents/MacOS/soffice`
+
+### Linux
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3 python3-venv python3-pip nodejs npm libreoffice poppler-utils
+./start.sh
+```
+
+### Windows
+
+1. Install [Python 3](https://www.python.org/downloads/), [Node.js](https://nodejs.org/), and [LibreOffice](https://www.libreoffice.org/).
+2. Add LibreOffice to PATH, or set `LIBREOFFICE_PATH` to `C:\Program Files\LibreOffice\program\soffice.exe`.
+3. In PowerShell or Command Prompt:
+
+```bat
+start.bat
+```
+
+## One-command launch
+
+macOS / Linux:
+
+```bash
+./start.sh
+```
+
+Windows:
+
+```bat
+start.bat
+```
+
+The launcher creates a virtualenv, installs Python and Node dependencies, builds the React UI, and starts FastAPI at [http://127.0.0.1:8787](http://127.0.0.1:8787).
+
+Manual start:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python -m playwright install chromium
+cd frontend && npm install && npm run build && cd ..
+python -m backend
+```
+
+## First-run setup
+
+1. Copy `profile.example.json` to `profile.json` and fill contact info, work authorization, salary expectations, and relocation preferences. `start.sh` / `start.bat` do this automatically if `profile.json` is missing.
+2. Optionally copy `.env.example` to `.env` and add API keys.
+3. Open the UI and upload your existing 1-page `.docx` resume. Do not commit a personal resume; `*.docx` is gitignored except `fixtures/sample_resume.docx`.
+
+## Using the app
+
+### Fetch
+
+- Default search: `"Senior Cloud Engineer"`, full-time, United States, past 24 hours (`f_TPR=r86400`).
+- Toggle **Past week** for `f_TPR=r604800`.
+- Keywords and location are editable.
+- Jobs are pulled from LinkedIn's public guest endpoint with rate limiting and HTTP 429 handling.
+- SQLite deduplicates by LinkedIn `job_id`, so reviewed or reposted roles do not reappear.
+- Each posting is scored against the resume. Staffing agencies, clearance/citizenship-only roles, and configurable dealbreakers are flagged.
+
+### Review and tailor
+
+- Open a job, then **Approve JD** or **Skip**.
+- Tailoring sends only parsed bullet/skill slots and cleaned JD text to the selected AI provider.
+- The JD stays on the left and the updated resume preview on the right. Toggle **Diff view** to highlight changes.
+- Use the revision box until you click **Approve Resume**.
+- After every tailor/revision pass, LibreOffice renders a PDF and the app enforces a strict 1-page result, shortening the longest modified bullets by 10–15% if needed.
+- Approved files are saved to `~/Documents/jobs/Lohith_resume_{company}_{role}.docx` (directory and prefix are configurable) plus an optional PDF.
+
+### AI providers
+
+Switch providers in **Settings**:
+
+| Mode | How it authenticates |
+| --- | --- |
+| Copy prompt / paste JSON | No keys or CLIs. Copy the prompt, run it in any chat UI, paste JSON back. |
+| OpenAI API / Anthropic API / xAI API | Keys in `.env` |
+| Codex CLI | ChatGPT Plus OAuth via the `codex` CLI |
+| ChatGPT web | Persistent Playwright session on `chatgpt.com` |
+| Claude Code CLI | Claude Pro/Max OAuth via the `claude` CLI |
+| Claude web | Persistent Playwright session on `claude.ai` |
+| Grok web | SuperGrok persistent Playwright session on `grok.com` |
+| Local mock | Offline deterministic tailor for tests |
+
+If a consumer web UI changes, use Copy/Paste JSON mode.
+
+### Apply with AI
+
+After **Approve Resume**, **Apply with AI** opens a persistent Playwright browser:
+
+- Sign-in, sign-up, 2FA, and CAPTCHA walls pause the workflow. Complete them in the visible browser, then click **Resume after sign-in**.
+- The engine fills `profile.json` fields, uploads the tailored `.docx`, drafts screening answers, submits, and stores confirmation text plus a screenshot.
+- Human-like delays and a daily apply cap are configurable in Settings.
+
+### Tracker
+
+The tracker stores job id, company, role, URL, full JD snapshot, fit score, filter flags, saved resume path, diff JSON, status, confirmation notes, and timestamps. Export CSV from the Tracker view.
+
+## Tests
+
+```bash
+source .venv/bin/activate
+pytest -q
+```
+
+To include a private resume in local verification without committing it:
+
+```bash
+REAL_RESUME_PATH=/path/to/your_resume.docx pytest -q
+```
+
+## Privacy
+
+- Personal resumes, `profile.json`, `.env`, SQLite databases, and browser profiles stay local and are gitignored.
+- The committed fixture is an anonymized sample (`fixtures/sample_resume.docx`).

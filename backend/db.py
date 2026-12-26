@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .paths import db_path, ensure_data_dirs
+
+STATUSES = (
+    "new",
+    "approved_jd",
+    "tailored",
+    "resume_approved",
+    "applied",
+    "skipped",
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    company TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    jd_snapshot TEXT NOT NULL DEFAULT '',
+    fit_score REAL NOT NULL DEFAULT 0,
+    fit_reasons TEXT NOT NULL DEFAULT '[]',
+    filter_flags TEXT NOT NULL DEFAULT '[]',
+    filtered_out INTEGER NOT NULL DEFAULT 0,
+    saved_resume_path TEXT NOT NULL DEFAULT '',
+    saved_pdf_path TEXT NOT NULL DEFAULT '',
+    diff_json TEXT NOT NULL DEFAULT '{}',
+    tailored_slots TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'new',
+    confirmation_notes TEXT NOT NULL DEFAULT '',
+    confirmation_screenshot TEXT NOT NULL DEFAULT '',
+    time_filter TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    reviewed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS seen_jobs (
+    job_id TEXT PRIMARY KEY,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS apply_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_apply (
+    day TEXT PRIMARY KEY,
+    count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_jobs_filtered ON jobs(filtered_out);
+"""
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def today_stamp() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+@contextmanager
+def connect(path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    ensure_data_dirs()
+    db = path or db_path()
+    conn = sqlite3.connect(str(db), timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(path: Path | None = None) -> None:
+    with connect(path) as conn:
+        conn.executescript(SCHEMA)
+
+
+def _row_to_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    job = dict(row)
+    job["fit_reasons"] = json.loads(job.get("fit_reasons") or "[]")
+    job["filter_flags"] = json.loads(job.get("filter_flags") or "[]")
+    job["diff_json"] = json.loads(job.get("diff_json") or "{}")
+    job["tailored_slots"] = json.loads(job.get("tailored_slots") or "{}")
+    job["filtered_out"] = bool(job.get("filtered_out"))
+    return job
+
+
+def seen_job_ids(path: Path | None = None) -> set[str]:
+    with connect(path) as conn:
+        rows = conn.execute("SELECT job_id FROM seen_jobs").fetchall()
+        existing = conn.execute("SELECT job_id FROM jobs").fetchall()
+    return {r["job_id"] for r in rows} | {r["job_id"] for r in existing}
+
+
+def mark_seen(job_id: str, path: Path | None = None) -> None:
+    now = utcnow()
+    with connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO seen_jobs(job_id, first_seen_at, last_seen_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
+            """,
+            (job_id, now, now),
+        )
+
+
+def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
+    now = utcnow()
+    payload = {
+        "job_id": str(job["job_id"]),
+        "company": job.get("company") or "",
+        "role": job.get("role") or "",
+        "url": job.get("url") or "",
+        "location": job.get("location") or "",
+        "jd_snapshot": job.get("jd_snapshot") or "",
+        "fit_score": float(job.get("fit_score") or 0),
+        "fit_reasons": json.dumps(job.get("fit_reasons") or []),
+        "filter_flags": json.dumps(job.get("filter_flags") or []),
+        "filtered_out": 1 if job.get("filtered_out") else 0,
+        "saved_resume_path": job.get("saved_resume_path") or "",
+        "saved_pdf_path": job.get("saved_pdf_path") or "",
+        "diff_json": json.dumps(job.get("diff_json") or {}),
+        "tailored_slots": json.dumps(job.get("tailored_slots") or {}),
+        "status": job.get("status") or "new",
+        "confirmation_notes": job.get("confirmation_notes") or "",
+        "confirmation_screenshot": job.get("confirmation_screenshot") or "",
+        "time_filter": job.get("time_filter") or "",
+        "created_at": job.get("created_at") or now,
+        "updated_at": now,
+        "reviewed_at": job.get("reviewed_at") or "",
+    }
+    with connect(path) as conn:
+        existing = conn.execute(
+            "SELECT created_at, status FROM jobs WHERE job_id = ?", (payload["job_id"],)
+        ).fetchone()
+        if existing:
+            payload["created_at"] = existing["created_at"]
+            if not job.get("status"):
+                payload["status"] = existing["status"]
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, company, role, url, location, jd_snapshot, fit_score, fit_reasons,
+                filter_flags, filtered_out, saved_resume_path, saved_pdf_path, diff_json,
+                tailored_slots, status, confirmation_notes, confirmation_screenshot,
+                time_filter, created_at, updated_at, reviewed_at
+            ) VALUES (
+                :job_id, :company, :role, :url, :location, :jd_snapshot, :fit_score, :fit_reasons,
+                :filter_flags, :filtered_out, :saved_resume_path, :saved_pdf_path, :diff_json,
+                :tailored_slots, :status, :confirmation_notes, :confirmation_screenshot,
+                :time_filter, :created_at, :updated_at, :reviewed_at
+            )
+            ON CONFLICT(job_id) DO UPDATE SET
+                company = excluded.company,
+                role = excluded.role,
+                url = excluded.url,
+                location = excluded.location,
+                jd_snapshot = excluded.jd_snapshot,
+                fit_score = excluded.fit_score,
+                fit_reasons = excluded.fit_reasons,
+                filter_flags = excluded.filter_flags,
+                filtered_out = excluded.filtered_out,
+                saved_resume_path = excluded.saved_resume_path,
+                saved_pdf_path = excluded.saved_pdf_path,
+                diff_json = excluded.diff_json,
+                tailored_slots = excluded.tailored_slots,
+                status = excluded.status,
+                confirmation_notes = excluded.confirmation_notes,
+                confirmation_screenshot = excluded.confirmation_screenshot,
+                time_filter = excluded.time_filter,
+                updated_at = excluded.updated_at,
+                reviewed_at = excluded.reviewed_at
+            """,
+            payload,
+        )
+        now_seen = utcnow()
+        conn.execute(
+            """
+            INSERT INTO seen_jobs(job_id, first_seen_at, last_seen_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
+            """,
+            (payload["job_id"], now_seen, now_seen),
+        )
+    stored = get_job(payload["job_id"], path)
+    assert stored is not None
+    return stored
+
+
+def get_job(job_id: str, path: Path | None = None) -> dict[str, Any] | None:
+    with connect(path) as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    return _row_to_job(row)
+
+
+def list_jobs(
+    *,
+    status: str | None = None,
+    include_filtered: bool = True,
+    include_reviewed: bool = True,
+    path: Path | None = None,
+) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    args: list[Any] = []
+    if status:
+        clauses.append("status = ?")
+        args.append(status)
+    if not include_filtered:
+        clauses.append("filtered_out = 0")
+    if not include_reviewed:
+        clauses.append("status = 'new'")
+    sql = f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} ORDER BY fit_score DESC, created_at DESC"
+    with connect(path) as conn:
+        rows = conn.execute(sql, args).fetchall()
+    return [_row_to_job(r) for r in rows if r is not None]  # type: ignore[misc]
+
+
+def update_job(job_id: str, path: Path | None = None, **fields: Any) -> dict[str, Any]:
+    current = get_job(job_id, path)
+    if current is None:
+        raise KeyError(job_id)
+    current.update(fields)
+    return upsert_job(current, path)
+
+
+def log_apply_event(job_id: str, event: str, detail: str = "", path: Path | None = None) -> None:
+    with connect(path) as conn:
+        conn.execute(
+            "INSERT INTO apply_events(job_id, event, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, event, detail, utcnow()),
+        )
+
+
+def apply_events(job_id: str, path: Path | None = None) -> list[dict[str, Any]]:
+    with connect(path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM apply_events WHERE job_id = ? ORDER BY id ASC", (job_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def daily_apply_count(path: Path | None = None) -> int:
+    day = today_stamp()
+    with connect(path) as conn:
+        row = conn.execute("SELECT count FROM daily_apply WHERE day = ?", (day,)).fetchone()
+    return int(row["count"]) if row else 0
+
+
+def increment_daily_apply(path: Path | None = None) -> int:
+    day = today_stamp()
+    with connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO daily_apply(day, count) VALUES (?, 1)
+            ON CONFLICT(day) DO UPDATE SET count = count + 1
+            """,
+            (day,),
+        )
+        row = conn.execute("SELECT count FROM daily_apply WHERE day = ?", (day,)).fetchone()
+    return int(row["count"]) if row else 1
+
+
+def export_rows(path: Path | None = None) -> list[dict[str, Any]]:
+    jobs = list_jobs(include_filtered=True, path=path)
+    rows = []
+    for job in jobs:
+        rows.append(
+            {
+                "job_id": job["job_id"],
+                "company": job["company"],
+                "role": job["role"],
+                "url": job["url"],
+                "location": job["location"],
+                "fit_score": job["fit_score"],
+                "filter_flags": "; ".join(job["filter_flags"]),
+                "status": job["status"],
+                "saved_resume_path": job["saved_resume_path"],
+                "saved_pdf_path": job["saved_pdf_path"],
+                "confirmation_notes": job["confirmation_notes"],
+                "created_at": job["created_at"],
+                "updated_at": job["updated_at"],
+                "reviewed_at": job["reviewed_at"],
+                "jd_snapshot": job["jd_snapshot"],
+            }
+        )
+    return rows

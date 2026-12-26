@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ..paths import DATA_DIR
+from ..settings_store import load_config
+from .payload import SYSTEM_PROMPT, build_prompt, extract_json_object
+
+PROVIDERS = [
+    "paste",
+    "mock",
+    "openai_api",
+    "anthropic_api",
+    "xai_api",
+    "codex_cli",
+    "claude_cli",
+    "chatgpt_web",
+    "claude_web",
+    "grok_web",
+]
+
+
+class AIError(RuntimeError):
+    pass
+
+
+class PasteRequired(AIError):
+    def __init__(self, prompt: str):
+        self.prompt = prompt
+        super().__init__("Copy/paste mode requires the user to paste JSON")
+
+
+def _cli_exists(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def available_providers() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "paste",
+            "label": "Copy prompt / paste JSON",
+            "ready": True,
+            "group": "fallback",
+        },
+        {
+            "id": "mock",
+            "label": "Local mock tailor (tests / offline)",
+            "ready": True,
+            "group": "fallback",
+        },
+        {
+            "id": "openai_api",
+            "label": "OpenAI API key",
+            "ready": bool(os.environ.get("OPENAI_API_KEY")),
+            "group": "api",
+        },
+        {
+            "id": "anthropic_api",
+            "label": "Anthropic API key",
+            "ready": bool(os.environ.get("ANTHROPIC_API_KEY")),
+            "group": "api",
+        },
+        {
+            "id": "xai_api",
+            "label": "xAI API key",
+            "ready": bool(os.environ.get("XAI_API_KEY")),
+            "group": "api",
+        },
+        {
+            "id": "codex_cli",
+            "label": "ChatGPT Plus via Codex CLI (OAuth)",
+            "ready": _cli_exists("codex"),
+            "group": "openai",
+        },
+        {
+            "id": "chatgpt_web",
+            "label": "ChatGPT Plus via chatgpt.com browser session",
+            "ready": True,
+            "group": "openai",
+        },
+        {
+            "id": "claude_cli",
+            "label": "Claude Pro/Max via Claude Code CLI (OAuth)",
+            "ready": _cli_exists("claude"),
+            "group": "claude",
+        },
+        {
+            "id": "claude_web",
+            "label": "Claude Pro/Max via claude.ai browser session",
+            "ready": True,
+            "group": "claude",
+        },
+        {
+            "id": "grok_web",
+            "label": "SuperGrok via grok.com browser session",
+            "ready": True,
+            "group": "grok",
+        },
+    ]
+
+
+class AIAdapter:
+    def __init__(self, provider: str | None = None):
+        cfg = load_config()
+        self.provider = provider or cfg.get("ai_provider") or "paste"
+
+    def complete(self, prompt: str) -> str:
+        provider = self.provider
+        if provider == "paste":
+            raise PasteRequired(prompt)
+        if provider == "mock":
+            return self._mock_complete(prompt)
+        if provider == "openai_api":
+            return self._openai_api(prompt)
+        if provider == "anthropic_api":
+            return self._anthropic_api(prompt)
+        if provider == "xai_api":
+            return self._xai_api(prompt)
+        if provider == "codex_cli":
+            return self._codex_cli(prompt)
+        if provider == "claude_cli":
+            return self._claude_cli(prompt)
+        if provider in {"chatgpt_web", "claude_web", "grok_web"}:
+            return self._browser_complete(provider, prompt)
+        raise AIError(f"Unknown AI provider: {provider}")
+
+    def complete_json(self, prompt: str) -> dict[str, Any]:
+        return extract_json_object(self.complete(prompt))
+
+    def _mock_complete(self, prompt: str) -> str:
+        # Deterministic offline tailor: lightly rewrite slot text using JD keywords already on the resume.
+        try:
+            payload = extract_json_object(prompt.split("INPUT:", 1)[-1])
+        except Exception:
+            payload = {}
+        slots = payload.get("slots") or {}
+        jd = (payload.get("jd") or "").lower()
+        instruction = (payload.get("instruction") or "").strip()
+        current = payload.get("current") or {}
+
+        def rewrite(text: str, *, allow_append: bool) -> str:
+            base = text.strip()
+            if instruction and allow_append:
+                note = instruction[:80].rstrip(".")
+                if note.lower() not in base.lower():
+                    return (base.rstrip(".") + ". " + note + ".").strip()
+                return base
+            extras = []
+            for word in ("aws", "kubernetes", "terraform", "cloud"):
+                if word in jd and word not in base.lower():
+                    extras.append(word.upper() if word == "aws" else word.capitalize())
+            if extras and allow_append:
+                return (base.rstrip(".") + f" using {', '.join(extras[:2])}.").strip()
+            if not base.endswith("."):
+                return base + "."
+            return base
+
+        summary_src = current.get("summary") or slots.get("summary") or ""
+        bullets_src = current.get("bullets") or slots.get("bullets") or []
+        skills_src = current.get("skills") or slots.get("skills") or []
+        result = {
+            "summary": rewrite(summary_src, allow_append=True) if summary_src else "",
+            "bullets": [
+                {
+                    "id": b.get("id"),
+                    "text": rewrite(b.get("text") or "", allow_append=idx == 0),
+                }
+                for idx, b in enumerate(bullets_src)
+                if isinstance(b, dict)
+            ],
+            "skills": [
+                {"id": s.get("id"), "text": (s.get("text") or "").strip()}
+                for s in skills_src
+                if isinstance(s, dict)
+            ],
+        }
+        return json.dumps(result)
+
+    def _openai_api(self, prompt: str) -> str:
+        key = os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise AIError("OPENAI_API_KEY is not set")
+        model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+        with httpx.Client(timeout=90) as client:
+            response = client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": model,
+                    "temperature": 0.2,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                },
+            )
+        if response.status_code >= 400:
+            raise AIError(f"OpenAI API error {response.status_code}: {response.text[:300]}")
+        return response.json()["choices"][0]["message"]["content"]
+
+    def _anthropic_api(self, prompt: str) -> str:
+        key = os.environ.get("ANTHROPIC_API_KEY")
+        if not key:
+            raise AIError("ANTHROPIC_API_KEY is not set")
+        model = os.environ.get("ANTHROPIC_MODEL", "claude-3-5-haiku-latest")
+        with httpx.Client(timeout=90) as client:
+            response = client.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "max_tokens": 2000,
+                    "temperature": 0.2,
+                    "system": SYSTEM_PROMPT,
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+            )
+        if response.status_code >= 400:
+            raise AIError(f"Anthropic API error {response.status_code}: {response.text[:300]}")
+        parts = response.json().get("content") or []
+        return "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+
+    def _xai_api(self, prompt: str) -> str:
+        key = os.environ.get("XAI_API_KEY")
+        if not key:
+            raise AIError("XAI_API_KEY is not set")
+        model = os.environ.get("XAI_MODEL", "grok-2-latest")
+        with httpx.Client(timeout=90) as client:
+            response = client.post(
+                "https://api.x.ai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": model,
+                    "temperature": 0.2,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                },
+            )
+        if response.status_code >= 400:
+            raise AIError(f"xAI API error {response.status_code}: {response.text[:300]}")
+        return response.json()["choices"][0]["message"]["content"]
+
+    def _run_cli(self, commands: list[list[str]], prompt: str) -> str:
+        last_err = ""
+        for cmd in commands:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+            except FileNotFoundError:
+                last_err = f"{cmd[0]} not found"
+                continue
+            except subprocess.TimeoutExpired:
+                last_err = f"{cmd[0]} timed out"
+                continue
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                return proc.stdout
+            last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}")[:400]
+        raise AIError(f"CLI provider failed: {last_err}")
+
+    def _codex_cli(self, prompt: str) -> str:
+        if not _cli_exists("codex"):
+            raise AIError("Codex CLI (`codex`) is not installed or not on PATH")
+        return self._run_cli(
+            [
+                ["codex", "exec", "--skip-git-repo-check", prompt],
+                ["codex", "exec", prompt],
+                ["codex", "-q", prompt],
+            ],
+            prompt,
+        )
+
+    def _claude_cli(self, prompt: str) -> str:
+        if not _cli_exists("claude"):
+            raise AIError("Claude Code CLI (`claude`) is not installed or not on PATH")
+        return self._run_cli(
+            [
+                ["claude", "-p", prompt, "--output-format", "text"],
+                ["claude", "-p", prompt],
+            ],
+            prompt,
+        )
+
+    def _browser_complete(self, provider: str, prompt: str) -> str:
+        from playwright.sync_api import sync_playwright
+
+        targets = {
+            "chatgpt_web": {
+                "url": "https://chatgpt.com/",
+                "profile": DATA_DIR / "browser" / "chatgpt",
+                "inputs": [
+                    "#prompt-textarea",
+                    "div[contenteditable='true']",
+                    "textarea",
+                ],
+                "send": [
+                    "button[data-testid='send-button']",
+                    "button[aria-label='Send prompt']",
+                    "button[aria-label='Send message']",
+                ],
+            },
+            "claude_web": {
+                "url": "https://claude.ai/new",
+                "profile": DATA_DIR / "browser" / "claude",
+                "inputs": [
+                    "div[contenteditable='true']",
+                    "div.ProseMirror",
+                    "textarea",
+                ],
+                "send": [
+                    "button[aria-label='Send Message']",
+                    "button[aria-label='Send message']",
+                    "button[type='submit']",
+                ],
+            },
+            "grok_web": {
+                "url": "https://grok.com/",
+                "profile": DATA_DIR / "browser" / "grok",
+                "inputs": [
+                    "textarea",
+                    "div[contenteditable='true']",
+                ],
+                "send": [
+                    "button[type='submit']",
+                    "button[aria-label='Submit']",
+                ],
+            },
+        }
+        spec = targets[provider]
+        Path(spec["profile"]).mkdir(parents=True, exist_ok=True)
+        headed = bool(load_config().get("headed_browser", True))
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=str(spec["profile"]),
+                headless=not headed,
+                viewport={"width": 1280, "height": 900},
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(spec["url"], wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
+            body = page.inner_text("body")[:2000].lower()
+            if any(tok in body for tok in ("sign in", "log in", "create account", "continue with google")):
+                context.close()
+                raise AIError(
+                    f"{provider} needs a signed-in browser session. Open Settings, launch the "
+                    "provider login window, sign in, then retry."
+                )
+            filled = False
+            for sel in spec["inputs"]:
+                loc = page.locator(sel).first
+                if loc.count():
+                    loc.click()
+                    loc.fill(prompt[:12000])
+                    filled = True
+                    break
+            if not filled:
+                context.close()
+                raise AIError(
+                    f"Could not find the chat input on {spec['url']}. Use Copy/Paste JSON mode."
+                )
+            sent = False
+            for sel in spec["send"]:
+                loc = page.locator(sel).first
+                if loc.count():
+                    loc.click()
+                    sent = True
+                    break
+            if not sent:
+                page.keyboard.press("Enter")
+            deadline = time.time() + 90
+            text = ""
+            while time.time() < deadline:
+                page.wait_for_timeout(1500)
+                text = page.inner_text("body")
+                if "{" in text and "bullets" in text:
+                    break
+            context.close()
+        if "{" not in text:
+            raise AIError("Browser session did not return JSON. Use Copy/Paste JSON mode.")
+        return text
+
+
+def get_adapter(provider: str | None = None) -> AIAdapter:
+    return AIAdapter(provider)
+
+
+def prompt_for_payload(payload: dict[str, Any]) -> str:
+    return build_prompt(payload)
