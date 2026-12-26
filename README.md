@@ -11,7 +11,7 @@ The uploaded `.docx` is the only resume source of truth. There is no separate ma
 
 ## Requirements
 
-- Python 3.11+
+- Python 3.11 or newer, including 3.14. The start script installs packages that ship prebuilt wheels for those versions.
 - Node.js 18+
 - LibreOffice (`soffice`) for headless PDF conversion and the 1-page check
 - Playwright Chromium (installed by the start script)
@@ -20,7 +20,6 @@ The uploaded `.docx` is the only resume source of truth. There is no separate ma
 
 ```bash
 brew install python node libreoffice
-xcode-select --install   # if needed for native wheels
 ./start.sh
 ```
 

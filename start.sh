@@ -3,8 +3,35 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
+pick_python() {
+  local candidate
+  for candidate in python3.13 python3.12 python3.11 python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+        echo "$candidate"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+PYTHON="$(pick_python)" || {
+  echo "Python 3.11 or newer is required. Install Python 3.12 or 3.13, then rerun ./start.sh" >&2
+  exit 1
+}
+
+echo "Using $($PYTHON -c 'import sys; print(sys.executable + " (" + sys.version.split()[0] + ")")')"
+
+if [[ -d .venv ]]; then
+  if [[ ! -x .venv/bin/python ]] || ! .venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+    echo "Recreating the virtualenv because the existing one is unusable."
+    rm -rf .venv
+  fi
+fi
+
 if [[ ! -d .venv ]]; then
-  python3 -m venv .venv
+  "$PYTHON" -m venv .venv
 fi
 # shellcheck disable=SC1091
 source .venv/bin/activate
