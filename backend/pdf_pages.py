@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -16,7 +17,29 @@ class PdfRenderError(RuntimeError):
     pass
 
 
-def find_soffice() -> str:
+MISSING_RENDERER = (
+    "Microsoft Word or LibreOffice is required to check that the resume stays on one page. "
+    "On a Mac, install Microsoft Word or LibreOffice. "
+    "If Word is installed, allow Job Search Studio to control it when macOS asks."
+)
+
+WORD_APPLESCRIPT = """
+on run argv
+  set inputPath to item 1 of argv
+  set outputPath to item 2 of argv
+  set outputHFS to (POSIX file outputPath) as string
+  tell application "Microsoft Word"
+    open (POSIX file inputPath) read only true
+    delay 2
+    set theDoc to active document
+    save as theDoc file name outputHFS file format format PDF
+    close theDoc saving no
+  end tell
+end run
+"""
+
+
+def locate_soffice() -> str | None:
     env = os.environ.get("LIBREOFFICE_PATH") or os.environ.get("SOFFICE_PATH")
     candidates = [
         env,
@@ -31,10 +54,35 @@ def find_soffice() -> str:
     for candidate in candidates:
         if candidate and Path(candidate).exists():
             return str(candidate)
-    raise PdfRenderError(
-        "LibreOffice (soffice) was not found. Install LibreOffice and ensure "
-        "`soffice` is on PATH, or set LIBREOFFICE_PATH."
-    )
+    return None
+
+
+def find_soffice() -> str:
+    soffice = locate_soffice()
+    if soffice:
+        return soffice
+    raise PdfRenderError(MISSING_RENDERER)
+
+
+def locate_msword() -> Path | None:
+    env = os.environ.get("MSWORD_PATH")
+    candidates = [
+        Path(env) if env else None,
+        Path("/Applications/Microsoft Word.app"),
+        Path.home() / "Applications" / "Microsoft Word.app",
+    ]
+    for candidate in candidates:
+        if candidate and candidate.exists():
+            return candidate
+    return None
+
+
+def renderer_name() -> str | None:
+    if locate_soffice():
+        return "libreoffice"
+    if sys.platform == "darwin" and locate_msword():
+        return "msword"
+    return None
 
 
 def convert_docx_to_pdf(docx_path: Path | str, pdf_path: Path | str | None = None) -> Path:
@@ -42,6 +90,14 @@ def convert_docx_to_pdf(docx_path: Path | str, pdf_path: Path | str | None = Non
     source = Path(docx_path).resolve()
     if not source.exists():
         raise FileNotFoundError(source)
+    if locate_soffice():
+        return _convert_with_libreoffice(source, pdf_path)
+    if sys.platform == "darwin" and locate_msword():
+        return _convert_with_word(source, pdf_path)
+    raise PdfRenderError(MISSING_RENDERER)
+
+
+def _convert_with_libreoffice(source: Path, pdf_path: Path | str | None) -> Path:
     soffice = find_soffice()
     out_dir = Path(pdf_path).resolve().parent if pdf_path else Path(tempfile.mkdtemp(prefix="resume-pdf-"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -82,6 +138,32 @@ def convert_docx_to_pdf(docx_path: Path | str, pdf_path: Path | str | None = Non
         produced = target
     shutil.rmtree(profile, ignore_errors=True)
     return produced
+
+
+def _convert_with_word(source: Path, pdf_path: Path | str | None) -> Path:
+    target = Path(pdf_path).resolve() if pdf_path else Path(tempfile.mkdtemp(prefix="resume-pdf-")) / (source.stem + ".pdf")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target.unlink()
+    try:
+        proc = subprocess.run(
+            ["osascript", "-", str(source), str(target)],
+            input=WORD_APPLESCRIPT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PdfRenderError("Microsoft Word conversion timed out") from exc
+    if proc.returncode != 0 or not target.exists():
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise PdfRenderError(
+            "Microsoft Word failed to convert the resume to PDF. "
+            "Allow Job Search Studio to control Word if macOS asks, then try again. "
+            + detail
+        )
+    return target
 
 
 def count_pdf_pages(pdf_path: Path | str) -> int:

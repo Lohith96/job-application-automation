@@ -13,14 +13,20 @@ The uploaded `.docx` is the only resume source of truth. There is no separate ma
 
 - Python 3.11 or newer, including 3.14. The start script installs packages that ship prebuilt wheels for those versions.
 - Node.js 18+
-- LibreOffice (`soffice`) for headless PDF conversion and the 1-page check
+- LibreOffice (`soffice`) or, on a Mac, Microsoft Word, for PDF conversion and the 1-page check
 - Playwright Chromium (installed by the start script)
 
 ### macOS
 
 ```bash
-brew install python node libreoffice
+brew install python node
 ./start.sh
+```
+
+The 1-page check uses Microsoft Word when it is installed at `/Applications/Microsoft Word.app`. The first conversion may ask macOS to allow control of Word; approve that prompt. LibreOffice also works:
+
+```bash
+brew install libreoffice
 ```
 
 If LibreOffice is installed as an app bundle, the backend also looks for:
@@ -96,7 +102,7 @@ python -m backend
 - Tailoring sends only parsed bullet/skill slots and cleaned JD text to the selected AI provider.
 - The JD stays on the left and the updated resume preview on the right. Toggle **Diff view** to highlight changes.
 - Use the revision box until you click **Approve Resume**.
-- After every tailor/revision pass, LibreOffice renders a PDF and the app enforces a strict 1-page result, shortening the longest modified bullets by 10–15% if needed.
+- After every tailor/revision pass, Word or LibreOffice renders a PDF and the app enforces a strict 1-page result, shortening the longest modified bullets if needed. The app edits the `.docx` itself; Word is used only for that page check and optional PDF export.
 - Approved files are saved to `~/Documents/jobs/Lohith_resume_{company}_{role}.docx` (directory and prefix are configurable) plus an optional PDF.
 
 ### AI providers
