@@ -505,6 +505,14 @@ class LinkedInSession:
     def _scroll_results(self, page: Page) -> None:
         # Page 1 is virtualized. Scroll the results pane so later cards mount.
         for _ in range(8):
+            try:
+                visible = page.evaluate(
+                    """() => document.querySelectorAll('[componentkey^="job-card-component-ref-"], [data-jss-card], .base-search-card, a[href*="/jobs/view/"]').length"""
+                )
+            except Exception:
+                visible = 0
+            if int(visible or 0) >= PAGE1_LIMIT:
+                break
             self._scroll_results_once(page)
 
     def search_page1(
@@ -537,7 +545,7 @@ class LinkedInSession:
             page.on("response", on_response)
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(700)
                 self._set(page_url=page.url, message=f"LinkedIn window opened {page.url}")
                 if not self._refresh_signed_in_flag(page):
                     self._set(

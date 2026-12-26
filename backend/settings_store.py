@@ -137,9 +137,51 @@ def output_dir() -> Path:
     return path
 
 
+def env_file_path() -> Path:
+    return Path(os.environ.get("JOBSEARCH_ENV", ROOT / ".env")).expanduser()
+
+
 def env_keys() -> dict[str, bool]:
     return {
         "openai": bool(os.environ.get("OPENAI_API_KEY")),
         "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY")),
         "xai": bool(os.environ.get("XAI_API_KEY")),
     }
+
+
+def save_env_keys(update: dict[str, str]) -> dict[str, bool]:
+    """Write API keys to the local .env file. Blank values leave the saved key unchanged."""
+    mapping = {
+        "openai_api_key": "OPENAI_API_KEY",
+        "anthropic_api_key": "ANTHROPIC_API_KEY",
+        "xai_api_key": "XAI_API_KEY",
+    }
+    path = env_file_path()
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    values = {key: os.environ.get(key, "") for key in mapping.values()}
+    for line in lines:
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        name, _, value = line.partition("=")
+        if name.strip() in values and value.strip():
+            values[name.strip()] = value.strip()
+    for field, env_name in mapping.items():
+        incoming = (update.get(field) or "").strip()
+        if incoming:
+            values[env_name] = incoming
+            os.environ[env_name] = incoming
+    written = set()
+    output: list[str] = []
+    for line in lines:
+        name = line.partition("=")[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
+        if name in values:
+            output.append(f"{name}={values[name]}")
+            written.add(name)
+        else:
+            output.append(line)
+    for name, value in values.items():
+        if name not in written:
+            output.append(f"{name}={value}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
+    return env_keys()

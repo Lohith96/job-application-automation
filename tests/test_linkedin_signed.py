@@ -225,6 +225,63 @@ with sync_playwright() as playwright:
     assert cards[2]["role"] == "Senior Cloud Services Engineer"
 
 
+def test_fetch_stores_search_cards_when_detail_download_fails(monkeypatch):
+    from backend.linkedin_client import JobCard, LinkedInError
+
+    class FakeSession:
+        def search_page1(self, **kwargs):
+            return [
+                JobCard(
+                    job_id="4503333333",
+                    role="Senior Cloud Engineer",
+                    company="Humana",
+                    location="Fort Lauderdale, FL",
+                    url="https://www.linkedin.com/jobs/view/4503333333",
+                )
+            ]
+
+        def snapshot(self):
+            return {"status": "signed_in", "signed_in": True, "login_required": False}
+
+        def _set(self, **kwargs):
+            return None
+
+    def fail_detail(self, job_id, retries=3):
+        raise LinkedInError("detail unavailable")
+
+    init_db()
+    monkeypatch.setattr("backend.main.SESSION", FakeSession())
+    monkeypatch.setattr("backend.linkedin_client.LinkedInClient.fetch_detail", fail_detail)
+    client = TestClient(app)
+    response = client.post(
+        "/api/jobs/fetch",
+        json={"keywords": "Senior Cloud Engineer", "location": "United States", "time_filter": "24h"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["page1_count"] == 1
+    assert body["new_count"] == 1
+    jobs = client.get("/api/jobs").json()["jobs"]
+    match = next(job for job in jobs if job["job_id"] == "4503333333")
+    assert match["company"] == "Humana"
+    assert match["role"] == "Senior Cloud Engineer"
+
+
+def test_secrets_endpoint_stores_keys_without_returning_them(monkeypatch):
+    client = TestClient(app)
+    response = client.put(
+        "/api/secrets",
+        json={"openai_api_key": "sk-test-openai", "anthropic_api_key": "", "xai_api_key": ""},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["keys"]["openai"] is True
+    assert "sk-test-openai" not in response.text
+    providers = client.get("/api/providers").json()
+    openai = next(item for item in providers["providers"] if item["id"] == "openai_api")
+    assert openai["ready"] is True
+
+
 def test_fetch_requires_signed_in_linkedin(monkeypatch):
     class FakeSession:
         def search_page1(self, **kwargs):
