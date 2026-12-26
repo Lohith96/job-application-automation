@@ -3,8 +3,12 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from backend.db import init_db
+from urllib.parse import parse_qs, urlparse
+
+from backend.db import init_db, list_jobs, remember_search_order, upsert_job
 from backend.linkedin_signed import (
     LinkedInLoginRequired,
+    employment_filter_applied,
     job_ids_from_html,
     parse_semantic_card_text,
     parse_signed_in_cards,
@@ -15,13 +19,81 @@ from backend.main import app
 
 def test_signed_in_search_url_uses_member_jobs_page():
     url = signed_in_search_url("Senior Cloud Engineer", "United States", "24h", "F")
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query)
     assert url.startswith("https://www.linkedin.com/jobs/search-results/?")
-    assert "keywords=Senior+Cloud+Engineer" in url
-    assert "location=United+States" in url
-    assert "f_TPR=r86400" in url
-    assert "f_JT=F" in url
+    assert params["keywords"] == ["Senior Cloud Engineer"]
+    assert params["geoId"] == ["103644278"]
+    assert params["f_TPR"] == ["r86400"]
+    assert params["f_SAL"] == ["f_SA_id_226001:272015"]
+    assert "f_JT" not in params
+    assert employment_filter_applied(url, "F")
     week = signed_in_search_url("Senior Cloud Engineer", "United States", "7d", "F")
-    assert "f_TPR=r604800" in week
+    assert parse_qs(urlparse(week).query)["f_TPR"] == ["r604800"]
+    assert not employment_filter_applied(
+        "https://www.linkedin.com/jobs/search-results/?keywords=Senior+Cloud+Engineer&f_TPR=r86400",
+        "F",
+    )
+
+
+def test_list_jobs_keeps_linkedin_search_order(tmp_path):
+    db = tmp_path / "jobs.sqlite"
+    init_db(db)
+    upsert_job({"job_id": "1", "role": "High score later", "fit_score": 95, "search_rank": 2}, db)
+    upsert_job({"job_id": "2", "role": "First on LinkedIn", "fit_score": 10, "search_rank": 1}, db)
+    upsert_job({"job_id": "3", "role": "Older fetch", "fit_score": 99, "search_rank": 0}, db)
+    assert [job["job_id"] for job in list_jobs(path=db)] == ["2", "1", "3"]
+    remember_search_order(["1", "2"], db)
+    assert [job["job_id"] for job in list_jobs(path=db)] == ["1", "2", "3"]
+    upsert_job({"job_id": "2", "role": "First on LinkedIn", "fit_score": 40}, db)
+    assert list_jobs(path=db)[1]["search_rank"] == 2
+
+
+def test_employment_filter_can_be_selected_on_the_results_page():
+    html = """
+    <html><body>
+      <button type="button">Employment type</button>
+      <div role="dialog">
+        <label><input type="checkbox"> Full-time</label>
+        <button type="button" id="show">Show results</button>
+      </div>
+      <script>
+        document.getElementById('show').onclick = () => {
+          const url = new URL(location.href);
+          url.searchParams.set('f_SAL', 'f_SA_id_226001:272015');
+          history.replaceState({}, '', url);
+        };
+      </script>
+    </body></html>
+    """
+    script = r"""
+import sys
+from playwright.sync_api import sync_playwright
+from backend.linkedin_signed import apply_employment_filter, employment_filter_applied
+html = sys.stdin.read()
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.set_content(html)
+    apply_employment_filter(page, "F")
+    print(page.url)
+    print(employment_filter_applied(page.url, "F"))
+    browser.close()
+"""
+    import subprocess
+    import sys
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        input=html,
+        text=True,
+        capture_output=True,
+        cwd=str(__import__("pathlib").Path(__file__).resolve().parent.parent),
+    )
+    assert completed.returncode == 0, completed.stderr
+    lines = [line for line in completed.stdout.splitlines() if line]
+    assert lines[-1] == "True"
+    assert employment_filter_applied(lines[-2], "F")
 
 
 def test_parse_signed_in_cards_keeps_personalized_order():

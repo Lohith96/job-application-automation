@@ -82,7 +82,7 @@ python -m backend
 
 ### Fetch
 
-- Default search: `"Senior Cloud Engineer"`, full-time, United States, past 24 hours (`f_TPR=r86400`).
+- Default search: `"Senior Cloud Engineer"`, full-time, United States, past 24 hours (`f_TPR=r86400`). The signed-in results page uses LinkedIn's current full-time filter, and the app lists that page in LinkedIn's order.
 - Toggle **Past week** for `f_TPR=r604800`.
 - Keywords and location are editable.
 - Jobs are pulled from your signed-in LinkedIn search in a persistent Playwright browser. The app opens a login window when needed; complete sign-in, 2FA, or CAPTCHA there, then click **Resume after login**.

@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
@@ -21,10 +21,75 @@ CARD_TEXT_SKIP = re.compile(
     r"\b(ago|applicant|applicants|benefit|benefits|alumni)\b",
     re.I,
 )
+# Redesigned /jobs/search-results/ ignores classic f_JT. Employment type is an
+# f_SAL facet: full-time is 226001:272015.
+EMPLOYMENT_TYPE_FACET = "226001"
+JOB_TYPE_TOKENS = {
+    "F": "272015",
+    "FULL_TIME": "272015",
+    "FULL-TIME": "272015",
+    "P": "273001",
+    "PART_TIME": "273001",
+    "PART-TIME": "273001",
+    "C": "274001",
+    "CONTRACT": "274001",
+    "I": "275001",
+    "INTERNSHIP": "275001",
+    "V": "272002",
+    "VOLUNTEER": "272002",
+}
+JOB_TYPE_LABELS = {
+    "272015": "Full-time",
+    "273001": "Part-time",
+    "274001": "Contract",
+    "275001": "Internship",
+    "272002": "Volunteer",
+}
+LOCATION_GEO_IDS = {
+    "united states": "103644278",
+    "united states of america": "103644278",
+    "usa": "103644278",
+    "us": "103644278",
+}
 
 
 class LinkedInLoginRequired(LinkedInError):
     pass
+
+
+def normalize_job_type(job_type: str = "F") -> str:
+    key = (job_type or "F").strip().upper().replace(" ", "_")
+    if key in JOB_TYPE_TOKENS:
+        return key
+    return "F"
+
+
+def employment_sal_token(job_type: str = "F") -> str:
+    code = JOB_TYPE_TOKENS[normalize_job_type(job_type)]
+    return f"f_SA_id_{EMPLOYMENT_TYPE_FACET}:{code}"
+
+
+def employment_filter_label(job_type: str = "F") -> str:
+    code = JOB_TYPE_TOKENS[normalize_job_type(job_type)]
+    return JOB_TYPE_LABELS[code]
+
+
+def geo_id_for_location(location: str) -> str:
+    value = (location or "").strip()
+    if value.isdigit():
+        return value
+    return LOCATION_GEO_IDS.get(value.lower(), "")
+
+
+def employment_filter_applied(url: str, job_type: str = "F") -> bool:
+    decoded = unquote(url or "")
+    if employment_sal_token(job_type) in decoded:
+        return True
+    classic = normalize_job_type(job_type)
+    classic_code = {"FULL_TIME": "F", "FULL-TIME": "F", "PART_TIME": "P", "PART-TIME": "P"}.get(
+        classic, classic if len(classic) == 1 else ""
+    )
+    return bool(classic_code and re.search(rf"(?:^|[?&])f_JT={re.escape(classic_code)}(?:&|$)", url or ""))
 
 
 def signed_in_search_url(
@@ -34,15 +99,55 @@ def signed_in_search_url(
     job_type: str = "F",
 ) -> str:
     tpr = TIME_FILTERS.get(time_filter, time_filter if str(time_filter).startswith("r") else "r86400")
-    params = {
+    params: dict[str, str | int] = {
         "keywords": keywords,
-        "location": location,
         "f_TPR": tpr,
-        "f_JT": job_type or "F",
-        "position": 1,
-        "pageNum": 0,
+        "f_SAL": employment_sal_token(job_type),
+        "start": 0,
     }
+    geo_id = geo_id_for_location(location)
+    if geo_id:
+        params["geoId"] = geo_id
+    elif location:
+        params["location"] = location
     return f"{SIGNED_IN_SEARCH}?{urlencode(params)}"
+
+
+def apply_employment_filter(page: Page, job_type: str = "F") -> None:
+    """Select the employment type on the live LinkedIn results page."""
+    label = employment_filter_label(job_type)
+    opened = False
+    for name in ("Employment type", "Job type", "Employment"):
+        button = page.get_by_role("button", name=re.compile(rf"^{re.escape(name)}$", re.I))
+        if button.count():
+            button.first.click(timeout=4000)
+            opened = True
+            break
+    if not opened:
+        filters = page.get_by_role("button", name=re.compile(r"^(All filters|Filters)$", re.I))
+        if filters.count():
+            filters.first.click(timeout=4000)
+            opened = True
+    if not opened:
+        raise LinkedInError(f"LinkedIn did not show the {label} filter.")
+
+    option = page.get_by_role("checkbox", name=re.compile(rf"^{re.escape(label)}$", re.I))
+    if not option.count():
+        option = page.get_by_role("radio", name=re.compile(rf"^{re.escape(label)}$", re.I))
+    if not option.count():
+        option = page.get_by_label(re.compile(rf"^{re.escape(label)}$", re.I))
+    if not option.count():
+        dialog = page.locator('[role="dialog"], [role="listbox"], [aria-modal="true"]')
+        scope = dialog.first if dialog.count() else page
+        option = scope.get_by_text(re.compile(rf"^{re.escape(label)}$", re.I))
+    if not option.count():
+        raise LinkedInError(f"LinkedIn did not show the {label} option.")
+    option.first.click(timeout=4000)
+
+    show = page.get_by_role("button", name=re.compile(r"^(Show results|Apply|Done|Show)$", re.I))
+    if show.count():
+        show.first.click(timeout=4000)
+    page.wait_for_timeout(800)
 
 
 def job_id_from_href(href: str) -> str | None:
@@ -561,6 +666,20 @@ class LinkedInSession:
                         + page.url
                     )
                 self._wait_for_results(page)
+                if not employment_filter_applied(page.url, job_type):
+                    label = employment_filter_label(job_type)
+                    self._set(
+                        page_url=page.url,
+                        message=f"Applying the LinkedIn {label} filter.",
+                    )
+                    apply_employment_filter(page, job_type)
+                    self._wait_for_results(page)
+                    self._set(page_url=page.url, message=f"LinkedIn window opened {page.url}")
+                    if not employment_filter_applied(page.url, job_type):
+                        raise LinkedInError(
+                            f"LinkedIn did not keep the {label} filter. The browser window is on "
+                            + page.url
+                        )
                 self._scroll_results(page)
                 raw = page.evaluate(SCRAPE_JS)
                 cards = parse_signed_in_cards(raw or [])

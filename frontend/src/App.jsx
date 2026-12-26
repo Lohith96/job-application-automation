@@ -220,6 +220,7 @@ export default function App() {
                 <div className="muted">{linkedin.message}</div>
                 {linkedin.page_url && <div className="muted">LinkedIn window: {linkedin.page_url}</div>}
                 <div className="muted">After sign-in, click Fetch Page 1. The LinkedIn window should leave the feed and open the job search.</div>
+                <div className="muted">Fetch keeps the full-time filter and lists jobs in the same order as that LinkedIn search.</div>
               </div>
               <div className="row">
                 <button

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     confirmation_notes TEXT NOT NULL DEFAULT '',
     confirmation_screenshot TEXT NOT NULL DEFAULT '',
     time_filter TEXT NOT NULL DEFAULT '',
+    search_rank INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     reviewed_at TEXT NOT NULL DEFAULT ''
@@ -96,6 +97,9 @@ def connect(path: Path | None = None) -> Iterator[sqlite3.Connection]:
 def init_db(path: Path | None = None) -> None:
     with connect(path) as conn:
         conn.executescript(SCHEMA)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        if "search_rank" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN search_rank INTEGER NOT NULL DEFAULT 0")
 
 
 def _row_to_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -151,30 +155,34 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
         "confirmation_notes": job.get("confirmation_notes") or "",
         "confirmation_screenshot": job.get("confirmation_screenshot") or "",
         "time_filter": job.get("time_filter") or "",
+        "search_rank": int(job.get("search_rank") or 0),
         "created_at": job.get("created_at") or now,
         "updated_at": now,
         "reviewed_at": job.get("reviewed_at") or "",
     }
     with connect(path) as conn:
         existing = conn.execute(
-            "SELECT created_at, status FROM jobs WHERE job_id = ?", (payload["job_id"],)
+            "SELECT created_at, status, search_rank FROM jobs WHERE job_id = ?",
+            (payload["job_id"],),
         ).fetchone()
         if existing:
             payload["created_at"] = existing["created_at"]
             if not job.get("status"):
                 payload["status"] = existing["status"]
+            if "search_rank" not in job:
+                payload["search_rank"] = int(existing["search_rank"] or 0)
         conn.execute(
             """
             INSERT INTO jobs (
                 job_id, company, role, url, location, jd_snapshot, fit_score, fit_reasons,
                 filter_flags, filtered_out, saved_resume_path, saved_pdf_path, diff_json,
                 tailored_slots, status, confirmation_notes, confirmation_screenshot,
-                time_filter, created_at, updated_at, reviewed_at
+                time_filter, search_rank, created_at, updated_at, reviewed_at
             ) VALUES (
                 :job_id, :company, :role, :url, :location, :jd_snapshot, :fit_score, :fit_reasons,
                 :filter_flags, :filtered_out, :saved_resume_path, :saved_pdf_path, :diff_json,
                 :tailored_slots, :status, :confirmation_notes, :confirmation_screenshot,
-                :time_filter, :created_at, :updated_at, :reviewed_at
+                :time_filter, :search_rank, :created_at, :updated_at, :reviewed_at
             )
             ON CONFLICT(job_id) DO UPDATE SET
                 company = excluded.company,
@@ -194,6 +202,7 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
                 confirmation_notes = excluded.confirmation_notes,
                 confirmation_screenshot = excluded.confirmation_screenshot,
                 time_filter = excluded.time_filter,
+                search_rank = excluded.search_rank,
                 updated_at = excluded.updated_at,
                 reviewed_at = excluded.reviewed_at
             """,
@@ -235,10 +244,24 @@ def list_jobs(
         clauses.append("filtered_out = 0")
     if not include_reviewed:
         clauses.append("status = 'new'")
-    sql = f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} ORDER BY fit_score DESC, created_at DESC"
+    sql = (
+        f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} "
+        "ORDER BY CASE WHEN search_rank > 0 THEN 0 ELSE 1 END, search_rank ASC, created_at DESC"
+    )
     with connect(path) as conn:
         rows = conn.execute(sql, args).fetchall()
     return [_row_to_job(r) for r in rows if r is not None]  # type: ignore[misc]
+
+
+def remember_search_order(job_ids: list[str], path: Path | None = None) -> None:
+    """Keep the latest LinkedIn page in the order the signed-in search returned it."""
+    with connect(path) as conn:
+        conn.execute("UPDATE jobs SET search_rank = 0")
+        for rank, job_id in enumerate(job_ids, start=1):
+            conn.execute(
+                "UPDATE jobs SET search_rank = ? WHERE job_id = ?",
+                (rank, str(job_id)),
+            )
 
 
 def update_job(job_id: str, path: Path | None = None, **fields: Any) -> dict[str, Any]:
