@@ -21,6 +21,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ data }),
     }),
+  saveSecrets: (data) =>
+    request("/api/secrets", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    }),
   profile: () => request("/api/profile"),
   saveProfile: (data) =>
     request("/api/profile", {

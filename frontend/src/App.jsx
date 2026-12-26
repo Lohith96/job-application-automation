@@ -64,6 +64,9 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [includeFiltered, setIncludeFiltered] = useState(false);
   const [linkedin, setLinkedin] = useState({ signed_in: false, message: "LinkedIn is not signed in yet." });
+  const [detailsPending, setDetailsPending] = useState(false);
+  const [keys, setKeys] = useState({ openai: false, anthropic: false, xai: false });
+  const [secrets, setSecrets] = useState({ openai_api_key: "", anthropic_api_key: "", xai_api_key: "" });
 
   const selected = jobs.find((j) => j.job_id === selectedId) || detail?.job;
 
@@ -79,6 +82,7 @@ export default function App() {
     setConfig(cfg);
     setProfile(prof);
     setProviders(prov.providers || []);
+    setKeys(prov.keys || { openai: false, anthropic: false, xai: false });
     setResume(res);
     setJobs(jobList.jobs || []);
     setLinkedin(li);
@@ -94,9 +98,30 @@ export default function App() {
   }, [selectedId, jobs]);
 
   useEffect(() => {
+    if (!detailsPending) return;
+    const timer = setInterval(() => {
+      api.jobs(true).then((jobList) => setJobs(jobList.jobs || [])).catch(() => {});
+      api.linkedinStatus()
+        .then((state) => {
+          setLinkedin(state);
+          if ((state.message || "").includes("up to date") || (state.message || "").includes("paused")) {
+            setDetailsPending(false);
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    const stop = setTimeout(() => setDetailsPending(false), 120000);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(stop);
+    };
+  }, [detailsPending]);
+
+  useEffect(() => {
     if (!busy.startsWith("Fetching")) return;
     const timer = setInterval(() => {
       api.linkedinStatus().then(setLinkedin).catch(() => {});
+      api.jobs(true).then((jobList) => setJobs(jobList.jobs || [])).catch(() => {});
     }, 1000);
     return () => clearInterval(timer);
   }, [busy]);
@@ -165,7 +190,8 @@ export default function App() {
               {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
             </div>
           </div>
-          <label className="row topbar-upload" style={{ flexDirection: "row", alignItems: "center" }}>
+          <label className="row topbar-upload" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <span>Upload resume (.docx)</span>
             <input
               type="file"
               accept=".docx"
@@ -269,6 +295,7 @@ export default function App() {
                         location: config.location,
                         time_filter: config.time_filter,
                       });
+                      setDetailsPending(Boolean(result.details_pending));
                       setNotice(
                         `Signed-in Page 1 returned ${result.page1_count} jobs; ${result.new_count} new after SQLite dedupe.`
                       );
@@ -588,7 +615,50 @@ export default function App() {
                   onChange={(e) => setConfig({ ...config, apply_daily_cap: Number(e.target.value) })}
                 />
               </label>
-              <button className="btn" onClick={() => run("Saving settings", () => api.saveConfig(config))}>
+              <h2>AI credentials</h2>
+              <p className="muted">
+                Keys stay in the local .env file on this computer. Leave a box blank to keep the saved key.
+              </p>
+              <label>
+                OpenAI API key {keys.openai ? "(saved)" : ""}
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={secrets.openai_api_key}
+                  onChange={(e) => setSecrets({ ...secrets, openai_api_key: e.target.value })}
+                />
+              </label>
+              <label>
+                Anthropic API key {keys.anthropic ? "(saved)" : ""}
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={secrets.anthropic_api_key}
+                  onChange={(e) => setSecrets({ ...secrets, anthropic_api_key: e.target.value })}
+                />
+              </label>
+              <label>
+                xAI API key {keys.xai ? "(saved)" : ""}
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={secrets.xai_api_key}
+                  onChange={(e) => setSecrets({ ...secrets, xai_api_key: e.target.value })}
+                />
+              </label>
+              <button
+                className="btn"
+                onClick={() =>
+                  run("Saving settings", async () => {
+                    await api.saveConfig(config);
+                    const saved = await api.saveSecrets(secrets);
+                    setKeys(saved.keys || keys);
+                    setSecrets({ openai_api_key: "", anthropic_api_key: "", xai_api_key: "" });
+                    const prov = await api.providers();
+                    setProviders(prov.providers || []);
+                  })
+                }
+              >
                 Save settings
               </button>
             </div>

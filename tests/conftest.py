@@ -12,6 +12,7 @@ TEST_DATA = ROOT / "data" / "pytest"
 os.environ["JOBSEARCH_DATA_DIR"] = str(TEST_DATA)
 os.environ["JOBSEARCH_CONFIG"] = str(TEST_DATA / "config.json")
 os.environ["JOBSEARCH_PROFILE"] = str(TEST_DATA / "profile.json")
+os.environ["JOBSEARCH_ENV"] = str(TEST_DATA / ".env")
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

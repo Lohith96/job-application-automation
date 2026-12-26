@@ -222,8 +222,8 @@ class LinkedInClient:
                 raise LinkedInError("LinkedIn returned a sign-in wall instead of guest job cards")
         return cards
 
-    def fetch_detail(self, job_id: str) -> dict[str, str]:
-        response = self._get(GUEST_DETAIL.format(job_id=job_id))
+    def fetch_detail(self, job_id: str, retries: int = 3) -> dict[str, str]:
+        response = self._get(GUEST_DETAIL.format(job_id=job_id), retries=retries)
         return parse_detail_html(response.text)
 
     def fetch_page1_with_details(
