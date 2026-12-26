@@ -86,7 +86,8 @@ python -m backend
 - Default search: `"Senior Cloud Engineer"`, full-time, United States, past 24 hours (`f_TPR=r86400`).
 - Toggle **Past week** for `f_TPR=r604800`.
 - Keywords and location are editable.
-- Jobs are pulled from LinkedIn's public guest endpoint with rate limiting and HTTP 429 handling.
+- Jobs are pulled from your signed-in LinkedIn search in a persistent Playwright browser. The app opens a login window when needed; complete sign-in, 2FA, or CAPTCHA there, then click **Resume after login**.
+- The public guest endpoint is used only to download a job description after a signed-in search result is chosen.
 - SQLite deduplicates by LinkedIn `job_id`, so reviewed or reposted roles do not reappear.
 - Each posting is scored against the resume. Staffing agencies, clearance/citizenship-only roles, and configurable dealbreakers are flagged.
 

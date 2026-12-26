@@ -28,6 +28,7 @@ from .db import (
 )
 from .filenames import resume_filename
 from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited
+from .linkedin_signed import SESSION, LinkedInLoginRequired
 from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
 from .pdf_pages import convert_docx_to_pdf
 from .resume_docx import compare_formatting, parse_resume
@@ -174,6 +175,27 @@ def resume_current() -> dict[str, Any]:
     }
 
 
+@app.get("/api/linkedin/status")
+def linkedin_status() -> dict[str, Any]:
+    return SESSION.snapshot()
+
+
+@app.post("/api/linkedin/login")
+def linkedin_login() -> dict[str, Any]:
+    try:
+        return SESSION.start_login()
+    except LinkedInError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/linkedin/resume")
+def linkedin_resume() -> dict[str, Any]:
+    try:
+        return SESSION.confirm_login()
+    except LinkedInError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
 @app.post("/api/jobs/fetch")
 def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
     cfg = load_config()
@@ -187,12 +209,15 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
     client = LinkedInClient(min_interval=float(cfg.get("linkedin_min_interval_seconds") or 1.4))
     skip = seen_job_ids()
     try:
-        cards = client.search_page1(
+        cards = SESSION.search_page1(
             keywords=keywords,
             location=location,
             time_filter=time_filter,
             job_type=str(cfg.get("job_type") or "F"),
         )
+    except LinkedInLoginRequired as exc:
+        SESSION.start_login()
+        raise HTTPException(401, str(exc)) from exc
     except LinkedInRateLimited as exc:
         raise HTTPException(429, str(exc)) from exc
     except LinkedInError as exc:
@@ -245,6 +270,7 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
         "keywords": keywords,
         "location": location,
         "time_filter": time_filter,
+        "search_mode": "signed_in",
         "page1_count": len(cards),
         "page1_ids": page1_ids,
         "new_count": len(stored),
