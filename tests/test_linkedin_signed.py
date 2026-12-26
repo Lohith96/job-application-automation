@@ -52,32 +52,41 @@ def test_list_jobs_keeps_linkedin_search_order(tmp_path):
 def test_employment_filter_can_be_selected_on_the_results_page():
     html = """
     <html><body>
-      <button type="button">Employment type</button>
-      <div role="dialog">
-        <label><input type="checkbox"> Full-time</label>
-        <button type="button" id="show">Show results</button>
+      <button type="button" id="employment">Employment type</button>
+      <div id="menu" hidden>
+        <label><input type="checkbox"> Part-time</label>
+        <label><input type="checkbox"> Contract</label>
+        <label><input type="checkbox"> Internship</label>
+        <label><input id="fulltime" type="checkbox"> Full-time</label>
+        <label><input type="checkbox"> Volunteer</label>
       </div>
+      <p>Full-time</p>
+      <button type="button" id="apply">Apply</button>
       <script>
-        document.getElementById('show').onclick = () => {
-          const url = new URL(location.href);
-          url.searchParams.set('f_SAL', 'f_SA_id_226001:272015');
-          history.replaceState({}, '', url);
+        window.applied = false;
+        document.getElementById('employment').onclick = () => {
+          document.getElementById('menu').hidden = false;
         };
+        document.getElementById('apply').onclick = () => { window.applied = true; };
+        document.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape') document.getElementById('menu').hidden = true;
+        });
       </script>
     </body></html>
     """
     script = r"""
 import sys
 from playwright.sync_api import sync_playwright
-from backend.linkedin_signed import apply_employment_filter, employment_filter_applied
+from backend.linkedin_signed import apply_employment_filter, employment_filter_selected
 html = sys.stdin.read()
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(headless=True)
     page = browser.new_page()
     page.set_content(html)
     apply_employment_filter(page, "F")
-    print(page.url)
-    print(employment_filter_applied(page.url, "F"))
+    print(page.locator('#fulltime').is_checked())
+    print(page.evaluate('window.applied'))
+    print(employment_filter_selected(page, "F"))
     browser.close()
 """
     import subprocess
@@ -92,8 +101,7 @@ with sync_playwright() as playwright:
     )
     assert completed.returncode == 0, completed.stderr
     lines = [line for line in completed.stdout.splitlines() if line]
-    assert lines[-1] == "True"
-    assert employment_filter_applied(lines[-2], "F")
+    assert lines[-3:] == ["True", "False", "True"]
 
 
 def test_parse_signed_in_cards_keeps_personalized_order():

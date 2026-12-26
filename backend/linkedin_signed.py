@@ -113,41 +113,105 @@ def signed_in_search_url(
     return f"{SIGNED_IN_SEARCH}?{urlencode(params)}"
 
 
+EMPLOYMENT_MENU_JS = """
+(label) => {
+  const roots = [];
+  const walk = (root) => {
+    roots.push(root);
+    root.querySelectorAll('*').forEach((el) => {
+      if (el.shadowRoot) walk(el.shadowRoot);
+    });
+  };
+  walk(document);
+  const queryAll = (selector) => roots.flatMap((root) => [...root.querySelectorAll(selector)]);
+  queryAll('[data-jss-employment]').forEach((el) => el.removeAttribute('data-jss-employment'));
+  const text = (el) => (el && (el.innerText || '') || '').replace(/\\s+/g, ' ').trim();
+  const visible = (el) => {
+    const style = el.ownerDocument.defaultView.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && el.getClientRects().length > 0;
+  };
+  const menus = queryAll('div, ul, section, [role="menu"], [role="listbox"], [role="dialog"]').filter((el) => {
+    const value = text(el);
+    return visible(el)
+      && value.includes('Part-time')
+      && value.includes('Contract')
+      && value.includes('Full-time')
+      && value.includes('Volunteer')
+      && value.length < 500;
+  });
+  menus.sort((a, b) => text(a).length - text(b).length);
+  const menu = menus[0];
+  if (!menu) return {open: false, checked: false};
+  const rows = [...menu.querySelectorAll('label, li, div, button, [role="checkbox"], [role="menuitemcheckbox"], [role="option"]')];
+  const row = rows
+    .filter((el) => text(el) === label)
+    .sort((a, b) => text(a).length - text(b).length)[0];
+  if (!row) return {open: true, checked: false};
+  const input = row.matches('input') ? row : row.querySelector('input[type="checkbox"], input[type="radio"]');
+  const checkedNode = row.matches('[aria-checked="true"], [aria-selected="true"]')
+    ? row
+    : row.querySelector('[aria-checked="true"], [aria-selected="true"], input:checked');
+  const checked = Boolean((input && input.checked) || checkedNode);
+  row.setAttribute('data-jss-employment', '1');
+  return {open: true, checked};
+}
+"""
+
+
+def _employment_menu_state(page: Page, job_type: str = "F") -> dict[str, bool]:
+    state = page.evaluate(EMPLOYMENT_MENU_JS, employment_filter_label(job_type)) or {}
+    return {"open": bool(state.get("open")), "checked": bool(state.get("checked"))}
+
+
+def _open_employment_menu(page: Page) -> None:
+    if _employment_menu_state(page)["open"]:
+        return
+    button = page.get_by_role("button", name=re.compile(r"Employment type", re.I))
+    if not button.count():
+        button = page.get_by_text(re.compile(r"^Employment type$", re.I))
+    if not button.count():
+        raise LinkedInError("LinkedIn did not show the Employment type filter.")
+    button.first.click(timeout=4000)
+    page.wait_for_timeout(400)
+    if not _employment_menu_state(page)["open"]:
+        raise LinkedInError("LinkedIn did not open the Employment type menu.")
+
+
+def _close_employment_menu(page: Page) -> None:
+    if not _employment_menu_state(page)["open"]:
+        return
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+
+
+def employment_filter_selected(page: Page, job_type: str = "F") -> bool:
+    """Return whether the Employment type menu has the requested box checked."""
+    _open_employment_menu(page)
+    checked = _employment_menu_state(page, job_type)["checked"]
+    _close_employment_menu(page)
+    return checked
+
+
 def apply_employment_filter(page: Page, job_type: str = "F") -> None:
-    """Select the employment type on the live LinkedIn results page."""
+    """Check the employment type in LinkedIn's Employment type menu.
+
+    The signed-in results page lists Part-time, Contract, Internship, Full-time,
+    and Volunteer as checkboxes. The job panel also has an Apply button, so this
+    only clicks inside that menu.
+    """
     label = employment_filter_label(job_type)
-    opened = False
-    for name in ("Employment type", "Job type", "Employment"):
-        button = page.get_by_role("button", name=re.compile(rf"^{re.escape(name)}$", re.I))
-        if button.count():
-            button.first.click(timeout=4000)
-            opened = True
-            break
-    if not opened:
-        filters = page.get_by_role("button", name=re.compile(r"^(All filters|Filters)$", re.I))
-        if filters.count():
-            filters.first.click(timeout=4000)
-            opened = True
-    if not opened:
-        raise LinkedInError(f"LinkedIn did not show the {label} filter.")
-
-    option = page.get_by_role("checkbox", name=re.compile(rf"^{re.escape(label)}$", re.I))
-    if not option.count():
-        option = page.get_by_role("radio", name=re.compile(rf"^{re.escape(label)}$", re.I))
-    if not option.count():
-        option = page.get_by_label(re.compile(rf"^{re.escape(label)}$", re.I))
-    if not option.count():
-        dialog = page.locator('[role="dialog"], [role="listbox"], [aria-modal="true"]')
-        scope = dialog.first if dialog.count() else page
-        option = scope.get_by_text(re.compile(rf"^{re.escape(label)}$", re.I))
-    if not option.count():
-        raise LinkedInError(f"LinkedIn did not show the {label} option.")
-    option.first.click(timeout=4000)
-
-    show = page.get_by_role("button", name=re.compile(r"^(Show results|Apply|Done|Show)$", re.I))
-    if show.count():
-        show.first.click(timeout=4000)
-    page.wait_for_timeout(800)
+    _open_employment_menu(page)
+    state = _employment_menu_state(page, job_type)
+    if not state["checked"]:
+        option = page.locator('[data-jss-employment="1"]')
+        if not option.count():
+            raise LinkedInError(f"LinkedIn did not show the {label} checkbox.")
+        option.first.click(timeout=4000)
+        page.wait_for_timeout(700)
+        state = _employment_menu_state(page, job_type)
+    _close_employment_menu(page)
+    if not state["checked"] and not employment_filter_selected(page, job_type):
+        raise LinkedInError(f"LinkedIn did not check the {label} box.")
 
 
 def job_id_from_href(href: str) -> str | None:
@@ -666,20 +730,20 @@ class LinkedInSession:
                         + page.url
                     )
                 self._wait_for_results(page)
-                if not employment_filter_applied(page.url, job_type):
-                    label = employment_filter_label(job_type)
-                    self._set(
-                        page_url=page.url,
-                        message=f"Applying the LinkedIn {label} filter.",
-                    )
+                label = employment_filter_label(job_type)
+                self._set(
+                    page_url=page.url,
+                    message=f"Selecting LinkedIn Employment type: {label}.",
+                )
+                if not employment_filter_selected(page, job_type):
                     apply_employment_filter(page, job_type)
                     self._wait_for_results(page)
-                    self._set(page_url=page.url, message=f"LinkedIn window opened {page.url}")
-                    if not employment_filter_applied(page.url, job_type):
-                        raise LinkedInError(
-                            f"LinkedIn did not keep the {label} filter. The browser window is on "
-                            + page.url
-                        )
+                self._set(page_url=page.url, message=f"LinkedIn window opened {page.url}")
+                if not employment_filter_selected(page, job_type):
+                    raise LinkedInError(
+                        f"LinkedIn did not keep the {label} employment type checked. The browser window is on "
+                        + page.url
+                    )
                 self._scroll_results(page)
                 raw = page.evaluate(SCRAPE_JS)
                 cards = parse_signed_in_cards(raw or [])
