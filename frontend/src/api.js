@@ -66,6 +66,19 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ instruction }),
     }),
+  suggestions: (id) => request(`/api/jobs/${id}/suggestions`, { method: "POST" }),
+  pasteSuggestions: (id, json_text) =>
+    request(`/api/jobs/${id}/paste-suggestions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ json_text }),
+    }),
+  applySuggestions: (id, payload) =>
+    request(`/api/jobs/${id}/apply-suggestions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   approveResume: (id) => request(`/api/jobs/${id}/approve-resume`, { method: "POST" }),
   apply: (id, payload = {}) =>
     request(`/api/jobs/${id}/apply`, {

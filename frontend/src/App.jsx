@@ -8,6 +8,22 @@ const VIEWS = [
   ["settings", "Settings"],
 ];
 
+function currentSlotText(slots, slotId) {
+  if (!slots || !slotId) return "";
+  if (slotId === "summary") return slots.summary || "";
+  for (const item of [...(slots.bullets || []), ...(slots.skills || [])]) {
+    if (item.id === slotId) return item.text || "";
+  }
+  return "";
+}
+
+function slotLabel(slotId) {
+  if (slotId === "summary") return "Summary";
+  if (String(slotId || "").startsWith("skill_")) return "Skill";
+  if (String(slotId || "").startsWith("bullet_")) return "Bullet";
+  return "Line";
+}
+
 function ResumePreview({ preview, diff, showDiff }) {
   const changes = useMemo(() => {
     const map = {};
@@ -56,10 +72,17 @@ export default function App() {
   const [linkedin, setLinkedin] = useState({ signed_in: false, message: "LinkedIn is not signed in yet." });
   const [detailsPending, setDetailsPending] = useState(false);
   const resumePreviewRef = useRef(null);
+  const suggestionsRef = useRef(null);
   const [keys, setKeys] = useState({ openai: false, anthropic: false, xai: false });
   const [secrets, setSecrets] = useState({ openai_api_key: "", anthropic_api_key: "", xai_api_key: "" });
+  const [pdfStamp, setPdfStamp] = useState(0);
+  const [changeChoices, setChangeChoices] = useState({});
+  const [extraChoices, setExtraChoices] = useState({});
+  const [suggestPrompt, setSuggestPrompt] = useState("");
+  const [suggestJson, setSuggestJson] = useState("");
 
   const selected = jobs.find((j) => j.job_id === selectedId) || detail?.job;
+  const detailReady = detail?.job?.job_id === selectedId;
 
   async function refresh() {
     const [cfg, prof, prov, res, jobList, li] = await Promise.all([
@@ -85,8 +108,37 @@ export default function App() {
 
   useEffect(() => {
     if (!selectedId) return;
-    api.job(selectedId).then(setDetail).catch((err) => setError(err.message));
+    let cancelled = false;
+    api.job(selectedId)
+      .then((data) => {
+        if (!cancelled) setDetail(data);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err.message);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId, jobs]);
+
+  const suggestionStamp = JSON.stringify(detail?.job?.suggestions_json || {});
+  useEffect(() => {
+    const suggestions = detail?.job?.suggestions_json || {};
+    const nextChanges = {};
+    for (const item of suggestions.changes || []) {
+      nextChanges[item.id] = { action: "keep", text: item.suggested || "" };
+    }
+    const nextExtras = {};
+    for (const item of suggestions.extra_points || []) {
+      nextExtras[item.id] = {
+        action: "skip",
+        text: item.text || "",
+        replace_id: item.suggested_replace_id || "",
+      };
+    }
+    setChangeChoices(nextChanges);
+    setExtraChoices(nextExtras);
+  }, [detail?.job?.job_id, suggestionStamp]);
 
   useEffect(() => {
     if (!detailsPending) return;
@@ -176,7 +228,7 @@ export default function App() {
             <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
             <div className="muted">
               {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume."}
-              {view === "review" && "Approve a JD, tailor the original .docx, keep it to one page, then apply."}
+              {view === "review" && "Approve a JD to tailor the resume, choose which suggested lines and extra points to keep or replace, then save the PDF locally."}
               {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
               {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
             </div>
@@ -348,6 +400,16 @@ export default function App() {
 
         {view === "review" && (
           <section className="stack">
+            {config?.ai_provider === "paste" && (
+              <div className="banner">
+                Copy/paste mode is manual. Save an OpenAI, Anthropic, or xAI API key in Settings to tailor automatically after Approve JD. A ChatGPT Plus plan is separate from the API.
+              </div>
+            )}
+            {["openai_api", "anthropic_api", "xai_api"].includes(config?.ai_provider) && (
+              <div className="banner">
+                Approve JD sends the resume slots and job description to the selected API, then shows the formatted one-page PDF.
+              </div>
+            )}
             <div className="card row">
               <select
                 value={selectedId || ""}
@@ -386,7 +448,11 @@ export default function App() {
                       setNotice("Copy the prompt into your AI chat, then paste the JSON back. If ChatGPT turns the prompt into Pasted text.txt, send: Follow the instructions in the attached text. Return only the JSON object.");
                     } else {
                       setPastePrompt("");
-                      setNotice(`Tailored resume is ${result.result.pages} page.`);
+                      setPdfStamp(Date.now());
+                      if (result.suggestions?.mode === "paste") setSuggestPrompt(result.suggestions.prompt || "");
+                      if (result.suggestions?.mode === "error") setError(result.suggestions.detail || "Suggestions could not be generated.");
+                      setNotice(`Tailored resume is ${result.result.pages} page. Review the formatted PDF, choose keep or replace, then click Approve Resume and save PDF.`);
+                      suggestionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                     }
                     setDetail(await api.job(selectedId));
                   })
@@ -400,11 +466,16 @@ export default function App() {
                 onClick={() =>
                   run("Saving approved resume", async () => {
                     const result = await api.approveResume(selectedId);
-                    setNotice(`Saved ${result.saved_resume_path}`);
+                    setPdfStamp(Date.now());
+                    setNotice(
+                      result.saved_pdf_path
+                        ? `Saved ${result.saved_resume_path} and ${result.saved_pdf_path}`
+                        : `Saved ${result.saved_resume_path}`
+                    );
                   })
                 }
               >
-                Approve Resume
+                Approve Resume and save PDF
               </button>
               <button
                 className="btn"
@@ -442,9 +513,29 @@ export default function App() {
                 </div>
                 <div className="pane" ref={resumePreviewRef}>
                   <h2>Resume preview</h2>
+                  {detailReady && detail?.tailored_resume && (
+                    <div className="stack">
+                      <div className="row">
+                        <a
+                          className="btn secondary"
+                          href={`/api/jobs/${selectedId}/pdf?v=${pdfStamp}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Open formatted PDF
+                        </a>
+                      </div>
+                      <img
+                        key={`${selectedId}-${pdfStamp}`}
+                        className="resume-pdf-image"
+                        alt="Formatted resume PDF"
+                        src={`/api/jobs/${selectedId}/pdf-preview.png?v=${pdfStamp}`}
+                      />
+                    </div>
+                  )}
                   <ResumePreview
-                    preview={detail?.tailored_resume || detail?.base_resume}
-                    diff={detail?.job?.diff_json}
+                    preview={detailReady ? detail?.tailored_resume || detail?.base_resume : null}
+                    diff={detailReady ? detail?.job?.diff_json : null}
                     showDiff={showDiff}
                   />
                 </div>
@@ -492,16 +583,19 @@ export default function App() {
                       const result = await api.pasteTailor(selectedId, pasteJson);
                       setPastePrompt("");
                       setPasteJson("");
+                      setPdfStamp(Date.now());
+                      if (result.suggestions?.mode === "paste") setSuggestPrompt(result.suggestions.prompt || "");
+                      if (result.suggestions?.mode === "error") setError(result.suggestions.detail || "Suggestions could not be generated.");
                       setDetail(await api.job(selectedId));
                       const trimmed = (result.result.history || []).some(
                         (step) => step.action === "trim_12pct"
                       );
                       setNotice(
                         trimmed
-                          ? `Resume preview updated and kept to ${result.result.pages} page. Some lines were shortened to stay on one page. Click Approve Resume to save the file.`
-                          : `Resume preview updated and kept to ${result.result.pages} page. Click Approve Resume to save the file.`
+                          ? `Resume preview updated and kept to ${result.result.pages} page. Some lines were shortened to stay on one page. Choose keep or replace, then click Approve Resume and save PDF.`
+                          : `Resume preview updated and kept to ${result.result.pages} page. Choose keep or replace, then click Approve Resume and save PDF.`
                       );
-                      resumePreviewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      suggestionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                     })
                   }
                 >
@@ -510,9 +604,12 @@ export default function App() {
               </div>
             )}
 
-            {selectedId && (
+            {selectedId && detailReady && detail?.tailored_resume && (
               <div className="card stack">
-                <h3>Revision loop</h3>
+                <h3>Suggest a change</h3>
+                <p className="muted">
+                  Describe any change you want in the tailored resume. The Word file and PDF preview update after the revision.
+                </p>
                 <textarea
                   placeholder="Ask for a correction, e.g. keep the 99.99% availability metric and mention EKS first."
                   value={revision}
@@ -525,12 +622,240 @@ export default function App() {
                     run("Revising resume", async () => {
                       const result = await api.revise(selectedId, revision);
                       if (result.mode === "paste") setPastePrompt(result.prompt);
+                      else setPdfStamp(Date.now());
+                      if (result.suggestions?.mode === "paste") setSuggestPrompt(result.suggestions.prompt || "");
+                      if (result.suggestions?.mode === "error") setError(result.suggestions.detail || "Suggestions could not be generated.");
                       setRevision("");
                       setDetail(await api.job(selectedId));
                     })
                   }
                 >
-                  Send revision
+                  Apply suggested change
+                </button>
+              </div>
+            )}
+
+            {selectedId && detailReady && detail?.tailored_resume && (
+              <div className="card stack" ref={suggestionsRef}>
+                <h3>Suggested changes</h3>
+                <p className="muted">
+                  Keep the current line, or replace it with the suggested wording. Applied choices update the .docx.
+                </p>
+                <button
+                  className="btn secondary"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("Loading suggestions", async () => {
+                      const result = await api.suggestions(selectedId);
+                      if (result.suggestions?.mode === "paste") {
+                        setSuggestPrompt(result.suggestions.prompt || "");
+                        setNotice("Copy the suggestions prompt into your AI chat, then paste the JSON reply below.");
+                      } else {
+                        setSuggestPrompt("");
+                        setNotice("Suggestions updated. Choose keep or replace, then apply them to the resume.");
+                      }
+                      setDetail(await api.job(selectedId));
+                    })
+                  }
+                >
+                  Refresh suggestions
+                </button>
+                {(detail.job?.suggestions_json?.changes || []).length === 0 && (
+                  <p className="muted">No line changes suggested yet.</p>
+                )}
+                {(detail.job?.suggestions_json?.changes || []).map((item) => (
+                  <div className="suggestion" key={item.id}>
+                    <div className="muted">{slotLabel(item.id)} · {item.reason}</div>
+                    <p className="current-line">Current: {currentSlotText(detail.job?.tailored_slots, item.id)}</p>
+                    <textarea
+                      value={changeChoices[item.id]?.text || item.suggested || ""}
+                      onChange={(e) =>
+                        setChangeChoices({
+                          ...changeChoices,
+                          [item.id]: { ...(changeChoices[item.id] || {}), text: e.target.value },
+                        })
+                      }
+                    />
+                    <div className="row">
+                      <label className="choice">
+                        <input
+                          type="radio"
+                          name={`change-${item.id}`}
+                          checked={(changeChoices[item.id]?.action || "keep") === "keep"}
+                          onChange={() =>
+                            setChangeChoices({
+                              ...changeChoices,
+                              [item.id]: { ...(changeChoices[item.id] || { text: item.suggested }), action: "keep" },
+                            })
+                          }
+                        />
+                        Keep current
+                      </label>
+                      <label className="choice">
+                        <input
+                          type="radio"
+                          name={`change-${item.id}`}
+                          checked={changeChoices[item.id]?.action === "replace"}
+                          onChange={() =>
+                            setChangeChoices({
+                              ...changeChoices,
+                              [item.id]: { ...(changeChoices[item.id] || { text: item.suggested }), action: "replace" },
+                            })
+                          }
+                        />
+                        Replace with suggestion
+                      </label>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {selectedId && detailReady && detail?.tailored_resume && (
+              <div className="card stack">
+                <h3>More resume points</h3>
+                <p className="muted">
+                  These extra points can replace an existing bullet so the resume stays one page. Skip a point to leave the current bullet unchanged.
+                </p>
+                {(detail.job?.suggestions_json?.extra_points || []).length === 0 && (
+                  <p className="muted">No extra points suggested yet.</p>
+                )}
+                {(detail.job?.suggestions_json?.extra_points || []).map((item) => (
+                  <div className="suggestion" key={item.id}>
+                    <div className="muted">{item.reason}</div>
+                    {item.suggested_replace_id && (
+                      <p className="current-line">
+                        Suggested replacement: {currentSlotText(detail.job?.tailored_slots, item.suggested_replace_id)}
+                      </p>
+                    )}
+                    <textarea
+                      value={extraChoices[item.id]?.text || item.text || ""}
+                      onChange={(e) =>
+                        setExtraChoices({
+                          ...extraChoices,
+                          [item.id]: { ...(extraChoices[item.id] || {}), text: e.target.value },
+                        })
+                      }
+                    />
+                    <div className="row">
+                      <label className="choice">
+                        <input
+                          type="radio"
+                          name={`extra-${item.id}`}
+                          checked={(extraChoices[item.id]?.action || "skip") === "skip"}
+                          onChange={() =>
+                            setExtraChoices({
+                              ...extraChoices,
+                              [item.id]: {
+                                ...(extraChoices[item.id] || { text: item.text, replace_id: item.suggested_replace_id }),
+                                action: "skip",
+                              },
+                            })
+                          }
+                        />
+                        Keep current bullet
+                      </label>
+                      <label className="choice">
+                        <input
+                          type="radio"
+                          name={`extra-${item.id}`}
+                          checked={extraChoices[item.id]?.action === "replace"}
+                          onChange={() =>
+                            setExtraChoices({
+                              ...extraChoices,
+                              [item.id]: {
+                                ...(extraChoices[item.id] || { text: item.text, replace_id: item.suggested_replace_id }),
+                                action: "replace",
+                              },
+                            })
+                          }
+                        />
+                        Replace a bullet
+                      </label>
+                      <select
+                        value={extraChoices[item.id]?.replace_id || item.suggested_replace_id || ""}
+                        onChange={(e) =>
+                          setExtraChoices({
+                            ...extraChoices,
+                            [item.id]: { ...(extraChoices[item.id] || { text: item.text, action: "skip" }), replace_id: e.target.value },
+                          })
+                        }
+                      >
+                        <option value="">Choose bullet to replace</option>
+                        {(detail.tailored_resume?.paragraphs || [])
+                          .filter((line) => line.slot_id && String(line.slot_id).startsWith("bullet_"))
+                          .map((line) => (
+                            <option key={line.slot_id} value={line.slot_id}>
+                              {line.text.slice(0, 90)}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+                ))}
+                {suggestPrompt && (
+                  <div className="stack">
+                    <textarea readOnly value={suggestPrompt} />
+                    <button className="btn secondary" onClick={() => navigator.clipboard.writeText(suggestPrompt)}>
+                      Copy suggestions prompt
+                    </button>
+                    <textarea
+                      placeholder='Paste JSON: {"changes":[...],"extra_points":[...]}'
+                      value={suggestJson}
+                      onChange={(e) => setSuggestJson(e.target.value)}
+                    />
+                    <button
+                      className="btn"
+                      disabled={!suggestJson || !!busy}
+                      onClick={() =>
+                        run("Applying pasted suggestions", async () => {
+                          await api.pasteSuggestions(selectedId, suggestJson);
+                          setSuggestJson("");
+                          setSuggestPrompt("");
+                          setDetail(await api.job(selectedId));
+                          setNotice("Suggestions loaded. Choose keep or replace, then apply them to the resume.");
+                        })
+                      }
+                    >
+                      Apply pasted suggestions
+                    </button>
+                  </div>
+                )}
+                <button
+                  className="btn teal"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("Applying keep and replace choices", async () => {
+                      const extras = Object.entries(extraChoices).map(([id, choice]) => ({
+                        id,
+                        action: choice.action || "skip",
+                        text: choice.text || "",
+                        replace_id: choice.replace_id || "",
+                      }));
+                      const missingTarget = extras.find((item) => item.action === "replace" && !item.replace_id);
+                      if (missingTarget) {
+                        throw new Error("Choose which bullet each extra point should replace.");
+                      }
+                      const result = await api.applySuggestions(selectedId, {
+                        changes: Object.entries(changeChoices).map(([id, choice]) => ({
+                          id,
+                          action: choice.action || "keep",
+                          text: choice.text || "",
+                        })),
+                        extras,
+                      });
+                      setPdfStamp(Date.now());
+                      setDetail(await api.job(selectedId));
+                      const replacedChanges = Object.values(changeChoices).filter((choice) => choice.action === "replace").length;
+                      const replacedExtras = Object.values(extraChoices).filter((choice) => choice.action === "replace").length;
+                      setNotice(
+                        `Resume updated in the Word file and kept to ${result.result.pages} page. Replaced ${replacedChanges} suggested line${replacedChanges === 1 ? "" : "s"} and ${replacedExtras} extra point${replacedExtras === 1 ? "" : "s"}. Review the PDF, then click Approve Resume and save PDF.`
+                      );
+                      resumePreviewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    })
+                  }
+                >
+                  Apply keep and replace choices
                 </button>
               </div>
             )}
@@ -576,7 +901,17 @@ export default function App() {
                     <td>{job.role}</td>
                     <td>{job.fit_score}</td>
                     <td>{job.status}</td>
-                    <td>{job.saved_resume_path || "—"}</td>
+                    <td>
+                      {job.saved_resume_path || "—"}
+                      {job.saved_pdf_path ? (
+                        <>
+                          <br />
+                          <a href={`/api/jobs/${job.job_id}/pdf`} target="_blank" rel="noreferrer">
+                            Open PDF
+                          </a>
+                        </>
+                      ) : null}
+                    </td>
                     <td className="muted">{(job.jd_snapshot || "").slice(0, 140)}</td>
                   </tr>
                 ))}
@@ -590,6 +925,9 @@ export default function App() {
           <section className="grid-2">
             <div className="card stack">
               <h2>AI provider</h2>
+              <p className="muted">
+                For full automation, save an API key and use OpenAI, Anthropic, or xAI. ChatGPT Plus does not include API access.
+              </p>
               <select
                 value={config.ai_provider}
                 onChange={(e) => setConfig({ ...config, ai_provider: e.target.value })}
@@ -673,8 +1011,12 @@ export default function App() {
                     const saved = await api.saveSecrets(secrets);
                     setKeys(saved.keys || keys);
                     setSecrets({ openai_api_key: "", anthropic_api_key: "", xai_api_key: "" });
-                    const prov = await api.providers();
+                    const [cfg, prov] = await Promise.all([api.config(), api.providers()]);
+                    setConfig(cfg);
                     setProviders(prov.providers || []);
+                    if (saved.switched) {
+                      setNotice("API key saved. Approve JD will now tailor the resume automatically.");
+                    }
                   })
                 }
               >

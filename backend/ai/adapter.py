@@ -12,7 +12,7 @@ import httpx
 
 from ..paths import DATA_DIR
 from ..settings_store import load_config
-from .payload import SYSTEM_PROMPT, build_prompt, extract_json_object
+from .payload import SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
 
 CHATGPT_ATTACHMENT_INSTRUCTION = (
     "Follow the instructions in the attached text. Return only the JSON object, with no markdown."
@@ -149,6 +149,8 @@ class AIAdapter:
         jd = (payload.get("jd") or "").lower()
         instruction = (payload.get("instruction") or "").strip()
         current = payload.get("current") or {}
+        if payload.get("task") == "suggest_resume_changes":
+            return json.dumps(self._mock_suggestions(slots, jd))
 
         def rewrite(text: str, *, allow_append: bool) -> str:
             base = text.strip()
@@ -188,6 +190,42 @@ class AIAdapter:
         }
         return json.dumps(result)
 
+    def _mock_suggestions(self, slots: dict[str, Any], jd: str) -> dict[str, Any]:
+        bullets = [item for item in (slots.get("bullets") or []) if isinstance(item, dict)]
+        changes = []
+        if bullets:
+            first = bullets[0]
+            text = (first.get("text") or "").rstrip(".")
+            changes.append(
+                {
+                    "id": first.get("id"),
+                    "suggested": f"{text}, with clearer impact for this role.",
+                    "reason": "Make the opening bullet speak more directly to the job.",
+                }
+            )
+        extras = []
+        replace_ids = [item.get("id") for item in bullets[-3:]]
+        seeds = [
+            "Kept production changes reviewable with security and platform partners.",
+            "Documented incident runbooks so on-call engineers could restore service faster.",
+            "Reviewed infrastructure changes for least-privilege access before production.",
+        ]
+        for index, text in enumerate(seeds, start=1):
+            extras.append(
+                {
+                    "id": f"extra_{index}",
+                    "text": text,
+                    "reason": "Adds a concrete operating detail that supports the job description.",
+                    "suggested_replace_id": replace_ids[index - 1] if index - 1 < len(replace_ids) else "",
+                }
+            )
+        return {"changes": changes, "extra_points": extras}
+
+    def _system_prompt(self, prompt: str) -> str:
+        if "suggest_resume_changes" in prompt:
+            return SUGGEST_PROMPT
+        return SYSTEM_PROMPT
+
     def _openai_api(self, prompt: str) -> str:
         key = os.environ.get("OPENAI_API_KEY")
         if not key:
@@ -202,7 +240,7 @@ class AIAdapter:
                     "temperature": 0.2,
                     "response_format": {"type": "json_object"},
                     "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "system", "content": self._system_prompt(prompt)},
                         {"role": "user", "content": prompt},
                     ],
                 },
@@ -228,7 +266,7 @@ class AIAdapter:
                     "model": model,
                     "max_tokens": 2000,
                     "temperature": 0.2,
-                    "system": SYSTEM_PROMPT,
+                    "system": self._system_prompt(prompt),
                     "messages": [{"role": "user", "content": prompt}],
                 },
             )
@@ -250,7 +288,7 @@ class AIAdapter:
                     "model": model,
                     "temperature": 0.2,
                     "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "system", "content": self._system_prompt(prompt)},
                         {"role": "user", "content": prompt},
                     ],
                 },
@@ -404,7 +442,7 @@ class AIAdapter:
             while time.time() < deadline:
                 page.wait_for_timeout(1500)
                 text = page.inner_text("body")
-                if "{" in text and "bullets" in text:
+                if "{" in text and ("bullets" in text or "extra_points" in text or "changes" in text):
                     break
             context.close()
         if "{" not in text:

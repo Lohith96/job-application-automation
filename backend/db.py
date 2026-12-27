@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     saved_pdf_path TEXT NOT NULL DEFAULT '',
     diff_json TEXT NOT NULL DEFAULT '{}',
     tailored_slots TEXT NOT NULL DEFAULT '{}',
+    suggestions_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'new',
     confirmation_notes TEXT NOT NULL DEFAULT '',
     confirmation_screenshot TEXT NOT NULL DEFAULT '',
@@ -100,6 +101,8 @@ def init_db(path: Path | None = None) -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         if "search_rank" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN search_rank INTEGER NOT NULL DEFAULT 0")
+        if "suggestions_json" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN suggestions_json TEXT NOT NULL DEFAULT '{}'")
 
 
 def _row_to_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -110,6 +113,7 @@ def _row_to_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
     job["filter_flags"] = json.loads(job.get("filter_flags") or "[]")
     job["diff_json"] = json.loads(job.get("diff_json") or "{}")
     job["tailored_slots"] = json.loads(job.get("tailored_slots") or "{}")
+    job["suggestions_json"] = json.loads(job.get("suggestions_json") or "{}")
     job["filtered_out"] = bool(job.get("filtered_out"))
     return job
 
@@ -151,6 +155,7 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
         "saved_pdf_path": job.get("saved_pdf_path") or "",
         "diff_json": json.dumps(job.get("diff_json") or {}),
         "tailored_slots": json.dumps(job.get("tailored_slots") or {}),
+        "suggestions_json": json.dumps(job.get("suggestions_json") or {}),
         "status": job.get("status") or "new",
         "confirmation_notes": job.get("confirmation_notes") or "",
         "confirmation_screenshot": job.get("confirmation_screenshot") or "",
@@ -162,7 +167,7 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     }
     with connect(path) as conn:
         existing = conn.execute(
-            "SELECT created_at, status, search_rank FROM jobs WHERE job_id = ?",
+            "SELECT created_at, status, search_rank, suggestions_json, tailored_slots, diff_json FROM jobs WHERE job_id = ?",
             (payload["job_id"],),
         ).fetchone()
         if existing:
@@ -171,17 +176,23 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
                 payload["status"] = existing["status"]
             if "search_rank" not in job:
                 payload["search_rank"] = int(existing["search_rank"] or 0)
+            if "suggestions_json" not in job:
+                payload["suggestions_json"] = existing["suggestions_json"] or "{}"
+            if "tailored_slots" not in job:
+                payload["tailored_slots"] = existing["tailored_slots"] or "{}"
+            if "diff_json" not in job:
+                payload["diff_json"] = existing["diff_json"] or "{}"
         conn.execute(
             """
             INSERT INTO jobs (
                 job_id, company, role, url, location, jd_snapshot, fit_score, fit_reasons,
                 filter_flags, filtered_out, saved_resume_path, saved_pdf_path, diff_json,
-                tailored_slots, status, confirmation_notes, confirmation_screenshot,
+                tailored_slots, suggestions_json, status, confirmation_notes, confirmation_screenshot,
                 time_filter, search_rank, created_at, updated_at, reviewed_at
             ) VALUES (
                 :job_id, :company, :role, :url, :location, :jd_snapshot, :fit_score, :fit_reasons,
                 :filter_flags, :filtered_out, :saved_resume_path, :saved_pdf_path, :diff_json,
-                :tailored_slots, :status, :confirmation_notes, :confirmation_screenshot,
+                :tailored_slots, :suggestions_json, :status, :confirmation_notes, :confirmation_screenshot,
                 :time_filter, :search_rank, :created_at, :updated_at, :reviewed_at
             )
             ON CONFLICT(job_id) DO UPDATE SET
@@ -198,6 +209,7 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
                 saved_pdf_path = excluded.saved_pdf_path,
                 diff_json = excluded.diff_json,
                 tailored_slots = excluded.tailored_slots,
+                suggestions_json = excluded.suggestions_json,
                 status = excluded.status,
                 confirmation_notes = excluded.confirmation_notes,
                 confirmation_screenshot = excluded.confirmation_screenshot,
