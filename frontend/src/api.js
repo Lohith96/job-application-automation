@@ -95,6 +95,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ answers }),
     }),
+  approveApplyReview: (fields) =>
+    request("/api/apply/approve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fields }),
+    }),
   applyStop: () => request("/api/apply/stop", { method: "POST" }),
   tracker: () => request("/api/tracker"),
 };

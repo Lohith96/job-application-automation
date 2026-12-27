@@ -10,6 +10,7 @@ import uvicorn
 from backend.apply.answers import answers_path, load_answers
 from backend.apply.engine import ENGINE, detect_wall
 from backend.db import init_db, update_job, upsert_job
+from backend.paths import DATA_DIR
 from backend.mock_ats import create_mock_ats
 from backend.settings_store import save_profile
 
@@ -115,6 +116,25 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
     question = questions[0]
     ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
 
+    reviewed = False
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "review":
+            reviewed = True
+            break
+        if state["status"] in {"applied", "error"}:
+            break
+        time.sleep(0.2)
+    assert reviewed, ENGINE.snapshot()
+    review = ENGINE.snapshot()["review"]
+    assert review.get("resume")
+    assert review.get("fields")
+    assert Path(review.get("screenshot") or "").exists()
+    time.sleep(1.5)
+    assert ENGINE.snapshot()["status"] == "review", ENGINE.snapshot()
+    ENGINE.approve_review({field["label"]: field["value"] for field in review["fields"]})
+
     deadline = time.time() + 40
     final = ENGINE.snapshot()
     while time.time() < deadline:
@@ -129,7 +149,10 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
     assert final["status"] == "applied", final
     assert "Application submitted" in (final.get("confirmation") or "")
     assert Path(final["screenshot"]).exists()
-    assert load_answers()
+    saved_answers = load_answers()
+    assert saved_answers
+    assert "full name" not in saved_answers
+    assert Path(DATA_DIR / "screenshots" / "apply-1_review.png").exists()
 
     upsert_job(
         {
@@ -158,7 +181,15 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
             ENGINE.resume_after_user()
             time.sleep(0.2)
             continue
-        if reused["status"] in {"applied", "error", "questions"}:
+        if reused["status"] in {"review", "error", "questions"}:
+            break
+        time.sleep(0.2)
+    assert reused["status"] == "review", reused
+    ENGINE.approve_review({field["label"]: field["value"] for field in reused["review"]["fields"]})
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        reused = ENGINE.snapshot()
+        if reused["status"] in {"applied", "error"}:
             break
         time.sleep(0.2)
     try:

@@ -66,6 +66,7 @@ export default function App() {
   const [revision, setRevision] = useState("");
   const [applyState, setApplyState] = useState(null);
   const [applyAnswers, setApplyAnswers] = useState({});
+  const [reviewFields, setReviewFields] = useState({});
   const [savedApplyAnswers, setSavedApplyAnswers] = useState({});
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -75,6 +76,7 @@ export default function App() {
   const [detailsPending, setDetailsPending] = useState(false);
   const resumePreviewRef = useRef(null);
   const suggestionsRef = useRef(null);
+  const applyReviewRef = useRef(null);
   const [keys, setKeys] = useState({ openai: false, anthropic: false, xai: false });
   const [secrets, setSecrets] = useState({ openai_api_key: "", anthropic_api_key: "", xai_api_key: "" });
   const [pdfStamp, setPdfStamp] = useState(0);
@@ -173,11 +175,17 @@ export default function App() {
   }, [busy]);
 
   useEffect(() => {
-    if (applyState?.status && !["applied", "error", "idle", "stopped", "questions"].includes(applyState.status)) {
+    if (applyState?.status && !["applied", "error", "idle", "stopped", "questions", "review"].includes(applyState.status)) {
       const timer = setInterval(() => {
         api.applyStatus().then(setApplyState).catch(() => {});
       }, 1000);
       return () => clearInterval(timer);
+    }
+  }, [applyState?.status]);
+
+  useEffect(() => {
+    if (applyState?.status === "review" || applyState?.status === "questions") {
+      applyReviewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }, [applyState?.status]);
 
@@ -487,6 +495,7 @@ export default function App() {
                   run("Starting apply workflow", async () => {
                     const state = await api.apply(selectedId, {});
                     setApplyState(state);
+                    setReviewFields({});
                   })
                 }
               >
@@ -864,13 +873,70 @@ export default function App() {
             )}
 
             {applyState && (
-              <div className="card stack">
+              <div className="card stack" ref={applyReviewRef}>
                 <h3>Apply status: {applyState.status}</h3>
                 <p>{applyState.message}</p>
                 {applyState.status === "paused" && (
                   <button className="btn teal" onClick={() => api.applyResume().then(setApplyState)}>
                     Resume after sign-in
                   </button>
+                )}
+                {applyState.status === "review" && (
+                  <div className="stack">
+                    <p>Review every field before this application is submitted. You can edit a value, then approve it.</p>
+                    <p>
+                      <strong>{applyState.review?.company}</strong> · {applyState.review?.role}
+                    </p>
+                    <p className="muted">Resume: {applyState.review?.resume}</p>
+                    {(applyState.review?.fields || []).map((field) => {
+                      const value = reviewFields[field.label] ?? field.value ?? "";
+                      const long = value.length > 90 || String(field.label || "").includes("?");
+                      return (
+                        <label key={field.label}>
+                          {field.label}
+                          {long ? (
+                            <textarea
+                              value={value}
+                              onChange={(e) => setReviewFields({ ...reviewFields, [field.label]: e.target.value })}
+                            />
+                          ) : (
+                            <input
+                              value={value}
+                              onChange={(e) => setReviewFields({ ...reviewFields, [field.label]: e.target.value })}
+                            />
+                          )}
+                        </label>
+                      );
+                    })}
+                    {applyState.review?.screenshot && (
+                      <img
+                        className="apply-review-shot"
+                        alt="Filled application review"
+                        src={`/api/apply/review-screenshot?v=${applyState.job_id}`}
+                      />
+                    )}
+                    <button
+                      className="btn teal"
+                      onClick={() => {
+                        const fields = {};
+                        for (const field of applyState.review?.fields || []) {
+                          fields[field.label] = reviewFields[field.label] ?? field.value ?? "";
+                        }
+                        api.approveApplyReview(fields).then((state) => {
+                          setApplyState(state);
+                          setReviewFields({});
+                        }).catch((err) => setError(err.message));
+                      }}
+                    >
+                      Approve and submit
+                    </button>
+                    <button
+                      className="btn secondary"
+                      onClick={() => api.applyStop().then(setApplyState).catch((err) => setError(err.message))}
+                    >
+                      Cancel application
+                    </button>
+                  </div>
                 )}
                 {applyState.status === "questions" && (
                   <div className="stack">

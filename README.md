@@ -129,7 +129,8 @@ If a consumer web UI changes, use Copy/Paste JSON mode.
 After **Approve Resume**, **Apply with AI** opens a persistent Playwright browser:
 
 - Sign-in, sign-up, 2FA, and CAPTCHA walls pause the workflow. Complete them in the visible browser, then click **Resume after sign-in**.
-- The engine fills `profile.json` fields and uploads the tailored `.docx`. If a screening question is not already answered by the profile or a remembered reply, the app pauses and asks you. Saved answers are reused on later applications. After the form is complete, it submits and stores confirmation text plus a screenshot.
+- The engine fills `profile.json` fields and uploads the tailored `.docx`. If a screening question is not already answered by the profile or a remembered reply, the app pauses and asks you. Saved answers are reused on later applications.
+- Every application then pauses on a review of the filled fields, answers, resume file, and a screenshot. You can edit a value, then click **Approve and submit**. The application is submitted only after that approval.
 - Human-like delays and a daily apply cap are configurable in Settings.
 
 ### Tracker
