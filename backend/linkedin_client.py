@@ -68,6 +68,43 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
 
 
+def stub_jd(role: str = "", company: str = "", location: str = "") -> str:
+    return "\n".join(part.strip() for part in (role, company, location) if part and str(part).strip())
+
+
+def jd_is_complete(jd: str, role: str = "", company: str = "", location: str = "") -> bool:
+    """True when the stored snapshot has more than the search-card title block."""
+    text = (jd or "").strip()
+    if not text:
+        return False
+    lines = [_clean(line) for line in text.splitlines() if _clean(line)]
+    stub_lines = [_clean(part) for part in (role, company, location) if _clean(part)]
+    if stub_lines and lines == stub_lines:
+        return False
+    collapsed = _clean(text)
+    stub = _clean(" ".join(stub_lines))
+    if stub and collapsed == stub:
+        return False
+    # A real posting has a body. Card stubs are a few short header lines, even if
+    # the stored location later drifted to the company name.
+    if len(collapsed) >= 220 or len(lines) >= 6 or any(len(line) >= 90 for line in lines):
+        return True
+    role_line = _clean(role).lower()
+    company_line = _clean(company).lower()
+    location_line = _clean(location).lower()
+    if role_line and lines and lines[0].lower() == role_line and 1 <= len(lines) <= 4:
+        body = lines[1:]
+        if body and all(
+            line.lower() in {company_line, location_line} or (len(line) <= 40 and "," in line)
+            for line in body
+        ):
+            return False
+    header = {part.lower() for part in stub_lines}
+    if lines and all(line.lower() in header or (len(line) <= 40 and "," in line) for line in lines):
+        return False
+    return True
+
+
 def parse_search_html(html: str) -> list[JobCard]:
     soup = BeautifulSoup(html, "html.parser")
     cards: list[JobCard] = []
@@ -112,11 +149,19 @@ def parse_search_html(html: str) -> list[JobCard]:
     return cards
 
 
+def _first_text_node(soup: BeautifulSoup, selectors: tuple[str, ...]):
+    for selector in selectors:
+        node = soup.select_one(selector)
+        if node and _clean(node.get_text()):
+            return node
+    return None
+
+
 def parse_detail_html(html: str) -> dict[str, str]:
     soup = BeautifulSoup(html, "html.parser")
-    title = soup.select_one(".top-card-layout__title, .topcard__title, h2")
-    company = soup.select_one(".topcard__org-name-link, .top-card-layout__card a")
-    location = soup.select_one(".topcard__flavor--bullet, .top-card-layout__second-subline span")
+    title = _first_text_node(soup, (".top-card-layout__title", ".topcard__title", "h2"))
+    company = _first_text_node(soup, (".topcard__org-name-link", "a.topcard__org-name-link"))
+    location = _first_text_node(soup, (".topcard__flavor--bullet", ".top-card-layout__second-subline .topcard__flavor"))
     markup = soup.select_one(".show-more-less-html__markup, .description__text, .decorated-job-posting__details")
     criteria = []
     for item in soup.select(".description__job-criteria-item"):

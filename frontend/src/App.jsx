@@ -24,6 +24,26 @@ function slotLabel(slotId) {
   return "Line";
 }
 
+function jdLooksComplete(job) {
+  const text = String(job?.jd_snapshot || "").trim();
+  if (!text) return false;
+  const lines = text.split("\n").map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const stubLines = [job?.role, job?.company, job?.location].map((part) => String(part || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+  if (stubLines.length && lines.join("\n") === stubLines.join("\n")) return false;
+  const collapsed = text.replace(/\s+/g, " ");
+  if (collapsed.length >= 220 || lines.length >= 6 || lines.some((line) => line.length >= 90)) return true;
+  const role = String(job?.role || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const company = String(job?.company || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const location = String(job?.location || "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (role && lines[0]?.toLowerCase() === role && lines.length <= 4) {
+    const body = lines.slice(1);
+    if (body.length && body.every((line) => [company, location].includes(line.toLowerCase()) || (line.length <= 40 && line.includes(",")))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function ResumePreview({ preview, diff, showDiff }) {
   const changes = useMemo(() => {
     const map = {};
@@ -86,8 +106,9 @@ export default function App() {
   const [suggestPrompt, setSuggestPrompt] = useState("");
   const [suggestJson, setSuggestJson] = useState("");
 
-  const selected = jobs.find((j) => j.job_id === selectedId) || detail?.job;
+  const selected = (detail?.job?.job_id === selectedId ? detail.job : null) || jobs.find((j) => j.job_id === selectedId) || detail?.job;
   const detailReady = detail?.job?.job_id === selectedId;
+  const jdReady = jdLooksComplete(selected);
 
   async function refresh() {
     const [cfg, prof, prov, res, jobList, li] = await Promise.all([
@@ -117,7 +138,21 @@ export default function App() {
     let cancelled = false;
     api.job(selectedId)
       .then((data) => {
-        if (!cancelled) setDetail(data);
+        if (cancelled) return;
+        setDetail(data);
+        if (data?.job) {
+          setJobs((prev) => {
+            const current = prev.find((job) => job.job_id === data.job.job_id);
+            if (
+              current &&
+              current.jd_snapshot === data.job.jd_snapshot &&
+              current.fit_score === data.job.fit_score
+            ) {
+              return prev;
+            }
+            return prev.map((job) => (job.job_id === data.job.job_id ? { ...job, ...data.job } : job));
+          });
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(err.message);
@@ -526,6 +561,35 @@ export default function App() {
                       </span>
                     ))}
                   </p>
+                  {!jdReady && (
+                    <div className="banner">
+                      The full LinkedIn job description is still downloading. Title, company, and location are shown until that finishes.
+                      <div className="row" style={{ marginTop: 8 }}>
+                        <button
+                          className="btn secondary"
+                          disabled={!selectedId || !!busy}
+                          onClick={() =>
+                            run("Downloading job description", async () => {
+                              const result = await api.refreshJobDescription(selectedId);
+                              setDetail(await api.job(selectedId));
+                              if (result.job) {
+                                setJobs((prev) =>
+                                  prev.map((job) => (job.job_id === result.job.job_id ? { ...job, ...result.job } : job))
+                                );
+                              }
+                              setNotice(
+                                result.jd_complete
+                                  ? "Full job description loaded."
+                                  : "LinkedIn did not return the full job description yet. Try Download description again."
+                              );
+                            })
+                          }
+                        >
+                          Download description
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="jd">{selected.jd_snapshot}</div>
                 </div>
                 <div className="pane" ref={resumePreviewRef}>
