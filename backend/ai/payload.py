@@ -26,6 +26,17 @@ JSON shape:
 {"summary":"...","bullets":[{"id":"bullet_7","text":"..."}],"skills":[{"id":"skill_30","text":"..."}]}
 """
 
+SUGGEST_PROMPT = """You review a tailored one-page resume against a job description.
+Rules:
+- Return JSON only, no markdown.
+- Suggest changes only for existing slot ids.
+- Extra points must come from experience already on the resume. Do not invent employers, titles, or tools that are not evidenced.
+- Each extra point is a replacement candidate for one existing bullet, because the resume must stay one page.
+- Keep suggested text similar in length to the line it would replace.
+JSON shape:
+{"changes":[{"id":"bullet_7","suggested":"...","reason":"..."}],"extra_points":[{"id":"extra_1","text":"...","reason":"...","suggested_replace_id":"bullet_12"}]}
+"""
+
 
 def clean_jd_text(jd: str, limit: int = 6000) -> str:
     text = jd or ""
@@ -103,3 +114,67 @@ def validate_tailor_json(data: dict[str, Any], allowed_ids: set[str]) -> dict[st
 
 def build_prompt(payload: dict[str, Any]) -> str:
     return SYSTEM_PROMPT + "\n\nINPUT:\n" + json.dumps(payload, indent=2)
+
+
+def build_suggest_payload(
+    slots: dict[str, Any],
+    jd_text: str,
+    *,
+    original: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "task": "suggest_resume_changes",
+        "jd": clean_jd_text(jd_text),
+        "slots": {
+            "summary": slots.get("summary") or "",
+            "bullets": slots.get("bullets") or [],
+            "skills": slots.get("skills") or [],
+        },
+    }
+    if original:
+        payload["original"] = original
+    blob = json.dumps(payload)
+    lowered = blob.lower()
+    for marker in FORBIDDEN_MARKERS:
+        if marker in lowered:
+            raise ValueError(f"Refusing to send raw markup to the model ({marker})")
+    return payload
+
+
+def build_suggest_prompt(payload: dict[str, Any]) -> str:
+    return SUGGEST_PROMPT + "\n\nINPUT:\n" + json.dumps(payload, indent=2)
+
+
+def validate_suggestions_json(data: dict[str, Any], allowed_ids: set[str]) -> dict[str, Any]:
+    changes = []
+    for item in data.get("changes") or []:
+        if not isinstance(item, dict):
+            continue
+        slot_id = str(item.get("id") or "")
+        suggested = item.get("suggested")
+        if slot_id in allowed_ids and isinstance(suggested, str) and suggested.strip():
+            changes.append(
+                {
+                    "id": slot_id,
+                    "suggested": suggested.strip(),
+                    "reason": str(item.get("reason") or "").strip(),
+                }
+            )
+    extras = []
+    bullet_ids = {slot_id for slot_id in allowed_ids if slot_id.startswith("bullet_")}
+    for index, item in enumerate(data.get("extra_points") or [], start=1):
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        replace_id = str(item.get("suggested_replace_id") or "")
+        extras.append(
+            {
+                "id": str(item.get("id") or f"extra_{index}"),
+                "text": text.strip(),
+                "reason": str(item.get("reason") or "").strip(),
+                "suggested_replace_id": replace_id if replace_id in bullet_ids else "",
+            }
+        )
+    return {"changes": changes, "extra_points": extras}

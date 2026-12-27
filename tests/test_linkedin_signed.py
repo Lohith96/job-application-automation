@@ -391,6 +391,9 @@ def test_fetch_stores_search_cards_when_detail_download_fails(monkeypatch):
 
 
 def test_secrets_endpoint_stores_keys_without_returning_them(monkeypatch):
+    from backend.settings_store import save_config
+
+    save_config({"ai_provider": "paste"})
     client = TestClient(app)
     response = client.put(
         "/api/secrets",
@@ -399,10 +402,13 @@ def test_secrets_endpoint_stores_keys_without_returning_them(monkeypatch):
     assert response.status_code == 200
     body = response.json()
     assert body["keys"]["openai"] is True
+    assert body["switched"] == "openai_api"
+    assert body["ai_provider"] == "openai_api"
     assert "sk-test-openai" not in response.text
     providers = client.get("/api/providers").json()
     openai = next(item for item in providers["providers"] if item["id"] == "openai_api")
     assert openai["ready"] is True
+    save_config({"ai_provider": "paste"})
 
 
 def test_fetch_requires_signed_in_linkedin(monkeypatch):

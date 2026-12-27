@@ -171,6 +171,25 @@ def count_pdf_pages(pdf_path: Path | str) -> int:
     return len(reader.pages)
 
 
+def render_pdf_preview(pdf_path: Path | str, png_path: Path | str, *, scale: float = 1.7) -> Path:
+    source = Path(pdf_path)
+    target = Path(png_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import pypdfium2 as pdfium
+    except ImportError as exc:
+        raise PdfRenderError("PDF preview needs the pypdfium2 package. Run ./start.sh again to install it.") from exc
+    pdf = pdfium.PdfDocument(str(source))
+    try:
+        if len(pdf) < 1:
+            raise PdfRenderError("The resume PDF has no pages to preview")
+        image = pdf[0].render(scale=scale).to_pil()
+        image.save(target, format="PNG")
+    finally:
+        pdf.close()
+    return target
+
+
 def render_and_count(docx_path: Path | str, pdf_path: Path | str | None = None) -> tuple[Path, int]:
     pdf = convert_docx_to_pdf(docx_path, pdf_path)
     return pdf, count_pdf_pages(pdf)

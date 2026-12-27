@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .ai.adapter import PasteRequired, available_providers, get_adapter
+from .ai.adapter import AIError, PasteRequired, available_providers, get_adapter
 from .ai.payload import (
     build_tailor_payload,
     extract_json_object,
@@ -37,7 +37,7 @@ from .filenames import resume_filename
 from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited
 from .linkedin_signed import SESSION, LinkedInLoginRequired
 from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
-from .pdf_pages import PdfRenderError, convert_docx_to_pdf
+from .pdf_pages import PdfRenderError, convert_docx_to_pdf, render_pdf_preview
 from .resume_docx import compare_formatting, parse_resume
 from .scoring import evaluate_job
 from .settings_store import (
@@ -49,6 +49,7 @@ from .settings_store import (
     save_env_keys,
     save_profile,
 )
+from .suggestions import apply_suggestion_choices, generate_suggestions, suggestion_prompt
 from .tailor import TailorError, preview_payload, tailor_resume
 
 ensure_data_dirs()
@@ -102,6 +103,41 @@ class ApplyRequest(BaseModel):
     headless: bool | None = None
 
 
+class SuggestionChoice(BaseModel):
+    id: str
+    action: str
+    text: str = ""
+    replace_id: str = ""
+
+
+class ApplySuggestionsRequest(BaseModel):
+    changes: list[SuggestionChoice] = Field(default_factory=list)
+    extras: list[SuggestionChoice] = Field(default_factory=list)
+
+
+def _refresh_suggestions(job_id: str, slots: dict[str, Any], jd_text: str) -> dict[str, Any]:
+    resume_path = current_resume_path()
+    parsed = parse_resume(resume_path)
+    allowed = {slot.id for slot in parsed.slots}
+    adapter = get_adapter()
+    try:
+        suggestions = generate_suggestions(
+            slots=slots,
+            jd_text=jd_text,
+            adapter=adapter,
+            allowed_ids=allowed,
+            original=parsed.payload_slots(),
+        )
+    except PasteRequired:
+        update_job(job_id, suggestions_json={})
+        return {"mode": "paste", "prompt": suggestion_prompt(slots, jd_text, parsed.payload_slots())}
+    except (AIError, ValueError, TailorError) as exc:
+        update_job(job_id, suggestions_json={"changes": [], "extra_points": []})
+        return {"mode": "error", "detail": str(exc), "changes": [], "extra_points": []}
+    update_job(job_id, suggestions_json=suggestions)
+    return {"mode": "auto", **suggestions}
+
+
 def current_resume_path() -> Path:
     cfg_path = DATA_DIR / "current_resume.txt"
     if cfg_path.exists():
@@ -142,10 +178,40 @@ def put_config(body: ConfigUpdate) -> dict[str, Any]:
     return save_config(body.data)
 
 
+def _require_api_key_if_needed() -> None:
+    provider = load_config().get("ai_provider") or "paste"
+    keys = env_keys()
+    needed = {
+        "openai_api": ("openai", "OpenAI"),
+        "anthropic_api": ("anthropic", "Anthropic"),
+        "xai_api": ("xai", "xAI"),
+    }
+    if provider in needed and not keys[needed[provider][0]]:
+        raise HTTPException(
+            400,
+            f"Save an {needed[provider][1]} API key in Settings to tailor automatically after Approve JD.",
+        )
+
+
 @app.put("/api/secrets")
 def put_secrets(body: SecretsUpdate) -> dict[str, Any]:
-    keys = save_env_keys(body.model_dump())
-    return {"keys": keys}
+    incoming = body.model_dump()
+    keys = save_env_keys(incoming)
+    switched = None
+    if (load_config().get("ai_provider") or "paste") == "paste":
+        if (incoming.get("openai_api_key") or "").strip() and keys["openai"]:
+            switched = "openai_api"
+        elif (incoming.get("anthropic_api_key") or "").strip() and keys["anthropic"]:
+            switched = "anthropic_api"
+        elif (incoming.get("xai_api_key") or "").strip() and keys["xai"]:
+            switched = "xai_api"
+        if switched:
+            save_config({"ai_provider": switched})
+    return {
+        "keys": keys,
+        "ai_provider": load_config().get("ai_provider"),
+        "switched": switched,
+    }
 
 
 @app.get("/api/profile")
@@ -385,9 +451,16 @@ def job_detail(job_id: str) -> dict[str, Any]:
     except HTTPException:
         base = None
     tailored_path = DATA_DIR / "tailored" / f"{job_id}.docx"
+    pdf_path = DATA_DIR / "pdfs" / f"{job_id}.pdf"
     if tailored_path.exists():
         tailored = preview_payload(tailored_path)
-    return {"job": job, "base_resume": base, "tailored_resume": tailored}
+    return {
+        "job": job,
+        "base_resume": base,
+        "tailored_resume": tailored,
+        "has_pdf": pdf_path.exists() or tailored_path.exists(),
+        "pdf_url": f"/api/jobs/{job_id}/pdf",
+    }
 
 
 @app.post("/api/jobs/{job_id}/skip")
@@ -400,6 +473,7 @@ def skip_job(job_id: str) -> dict[str, Any]:
 def approve_jd(job_id: str) -> dict[str, Any]:
     job = require_job(job_id)
     base = current_resume_path()
+    _require_api_key_if_needed()
     update_job(job_id, status="approved_jd", reviewed_at=utcnow())
     adapter = get_adapter()
     try:
@@ -429,7 +503,9 @@ def approve_jd(job_id: str) -> dict[str, Any]:
         tailored_slots=result["slots"],
         diff_json=result["diff"],
     )
-    return {"mode": "auto", "job": job, "result": _public_tailor(result)}
+    suggestions = _refresh_suggestions(job_id, result["slots"], job["jd_snapshot"])
+    job = get_job(job_id) or job
+    return {"mode": "auto", "job": job, "result": _public_tailor(result), "suggestions": suggestions}
 
 
 @app.post("/api/jobs/{job_id}/paste-tailor")
@@ -480,12 +556,15 @@ def paste_tailor(job_id: str, body: PasteRequest) -> dict[str, Any]:
         tailored_slots=result["slots"],
         diff_json=result["diff"],
     )
-    return {"mode": "paste", "job": job, "result": _public_tailor(result)}
+    suggestions = _refresh_suggestions(job_id, result["slots"], job["jd_snapshot"])
+    job = get_job(job_id) or job
+    return {"mode": "paste", "job": job, "result": _public_tailor(result), "suggestions": suggestions}
 
 
 @app.post("/api/jobs/{job_id}/revise")
 def revise_job(job_id: str, body: ReviseRequest) -> dict[str, Any]:
     job = require_job(job_id)
+    _require_api_key_if_needed()
     adapter = get_adapter()
     current = job.get("tailored_slots") or parse_resume(current_resume_path()).payload_slots()
     try:
@@ -511,12 +590,81 @@ def revise_job(job_id: str, body: ReviseRequest) -> dict[str, Any]:
         tailored_slots=result["slots"],
         diff_json=result["diff"],
     )
-    return {"mode": "auto", "job": job, "result": _public_tailor(result)}
+    suggestions = _refresh_suggestions(job_id, result["slots"], job["jd_snapshot"])
+    job = get_job(job_id) or job
+    return {"mode": "auto", "job": job, "result": _public_tailor(result), "suggestions": suggestions}
 
 
 @app.post("/api/jobs/{job_id}/paste-revise")
 def paste_revise(job_id: str, body: PasteRequest) -> dict[str, Any]:
     return paste_tailor(job_id, body)
+
+
+@app.post("/api/jobs/{job_id}/suggestions")
+def job_suggestions(job_id: str) -> dict[str, Any]:
+    job = require_job(job_id)
+    tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
+    if not tailored.exists():
+        raise HTTPException(400, "Tailor the resume before requesting suggestions")
+    _require_api_key_if_needed()
+    slots = job.get("tailored_slots") or parse_resume(tailored).payload_slots()
+    suggestions = _refresh_suggestions(job_id, slots, job["jd_snapshot"])
+    return {"job": get_job(job_id), "suggestions": suggestions}
+
+
+@app.post("/api/jobs/{job_id}/paste-suggestions")
+def paste_suggestions(job_id: str, body: PasteRequest) -> dict[str, Any]:
+    job = require_job(job_id)
+    tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
+    if not tailored.exists():
+        raise HTTPException(400, "Tailor the resume before pasting suggestions")
+    try:
+        pasted = extract_json_object(body.json_text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, "Paste the suggestions JSON reply, starting with {\"changes\":.") from exc
+    allowed = {slot.id for slot in parse_resume(current_resume_path()).slots}
+    suggestions = generate_suggestions(
+        slots=job.get("tailored_slots") or {},
+        jd_text=job["jd_snapshot"],
+        adapter=get_adapter("paste"),
+        allowed_ids=allowed,
+        pasted_json=pasted,
+    )
+    if not suggestions["changes"] and not suggestions["extra_points"]:
+        raise HTTPException(400, "The pasted suggestions JSON did not include any usable changes or extra points.")
+    job = update_job(job_id, suggestions_json=suggestions)
+    return {"job": job, "suggestions": {"mode": "paste", **suggestions}}
+
+
+@app.post("/api/jobs/{job_id}/apply-suggestions")
+def apply_suggestions(job_id: str, body: ApplySuggestionsRequest) -> dict[str, Any]:
+    job = require_job(job_id)
+    for item in body.extras:
+        if item.action == "replace" and not item.replace_id.strip():
+            raise HTTPException(400, "Choose which bullet each extra point should replace.")
+        if item.action == "replace" and not item.text.strip():
+            raise HTTPException(400, "Each extra point needs text before it can replace a bullet.")
+    for item in body.changes:
+        if item.action == "replace" and not item.text.strip():
+            raise HTTPException(400, "Each replacement needs the suggested text.")
+    try:
+        result = apply_suggestion_choices(
+            base_docx=current_resume_path(),
+            job_id=job_id,
+            choices={
+                "changes": [item.model_dump() for item in body.changes],
+                "extras": [item.model_dump() for item in body.extras],
+            },
+        )
+    except TailorError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    job = update_job(
+        job_id,
+        status="tailored",
+        tailored_slots=result["slots"],
+        diff_json=result["diff"],
+    )
+    return {"job": job, "result": _public_tailor(result)}
 
 
 @app.post("/api/jobs/{job_id}/approve-resume")
@@ -571,7 +719,28 @@ def job_pdf(job_id: str):
         tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
         source = tailored if tailored.exists() else current_resume_path()
         convert_docx_to_pdf(source, pdf)
-    return FileResponse(pdf, media_type="application/pdf")
+    return FileResponse(
+        pdf,
+        media_type="application/pdf",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/jobs/{job_id}/pdf-preview.png")
+def job_pdf_preview(job_id: str):
+    require_job(job_id)
+    pdf = DATA_DIR / "pdfs" / f"{job_id}.pdf"
+    if not pdf.exists():
+        tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
+        source = tailored if tailored.exists() else current_resume_path()
+        convert_docx_to_pdf(source, pdf)
+    png = DATA_DIR / "pdfs" / f"{job_id}.png"
+    render_pdf_preview(pdf, png)
+    return FileResponse(
+        png,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/jobs/{job_id}/apply")

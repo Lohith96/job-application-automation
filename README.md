@@ -99,11 +99,13 @@ python -m backend
 ### Review and tailor
 
 - Open a job, then **Approve JD** or **Skip**.
+- With an API provider selected, **Approve JD** tailors the resume automatically and shows the formatted one-page PDF.
 - Tailoring sends only parsed bullet/skill slots and cleaned JD text to the selected AI provider.
 - The JD stays on the left and the updated resume preview on the right. Toggle **Diff view** to highlight changes.
-- Use the revision box until you click **Approve Resume**.
-- After every tailor/revision pass, Word or LibreOffice renders a PDF and the app enforces a strict 1-page result, shortening the longest modified bullets if needed. The app edits the `.docx` itself; Word is used only for that page check and optional PDF export.
-- Approved files are saved to `~/Documents/jobs/Lohith_resume_{company}_{role}.docx` (directory and prefix are configurable) plus an optional PDF.
+- After tailoring, **Suggested changes** lists line edits and **More resume points** lists extra bullets in a separate card. Choose keep or replace for each item, then apply those choices to the `.docx`.
+- Use **Suggest a change** when you want to describe a correction yourself.
+- After every tailor, revision, or keep/replace pass, Word or LibreOffice renders a PDF and the app enforces a strict 1-page result, shortening the longest modified bullets if needed. The review page shows that formatted page as an image, and **Open formatted PDF** opens the PDF itself. The app edits the `.docx` itself; Word is used only for that page check and optional PDF export.
+- **Approve Resume and save PDF** writes `~/Documents/jobs/Lohith_resume_{company}_{role}.docx` and the matching PDF to the local output folder.
 
 ### AI providers
 
@@ -112,7 +114,7 @@ Switch providers in **Settings**:
 | Mode | How it authenticates |
 | --- | --- |
 | Copy prompt / paste JSON | No keys or CLIs. Copy the prompt, run it in any chat UI, paste JSON back. |
-| OpenAI API / Anthropic API / xAI API | Keys in `.env` |
+| OpenAI API / Anthropic API / xAI API | Keys in `.env`. Saving a key in Settings switches paste mode to that API so Approve JD can tailor automatically. A ChatGPT Plus plan does not include API access. |
 | Codex CLI | ChatGPT Plus OAuth via the `codex` CLI |
 | ChatGPT web | Persistent Playwright session on `chatgpt.com` |
 | Claude Code CLI | Claude Pro/Max OAuth via the `claude` CLI |
