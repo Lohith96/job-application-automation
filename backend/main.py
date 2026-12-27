@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -34,7 +35,7 @@ from .db import (
     utcnow,
 )
 from .filenames import resume_filename
-from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited
+from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited, jd_is_complete, stub_jd
 from .linkedin_signed import SESSION, LinkedInLoginRequired
 from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
 from .pdf_pages import PdfRenderError, convert_docx_to_pdf, render_pdf_preview
@@ -349,24 +350,30 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
     # Save the search cards first so the page can show them while descriptions download.
     SESSION._set(message=f"Found {len(cards)} jobs. Saving them now.")
     for card in new_cards:
-        jd = card.jd_snapshot or "\n".join(
-            part for part in (card.role, card.company, card.location) if part
-        )
+        jd = card.jd_snapshot or stub_jd(card.role, card.company, card.location)
         stored.append(store_card(card, jd))
     remember_search_order(page1_ids)
 
-    details_pending = bool(body.fetch_details and new_cards)
+    pending = []
+    if body.fetch_details:
+        for card in cards:
+            current = get_job(card.job_id)
+            role = (current or {}).get("role") or card.role
+            company = (current or {}).get("company") or card.company
+            location = (current or {}).get("location") or card.location
+            jd = (current or {}).get("jd_snapshot") or card.jd_snapshot or ""
+            if current is None or not jd_is_complete(jd, role, company, location):
+                pending.append(
+                    {
+                        "job_id": card.job_id,
+                        "role": role,
+                        "company": company,
+                        "location": location,
+                        "url": card.url,
+                    }
+                )
+    details_pending = bool(pending)
     if details_pending:
-        pending = [
-            {
-                "job_id": card.job_id,
-                "role": card.role,
-                "company": card.company,
-                "location": card.location,
-                "url": card.url,
-            }
-            for card in new_cards
-        ]
         threading.Thread(
             target=_enrich_job_details,
             args=(pending, time_filter),
@@ -388,51 +395,120 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
     }
 
 
-def _enrich_job_details(cards: list[dict[str, str]], time_filter: str) -> None:
+def _download_job_detail(job_id: str) -> dict[str, str]:
     cfg = load_config()
+    client = LinkedInClient(
+        min_interval=min(0.6, float(cfg.get("linkedin_min_interval_seconds") or 1.4)),
+        timeout=15.0,
+    )
+    detail: dict[str, str] = {}
+    try:
+        detail = client.fetch_detail(job_id, retries=3)
+    except LinkedInRateLimited:
+        raise
+    except LinkedInError:
+        detail = {}
+    jd = detail.get("jd_snapshot") or ""
+    if jd_is_complete(jd, detail.get("role") or "", detail.get("company") or "", detail.get("location") or ""):
+        return detail
+    signed_fetch = getattr(SESSION, "fetch_detail", None)
+    if callable(signed_fetch):
+        try:
+            signed = signed_fetch(job_id) or {}
+        except Exception:
+            signed = {}
+        signed_jd = signed.get("jd_snapshot") or ""
+        if jd_is_complete(
+            signed_jd,
+            signed.get("role") or "",
+            signed.get("company") or "",
+            signed.get("location") or "",
+        ):
+            return signed
+        if signed_jd and not jd:
+            return signed
+    if detail:
+        return detail
+    raise LinkedInError(f"Could not download the job description for {job_id}")
+
+
+def _apply_job_detail(job_id: str, detail: dict[str, str], time_filter: str = "") -> dict[str, Any] | None:
+    current = get_job(job_id)
+    if current is None:
+        return None
     try:
         resume = parse_resume(current_resume_path())
     except HTTPException:
         resume = None
-    client = LinkedInClient(
-        min_interval=min(0.6, float(cfg.get("linkedin_min_interval_seconds") or 1.4)),
-        timeout=8.0,
-    )
+    role = detail.get("role") or current.get("role") or ""
+    company = detail.get("company") or current.get("company") or ""
+    parsed_location = detail.get("location") or ""
+    current_location = current.get("location") or ""
+    if parsed_location and company and parsed_location.lower() == company.lower() and current_location:
+        location = current_location
+    else:
+        location = parsed_location or current_location
+    jd = detail.get("jd_snapshot") or current.get("jd_snapshot") or ""
+    if not jd_is_complete(jd, role, company, location) and jd_is_complete(
+        current.get("jd_snapshot") or "",
+        current.get("role") or "",
+        current.get("company") or "",
+        current.get("location") or "",
+    ):
+        jd = current.get("jd_snapshot") or jd
+    evaluation = {
+        "fit_score": current.get("fit_score") or 0,
+        "fit_reasons": current.get("fit_reasons") or ["Upload a resume to score this posting"],
+        "filter_flags": current.get("filter_flags") or [],
+        "filtered_out": bool(current.get("filtered_out")),
+    }
+    if resume is not None and jd:
+        evaluation = evaluate_job(resume, company=company, role=role, jd=jd, config=load_config())
+    fields: dict[str, Any] = {
+        "role": role,
+        "company": company,
+        "location": location,
+        "jd_snapshot": jd,
+        **evaluation,
+    }
+    if time_filter:
+        fields["time_filter"] = time_filter
+    return update_job(job_id, **fields)
+
+
+def ensure_job_description(job_id: str) -> dict[str, Any]:
+    job = require_job(job_id)
+    if not re.fullmatch(r"\d{8,}", str(job_id)):
+        return job
+    if jd_is_complete(
+        job.get("jd_snapshot") or "",
+        job.get("role") or "",
+        job.get("company") or "",
+        job.get("location") or "",
+    ):
+        return job
+    try:
+        detail = _download_job_detail(job_id)
+    except LinkedInRateLimited as exc:
+        raise HTTPException(429, str(exc)) from exc
+    except LinkedInError:
+        return job
+    return _apply_job_detail(job_id, detail) or job
+
+
+def _enrich_job_details(cards: list[dict[str, str]], time_filter: str) -> None:
     for index, card in enumerate(cards, start=1):
         SESSION._set(
             message=f"Jobs are listed. Downloading description {index} of {len(cards)}."
         )
         try:
-            detail = client.fetch_detail(card["job_id"], retries=1)
+            detail = _download_job_detail(card["job_id"])
         except LinkedInRateLimited:
             SESSION._set(message="Jobs are listed. LinkedIn paused description downloads.")
             return
         except LinkedInError:
             continue
-        role = detail.get("role") or card["role"]
-        company = detail.get("company") or card["company"]
-        location = detail.get("location") or card["location"]
-        jd = detail.get("jd_snapshot") or ""
-        evaluation = {
-            "fit_score": 0,
-            "fit_reasons": ["Upload a resume to score this posting"],
-            "filter_flags": [],
-            "filtered_out": False,
-        }
-        if resume is not None and jd:
-            evaluation = evaluate_job(resume, company=company, role=role, jd=jd, config=cfg)
-        current = get_job(card["job_id"])
-        if current is None:
-            continue
-        update_job(
-            card["job_id"],
-            role=role,
-            company=company,
-            location=location,
-            jd_snapshot=jd or current.get("jd_snapshot") or "",
-            time_filter=time_filter,
-            **evaluation,
-        )
+        _apply_job_detail(card["job_id"], detail, time_filter=time_filter)
     SESSION._set(message="Job descriptions are up to date.")
 
 
@@ -443,7 +519,7 @@ def jobs(include_filtered: bool = True, status: str | None = None) -> dict[str, 
 
 @app.get("/api/jobs/{job_id}")
 def job_detail(job_id: str) -> dict[str, Any]:
-    job = require_job(job_id)
+    job = ensure_job_description(job_id)
     base = None
     tailored = None
     try:
@@ -469,9 +545,23 @@ def skip_job(job_id: str) -> dict[str, Any]:
     return update_job(job_id, status="skipped", reviewed_at=utcnow())
 
 
+@app.post("/api/jobs/{job_id}/description")
+def refresh_job_description(job_id: str) -> dict[str, Any]:
+    job = ensure_job_description(job_id)
+    return {
+        "job": job,
+        "jd_complete": jd_is_complete(
+            job.get("jd_snapshot") or "",
+            job.get("role") or "",
+            job.get("company") or "",
+            job.get("location") or "",
+        ),
+    }
+
+
 @app.post("/api/jobs/{job_id}/approve-jd")
 def approve_jd(job_id: str) -> dict[str, Any]:
-    job = require_job(job_id)
+    job = ensure_job_description(job_id)
     base = current_resume_path()
     _require_api_key_if_needed()
     update_job(job_id, status="approved_jd", reviewed_at=utcnow())

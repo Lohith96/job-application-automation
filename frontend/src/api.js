@@ -52,6 +52,7 @@ export const api = {
   jobs: (includeFiltered = true) =>
     request(`/api/jobs?include_filtered=${includeFiltered ? "true" : "false"}`),
   job: (id) => request(`/api/jobs/${id}`),
+  refreshJobDescription: (id) => request(`/api/jobs/${id}/description`, { method: "POST" }),
   skip: (id) => request(`/api/jobs/${id}/skip`, { method: "POST" }),
   approveJd: (id) => request(`/api/jobs/${id}/approve-jd`, { method: "POST" }),
   pasteTailor: (id, json_text) =>

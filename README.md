@@ -92,8 +92,9 @@ python -m backend
 - Toggle **Past week** for `f_TPR=r604800`.
 - Keywords and location are editable.
 - Jobs are pulled from your signed-in LinkedIn search in a persistent Playwright browser. The app opens a login window when needed; complete sign-in, 2FA, or CAPTCHA there, then click **Resume after login**.
-- The public guest endpoint is used only to download a job description after a signed-in search result is chosen.
-- SQLite deduplicates by LinkedIn `job_id`, so reviewed or reposted roles do not reappear.
+- The public guest endpoint is used only to download a job description after a signed-in search result is chosen. If that download fails, the signed-in LinkedIn window is used as a fallback.
+- Opening a job downloads the full description when Studio only has the title, company, and location. **Download description** retries that download.
+- SQLite deduplicates by LinkedIn `job_id`, so reviewed or reposted roles do not reappear. A later fetch still fills in a missing job description.
 - Each posting is scored against the resume. Staffing agencies, clearance/citizenship-only roles, and configurable dealbreakers are flagged.
 
 ### Review and tailor
