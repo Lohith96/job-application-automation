@@ -11,10 +11,10 @@ from typing import Any, Callable
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
-from ..db import daily_apply_count, increment_daily_apply, log_apply_event, update_job
+from ..db import daily_apply_count, get_job, increment_daily_apply, log_apply_event, update_job
 from ..paths import DATA_DIR
 from ..settings_store import load_config, load_profile
-from .answers import normalize_question, remember_answers, remembered_answer
+from .answers import load_answers, normalize_question, remember_answers, remembered_answer
 
 WALL_PATTERNS = {
     "signin": [
@@ -81,6 +81,7 @@ class ApplyState:
     confirmation: str = ""
     screenshot: str = ""
     questions: list[str] = field(default_factory=list)
+    review: dict[str, Any] = field(default_factory=dict)
     events: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,6 +93,7 @@ class ApplyState:
             "confirmation": self.confirmation,
             "screenshot": self.screenshot,
             "questions": self.questions,
+            "review": self.review,
             "events": self.events,
         }
 
@@ -110,6 +112,7 @@ class ApplyEngine:
         self._resume_path: str = ""
         self._jd: str = ""
         self._answers: dict[str, str] = {}
+        self._review_edits: dict[str, str] = {}
         self._user_actions: queue.Queue = queue.Queue()
 
     def run_on_page(self, fn: Callable[[Page], Any], timeout: float = 30.0) -> Any:
@@ -193,6 +196,19 @@ class ApplyEngine:
         self._answers.update(cleaned)
         self._resume_event.set()
         self._set(status="resuming", message="Saved your answers and continuing the application", questions=[])
+        return self.snapshot()
+
+    def approve_review(self, fields: dict[str, str] | None = None) -> dict[str, Any]:
+        if self.state.status != "review":
+            raise RuntimeError("There is no application review waiting for approval")
+        cleaned = {
+            str(label): str(value).strip()
+            for label, value in (fields or {}).items()
+            if str(label).strip()
+        }
+        self._review_edits = cleaned
+        self._resume_event.set()
+        self._set(status="resuming", message="Review approved. Submitting the application", review={})
         return self.snapshot()
 
     def stop(self) -> dict[str, Any]:
@@ -470,6 +486,103 @@ class ApplyEngine:
             return str(profile.get("years_of_experience") or "")
         return ""
 
+    def _form_fields(self, page: Page) -> list[dict[str, str]]:
+        fields: list[dict[str, str]] = []
+        loc = page.locator("input, textarea, select")
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            try:
+                tag = el.evaluate("e => e.tagName.toLowerCase()")
+                typ = (el.get_attribute("type") or "").lower()
+                if typ in {"hidden", "submit", "button", "file", "checkbox", "radio", "password"}:
+                    continue
+                label = self._question_label(el)
+                if tag == "select":
+                    value = el.input_value()
+                else:
+                    value = el.input_value()
+                fields.append({"label": label or f"field {i + 1}", "value": value or ""})
+            except Exception:
+                continue
+        return fields
+
+    def _apply_review_edits(self, page: Page) -> None:
+        if not self._review_edits:
+            return
+        loc = page.locator("input, textarea, select")
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            try:
+                typ = (el.get_attribute("type") or "").lower()
+                if typ in {"hidden", "submit", "button", "file", "checkbox", "radio", "password"}:
+                    continue
+                label = self._question_label(el)
+                if label not in self._review_edits:
+                    continue
+                value = self._review_edits[label]
+                tag = el.evaluate("e => e.tagName.toLowerCase()")
+                if tag == "select":
+                    try:
+                        el.select_option(label=value)
+                    except Exception:
+                        pass
+                else:
+                    el.fill(value)
+                if value:
+                    self._answers[label] = value
+            except Exception:
+                continue
+        stored = load_answers()
+        remember_answers(
+            {
+                label: value
+                for label, value in self._review_edits.items()
+                if value and normalize_question(label) in stored
+            }
+        )
+        self._review_edits = {}
+
+    def _wait_for_review(self, page: Page) -> None:
+        job = get_job(self.state.job_id) or {}
+        shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_review.png"
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            form = page.locator("form").first
+            if form.count():
+                form.screenshot(path=str(shot))
+            else:
+                page.screenshot(path=str(shot), full_page=True)
+        except Exception:
+            try:
+                page.screenshot(path=str(shot), full_page=True)
+            except Exception:
+                pass
+        review = {
+            "company": job.get("company") or "",
+            "role": job.get("role") or "",
+            "resume": Path(self._resume_path).name,
+            "fields": self._form_fields(page),
+            "screenshot": str(shot) if shot.exists() else "",
+        }
+        self._resume_event.clear()
+        self._review_edits = {}
+        self._set(
+            status="review",
+            message="Review this application. It will submit only after you approve it.",
+            review=review,
+            screenshot=str(shot) if shot.exists() else "",
+            questions=[],
+            wall=None,
+        )
+        log_apply_event(self.state.job_id, "review", "Waiting for approval before submit")
+        while not self._resume_event.is_set() and not self._stop_event.is_set():
+            self._drain_user_actions(page)
+            self._resume_event.wait(0.2)
+        if self._stop_event.is_set():
+            return
+        self._apply_review_edits(page)
+        self._set(status="filling", message="Applying the approved review", review={})
+
     def _submit(self, page: Page) -> None:
         candidates = [
             "button[type='submit']",
@@ -524,6 +637,12 @@ class ApplyEngine:
             self._upload_resume(page, self._resume_path)
             self._set(status="filling", message="Checking application questions")
             self._answer_questions(page)
+            self._wait_if_wall(page)
+            if self._stop_event.is_set():
+                return
+            self._wait_for_review(page)
+            if self._stop_event.is_set():
+                return
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return

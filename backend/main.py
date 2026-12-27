@@ -794,6 +794,27 @@ def submit_apply_answers(body: ApplyAnswersRequest) -> dict[str, Any]:
         raise HTTPException(400, str(exc)) from exc
 
 
+class ApplyReviewRequest(BaseModel):
+    fields: dict[str, str] = Field(default_factory=dict)
+
+
+@app.post("/api/apply/approve")
+def approve_apply_review(body: ApplyReviewRequest) -> dict[str, Any]:
+    try:
+        return ENGINE.approve_review(body.fields)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/apply/review-screenshot")
+def apply_review_screenshot():
+    state = ENGINE.snapshot()
+    path = Path((state.get("review") or {}).get("screenshot") or state.get("screenshot") or "")
+    if not path.exists():
+        raise HTTPException(404, "No application review screenshot yet")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/apply/stop")
 def apply_stop() -> dict[str, Any]:
     return ENGINE.stop()
