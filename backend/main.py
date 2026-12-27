@@ -775,6 +775,25 @@ def apply_resume() -> dict[str, Any]:
     return ENGINE.resume_after_user()
 
 
+class ApplyAnswersRequest(BaseModel):
+    answers: dict[str, str]
+
+
+@app.get("/api/apply/answers")
+def apply_answers() -> dict[str, Any]:
+    from .apply.answers import load_answers
+
+    return {"answers": load_answers()}
+
+
+@app.post("/api/apply/answers")
+def submit_apply_answers(body: ApplyAnswersRequest) -> dict[str, Any]:
+    try:
+        return ENGINE.submit_answers(body.answers)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @app.post("/api/apply/stop")
 def apply_stop() -> dict[str, Any]:
     return ENGINE.stop()

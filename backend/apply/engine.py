@@ -14,6 +14,7 @@ from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwrigh
 from ..db import daily_apply_count, increment_daily_apply, log_apply_event, update_job
 from ..paths import DATA_DIR
 from ..settings_store import load_config, load_profile
+from .answers import normalize_question, remember_answers, remembered_answer
 
 WALL_PATTERNS = {
     "signin": [
@@ -79,6 +80,7 @@ class ApplyState:
     wall: str | None = None
     confirmation: str = ""
     screenshot: str = ""
+    questions: list[str] = field(default_factory=list)
     events: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -89,6 +91,7 @@ class ApplyState:
             "wall": self.wall,
             "confirmation": self.confirmation,
             "screenshot": self.screenshot,
+            "questions": self.questions,
             "events": self.events,
         }
 
@@ -182,10 +185,23 @@ class ApplyEngine:
         self._set(status="resuming", message="Resuming after user completed the wall")
         return self.snapshot()
 
+    def submit_answers(self, answers: dict[str, str]) -> dict[str, Any]:
+        cleaned = {str(question): str(answer).strip() for question, answer in (answers or {}).items() if str(answer).strip()}
+        if not cleaned:
+            raise RuntimeError("Enter an answer for each question")
+        remember_answers(cleaned)
+        self._answers.update(cleaned)
+        self._resume_event.set()
+        self._set(status="resuming", message="Saved your answers and continuing the application", questions=[])
+        return self.snapshot()
+
     def stop(self) -> dict[str, Any]:
         self._stop_event.set()
         self._resume_event.set()
         self._cleanup()
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=15)
         self._set(status="stopped", message="Apply session stopped")
         return self.snapshot()
 
@@ -358,51 +374,101 @@ class ApplyEngine:
         file_inputs.first.set_input_files(resume_path)
         self._pace()
 
+    def _question_label(self, el: Any) -> str:
+        try:
+            label = el.evaluate(
+                """e => {
+                  const id = e.id;
+                  if (id) {
+                    const lab = document.querySelector(`label[for="${id}"]`);
+                    if (lab) return lab.innerText;
+                  }
+                  const parent = e.closest('label');
+                  if (parent) return parent.innerText;
+                  return e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('name') || '';
+                }"""
+            )
+        except Exception:
+            label = el.get_attribute("name") or "question"
+        return re.sub(r"\s+", " ", str(label or "question")).strip()
+
+    def _known_answer(self, question: str, profile: dict[str, Any]) -> str:
+        wanted = normalize_question(question)
+        for key, value in self._answers.items():
+            if normalize_question(key) == wanted and str(value).strip():
+                return str(value).strip()
+        remembered = remembered_answer(question)
+        if remembered:
+            return remembered
+        return self._profile_answer(question, profile)
+
+    def _screening_fields(self, page: Page) -> list[Any]:
+        fields: list[Any] = []
+        for selector in ("textarea", "input"):
+            loc = page.locator(selector)
+            for i in range(loc.count()):
+                el = loc.nth(i)
+                try:
+                    if selector == "input":
+                        typ = (el.get_attribute("type") or "text").lower()
+                        if typ not in {"text", "search", "url", "tel", "email", ""}:
+                            continue
+                    fields.append(el)
+                except Exception:
+                    continue
+        return fields
+
     def _answer_questions(self, page: Page) -> None:
         profile = load_profile()
-        textareas = page.locator("textarea")
-        for i in range(textareas.count()):
-            el = textareas.nth(i)
-            try:
-                current = el.input_value()
-                if current.strip():
-                    continue
-                label = ""
+        while True:
+            pending: list[str] = []
+            for el in self._screening_fields(page):
                 try:
-                    label = el.evaluate(
-                        """e => {
-                          const id = e.id;
-                          if (id) {
-                            const lab = document.querySelector(`label[for="${id}"]`);
-                            if (lab) return lab.innerText;
-                          }
-                          return e.getAttribute('aria-label') || e.getAttribute('placeholder') || '';
-                        }"""
-                    )
+                    current = el.input_value()
+                    if current.strip():
+                        continue
+                    label = self._question_label(el)
+                    answer = self._known_answer(label, profile)
+                    if answer:
+                        el.fill(answer)
+                        self._pace()
+                    elif label and label not in pending:
+                        pending.append(label)
                 except Exception:
-                    label = el.get_attribute("name") or "question"
-                answer = self._answers.get(label) or self._draft_answer(label, profile)
-                el.fill(answer)
-                self._pace()
-            except Exception:
-                continue
+                    continue
+            if not pending:
+                self._set(questions=[])
+                return
+            self._resume_event.clear()
+            self._set(
+                status="questions",
+                message="Answer these application questions. The app will remember them for later applications.",
+                questions=pending,
+                wall=None,
+            )
+            log_apply_event(self.state.job_id, "questions", "; ".join(pending))
+            while not self._resume_event.is_set() and not self._stop_event.is_set():
+                self._drain_user_actions(page)
+                self._resume_event.wait(0.2)
+            if self._stop_event.is_set():
+                return
+            self._set(status="filling", message="Filling your saved answers", questions=[])
 
-    def _draft_answer(self, question: str, profile: dict[str, Any]) -> str:
+    def _profile_answer(self, question: str, profile: dict[str, Any]) -> str:
         q = (question or "").lower()
         if "sponsor" in q:
             return "No" if not profile.get("requires_sponsorship") else "Yes"
         if "authoriz" in q or "eligible" in q:
-            return str(profile.get("work_authorization") or "Yes")
+            return str(profile.get("work_authorization") or "")
         if "relocat" in q:
-            return str(profile.get("relocation_preferences") or "Yes")
+            return str(profile.get("relocation_preferences") or "")
         if "salary" in q or "compensation" in q:
             return str(profile.get("salary_expectation") or "")
-        snippet = (self._jd or "")[:280]
-        name = profile.get("full_name") or "the applicant"
-        return (
-            f"{name} is a strong fit for this role based on the posted requirements. "
-            f"Relevant background: {snippet}"
-        ).strip()
+        if "notice" in q:
+            return str(profile.get("notice_period") or "")
+        if "years" in q and "experience" in q:
+            return str(profile.get("years_of_experience") or "")
+        return ""
 
     def _submit(self, page: Page) -> None:
         candidates = [
@@ -456,7 +522,7 @@ class ApplyEngine:
             self._fill_profile(page)
             self._set(status="uploading", message="Uploading tailored resume")
             self._upload_resume(page, self._resume_path)
-            self._set(status="questions", message="Drafting screening answers")
+            self._set(status="filling", message="Checking application questions")
             self._answer_questions(page)
             self._wait_if_wall(page)
             if self._stop_event.is_set():

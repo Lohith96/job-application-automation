@@ -7,6 +7,7 @@ from pathlib import Path
 
 import uvicorn
 
+from backend.apply.answers import answers_path, load_answers
 from backend.apply.engine import ENGINE, detect_wall
 from backend.db import init_db, update_job, upsert_job
 from backend.mock_ats import create_mock_ats
@@ -30,6 +31,9 @@ def test_detect_wall_signals():
 
 def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
     init_db()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
     save_profile(
         {
             "full_name": "Alex Example",
@@ -95,6 +99,22 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
     ENGINE.run_on_page(complete_login)
     ENGINE.resume_after_user()
 
+    asked = False
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "questions":
+            asked = True
+            break
+        if state["status"] in {"applied", "error"}:
+            break
+        time.sleep(0.2)
+    assert asked, ENGINE.snapshot()
+    questions = ENGINE.snapshot()["questions"]
+    assert questions, ENGINE.snapshot()
+    question = questions[0]
+    ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
+
     deadline = time.time() + 40
     final = ENGINE.snapshot()
     while time.time() < deadline:
@@ -106,7 +126,44 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
         ENGINE.stop()
     except Exception:
         pass
-    server.should_exit = True
     assert final["status"] == "applied", final
     assert "Application submitted" in (final.get("confirmation") or "")
     assert Path(final["screenshot"]).exists()
+    assert load_answers()
+
+    upsert_job(
+        {
+            "job_id": "apply-2",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/apply",
+            "jd_snapshot": "Senior Cloud Engineer AWS Kubernetes",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+    ENGINE.start(
+        job_id="apply-2",
+        apply_url=f"http://127.0.0.1:{port}/apply",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer AWS Kubernetes",
+        headless=True,
+    )
+    deadline = time.time() + 40
+    reused = ENGINE.snapshot()
+    while time.time() < deadline:
+        reused = ENGINE.snapshot()
+        if reused["status"] == "paused":
+            ENGINE.run_on_page(complete_login)
+            ENGINE.resume_after_user()
+            time.sleep(0.2)
+            continue
+        if reused["status"] in {"applied", "error", "questions"}:
+            break
+        time.sleep(0.2)
+    try:
+        ENGINE.stop()
+    except Exception:
+        pass
+    server.should_exit = True
+    assert reused["status"] == "applied", reused

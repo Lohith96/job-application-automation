@@ -65,6 +65,8 @@ export default function App() {
   const [pasteJson, setPasteJson] = useState("");
   const [revision, setRevision] = useState("");
   const [applyState, setApplyState] = useState(null);
+  const [applyAnswers, setApplyAnswers] = useState({});
+  const [savedApplyAnswers, setSavedApplyAnswers] = useState({});
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -104,6 +106,7 @@ export default function App() {
 
   useEffect(() => {
     refresh().catch((err) => setError(err.message));
+    api.applyAnswers().then((body) => setSavedApplyAnswers(body.answers || {})).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -170,7 +173,7 @@ export default function App() {
   }, [busy]);
 
   useEffect(() => {
-    if (applyState?.status && !["applied", "error", "idle", "stopped"].includes(applyState.status)) {
+    if (applyState?.status && !["applied", "error", "idle", "stopped", "questions"].includes(applyState.status)) {
       const timer = setInterval(() => {
         api.applyStatus().then(setApplyState).catch(() => {});
       }, 1000);
@@ -869,6 +872,33 @@ export default function App() {
                     Resume after sign-in
                   </button>
                 )}
+                {applyState.status === "questions" && (
+                  <div className="stack">
+                    <p>The application asked something that is not in your profile or saved answers. Your reply is remembered for later applications.</p>
+                    {(applyState.questions || []).map((question) => (
+                      <label key={question}>
+                        {question}
+                        <textarea
+                          value={applyAnswers[question] || ""}
+                          onChange={(e) => setApplyAnswers({ ...applyAnswers, [question]: e.target.value })}
+                        />
+                      </label>
+                    ))}
+                    <button
+                      className="btn teal"
+                      disabled={(applyState.questions || []).some((question) => !(applyAnswers[question] || "").trim())}
+                      onClick={() =>
+                        api.submitApplyAnswers(applyAnswers).then((state) => {
+                          setApplyState(state);
+                          setApplyAnswers({});
+                          api.applyAnswers().then((body) => setSavedApplyAnswers(body.answers || {})).catch(() => {});
+                        })
+                      }
+                    >
+                      Save answers and continue
+                    </button>
+                  </div>
+                )}
                 {applyState.confirmation && <pre className="jd">{applyState.confirmation}</pre>}
               </div>
             )}
@@ -974,8 +1004,32 @@ export default function App() {
               </label>
               <h2>AI credentials</h2>
               <p className="muted">
-                Keys stay in the local .env file on this computer. Leave a box blank to keep the saved key.
+                Enter the model name and API key here, then click Save settings. Keys stay in the local .env file on this computer. Leave a key box blank to keep the saved key.
               </p>
+              <p className="muted">
+                Recommended cheap model: OpenAI gpt-6-luna. Anthropic claude-haiku-5-5 is the same price. For xAI, grok-4.3 is the cheaper listed model.
+              </p>
+              <label>
+                OpenAI model
+                <input
+                  value={config.openai_model || "gpt-6-luna"}
+                  onChange={(e) => setConfig({ ...config, openai_model: e.target.value })}
+                />
+              </label>
+              <label>
+                Anthropic model
+                <input
+                  value={config.anthropic_model || "claude-haiku-5-5"}
+                  onChange={(e) => setConfig({ ...config, anthropic_model: e.target.value })}
+                />
+              </label>
+              <label>
+                xAI model
+                <input
+                  value={config.xai_model || "grok-4.3"}
+                  onChange={(e) => setConfig({ ...config, xai_model: e.target.value })}
+                />
+              </label>
               <label>
                 OpenAI API key {keys.openai ? "(saved)" : ""}
                 <input
@@ -1056,6 +1110,17 @@ export default function App() {
               <button className="btn" onClick={() => run("Saving profile", () => api.saveProfile(profile))}>
                 Save profile
               </button>
+              <h2>Remembered application answers</h2>
+              {Object.keys(savedApplyAnswers).length === 0 && (
+                <p className="muted">Answers you give during Apply with AI are saved here and reused later.</p>
+              )}
+              {Object.entries(savedApplyAnswers).map(([question, answer]) => (
+                <p key={question}>
+                  <strong>{question}</strong>
+                  <br />
+                  {answer}
+                </p>
+              ))}
             </div>
           </section>
         )}

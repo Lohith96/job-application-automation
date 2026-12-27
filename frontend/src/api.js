@@ -88,6 +88,13 @@ export const api = {
     }),
   applyStatus: () => request("/api/apply/status"),
   applyResume: () => request("/api/apply/resume", { method: "POST" }),
+  applyAnswers: () => request("/api/apply/answers"),
+  submitApplyAnswers: (answers) =>
+    request("/api/apply/answers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ answers }),
+    }),
   applyStop: () => request("/api/apply/stop", { method: "POST" }),
   tracker: () => request("/api/tracker"),
 };

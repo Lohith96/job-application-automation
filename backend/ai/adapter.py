@@ -230,20 +230,26 @@ class AIAdapter:
         key = os.environ.get("OPENAI_API_KEY")
         if not key:
             raise AIError("OPENAI_API_KEY is not set")
-        model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+        model = configured_model("openai_api")
+        payload = {
+            "model": model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": self._system_prompt(prompt)},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        if model == "gpt-6-luna" or model.startswith("gpt-5"):
+            payload["reasoning_effort"] = "none"
+        elif model.startswith("gpt-6"):
+            payload["reasoning_effort"] = "low"
+        else:
+            payload["temperature"] = 0.2
         with httpx.Client(timeout=90) as client:
             response = client.post(
                 "https://api.openai.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": model,
-                    "temperature": 0.2,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": self._system_prompt(prompt)},
-                        {"role": "user", "content": prompt},
-                    ],
-                },
+                json=payload,
             )
         if response.status_code >= 400:
             raise AIError(f"OpenAI API error {response.status_code}: {response.text[:300]}")
@@ -253,22 +259,26 @@ class AIAdapter:
         key = os.environ.get("ANTHROPIC_API_KEY")
         if not key:
             raise AIError("ANTHROPIC_API_KEY is not set")
-        model = os.environ.get("ANTHROPIC_MODEL", "claude-3-5-haiku-latest")
+        model = configured_model("anthropic_api")
+        payload = {
+            "model": model,
+            "max_tokens": 4000,
+            "system": self._system_prompt(prompt),
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if model.startswith("claude-haiku-5"):
+            payload["thinking"] = {"type": "disabled"}
+        elif not model.startswith(("claude-sonnet-5", "claude-opus-5", "claude-fable-5")):
+            payload["temperature"] = 0.2
         with httpx.Client(timeout=90) as client:
             response = client.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
                     "x-api-key": key,
-                    "anthropic-version": "2023-06-01",
+                    "anthropic-version": "2026-10-21",
                     "content-type": "application/json",
                 },
-                json={
-                    "model": model,
-                    "max_tokens": 2000,
-                    "temperature": 0.2,
-                    "system": self._system_prompt(prompt),
-                    "messages": [{"role": "user", "content": prompt}],
-                },
+                json=payload,
             )
         if response.status_code >= 400:
             raise AIError(f"Anthropic API error {response.status_code}: {response.text[:300]}")
@@ -279,7 +289,7 @@ class AIAdapter:
         key = os.environ.get("XAI_API_KEY")
         if not key:
             raise AIError("XAI_API_KEY is not set")
-        model = os.environ.get("XAI_MODEL", "grok-2-latest")
+        model = configured_model("xai_api")
         with httpx.Client(timeout=90) as client:
             response = client.post(
                 "https://api.x.ai/v1/chat/completions",
@@ -457,6 +467,17 @@ def _chatgpt_prompt_became_attachment(page: Any) -> bool:
         return False
     lowered = body.lower()
     return "pasted text" in lowered or "attached text" in lowered
+
+
+def configured_model(provider: str) -> str:
+    cfg = load_config()
+    defaults = {
+        "openai_api": ("openai_model", "OPENAI_MODEL", "gpt-6-luna"),
+        "anthropic_api": ("anthropic_model", "ANTHROPIC_MODEL", "claude-haiku-5-5"),
+        "xai_api": ("xai_model", "XAI_MODEL", "grok-4.3"),
+    }
+    config_key, env_name, fallback = defaults[provider]
+    return str(cfg.get(config_key) or os.environ.get(env_name) or fallback).strip() or fallback
 
 
 def get_adapter(provider: str | None = None) -> AIAdapter:
