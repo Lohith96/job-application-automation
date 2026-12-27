@@ -815,6 +815,15 @@ def apply_review_screenshot():
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/apply/live-screenshot")
+def apply_live_screenshot():
+    state = ENGINE.snapshot()
+    path = Path(state.get("live_screenshot") or state.get("screenshot") or "")
+    if not path.exists():
+        raise HTTPException(404, "No live application screenshot yet")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/apply/stop")
 def apply_stop() -> dict[str, Any]:
     return ENGINE.stop()

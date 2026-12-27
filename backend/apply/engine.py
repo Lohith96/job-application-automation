@@ -80,6 +80,8 @@ class ApplyState:
     wall: str | None = None
     confirmation: str = ""
     screenshot: str = ""
+    live_screenshot: str = ""
+    live_stamp: int = 0
     questions: list[str] = field(default_factory=list)
     review: dict[str, Any] = field(default_factory=dict)
     events: list[dict[str, str]] = field(default_factory=list)
@@ -92,6 +94,8 @@ class ApplyState:
             "wall": self.wall,
             "confirmation": self.confirmation,
             "screenshot": self.screenshot,
+            "live_screenshot": self.live_screenshot,
+            "live_stamp": self.live_stamp,
             "questions": self.questions,
             "review": self.review,
             "events": self.events,
@@ -113,6 +117,7 @@ class ApplyEngine:
         self._jd: str = ""
         self._answers: dict[str, str] = {}
         self._review_edits: dict[str, str] = {}
+        self._headed = True
         self._user_actions: queue.Queue = queue.Queue()
 
     def run_on_page(self, fn: Callable[[Page], Any], timeout: float = 30.0) -> Any:
@@ -166,18 +171,28 @@ class ApplyEngine:
         if daily_apply_count() >= cap:
             raise RuntimeError(f"Daily apply cap of {cap} reached")
         if self._thread and self._thread.is_alive():
-            raise RuntimeError("An apply session is already running")
+            if self.state.status in {"applied", "error", "stopped", "idle"}:
+                self.stop()
+            else:
+                raise RuntimeError("An apply session is already running")
         self._resume_event.clear()
         self._stop_event.clear()
         self._apply_url = apply_url
         self._resume_path = resume_path
         self._jd = jd_text
         self._answers = answers or {}
-        self.state = ApplyState(status="launching", job_id=job_id, message="Launching browser")
-        headed = cfg.get("headed_browser", True) if headless is None else (not headless)
+        headed = True if headless is None else (not headless)
+        if headless is None:
+            headed = bool(cfg.get("headed_browser", True))
+        self._headed = headed
+        self.state = ApplyState(
+            status="launching",
+            job_id=job_id,
+            message="Opening the application browser in front of you",
+        )
         self._thread = threading.Thread(
             target=self._run,
-            kwargs={"headless": not headed if headless is None else headless},
+            kwargs={"headless": not headed},
             daemon=True,
         )
         self._thread.start()
@@ -233,15 +248,54 @@ class ApplyEngine:
         profile = DATA_DIR / "browser" / "apply"
         profile.mkdir(parents=True, exist_ok=True)
         self._playwright = sync_playwright().start()
-        self._context = self._playwright.chromium.launch_persistent_context(
-            user_data_dir=str(profile),
-            headless=headless,
-            viewport={"width": 1280, "height": 900},
-            accept_downloads=True,
-        )
+        launch_kwargs: dict[str, Any] = {
+            "user_data_dir": str(profile),
+            "headless": headless,
+            "viewport": {"width": 1280, "height": 900},
+            "accept_downloads": True,
+        }
+        if not headless:
+            launch_kwargs["slow_mo"] = 180
+            launch_kwargs["args"] = ["--start-maximized"]
+        self._context = self._playwright.chromium.launch_persistent_context(**launch_kwargs)
         page = self._context.pages[0] if self._context.pages else self._context.new_page()
         self._page = page
+        if not headless:
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
         return page
+
+    def _capture_live(self, page: Page) -> None:
+        if not self.state.job_id:
+            return
+        shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_live.png"
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            form = page.locator("form").first
+            if form.count():
+                form.screenshot(path=str(shot))
+            else:
+                page.screenshot(path=str(shot), full_page=False)
+        except Exception:
+            try:
+                page.screenshot(path=str(shot), full_page=False)
+            except Exception:
+                return
+        with self._lock:
+            self.state.live_screenshot = str(shot)
+            self.state.screenshot = str(shot)
+            self.state.live_stamp = int(time.time() * 1000)
+
+    def _write_value(self, el: Any, value: str) -> None:
+        text = str(value)
+        if self._headed:
+            el.click()
+            el.fill("")
+            el.press_sequentially(text, delay=18)
+        else:
+            el.fill(text)
 
     def _cleanup(self) -> None:
         try:
@@ -284,6 +338,11 @@ class ApplyEngine:
                 page.screenshot(path=str(shot), full_page=True)
             except Exception:
                 pass
+            self._capture_live(page)
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
             self._set(
                 status="paused",
                 wall=wall,
@@ -296,7 +355,8 @@ class ApplyEngine:
             log_apply_event(self.state.job_id, "paused", wall)
             while not self._resume_event.is_set() and not self._stop_event.is_set():
                 self._drain_user_actions(page)
-                self._resume_event.wait(0.2)
+                self._capture_live(page)
+                self._resume_event.wait(0.4)
             self._resume_event.clear()
             self._drain_user_actions(page)
             if self._stop_event.is_set():
@@ -368,7 +428,8 @@ class ApplyEngine:
                         except Exception:
                             pass
                     else:
-                        el.fill(value)
+                        self._write_value(el, value)
+                    self._capture_live(page)
                     self._pace()
             except Exception:
                 continue
@@ -388,6 +449,7 @@ class ApplyEngine:
         if file_inputs.count() == 0:
             return
         file_inputs.first.set_input_files(resume_path)
+        self._capture_live(page)
         self._pace()
 
     def _question_label(self, el: Any) -> str:
@@ -446,7 +508,8 @@ class ApplyEngine:
                     label = self._question_label(el)
                     answer = self._known_answer(label, profile)
                     if answer:
-                        el.fill(answer)
+                        self._write_value(el, answer)
+                        self._capture_live(page)
                         self._pace()
                     elif label and label not in pending:
                         pending.append(label)
@@ -465,7 +528,8 @@ class ApplyEngine:
             log_apply_event(self.state.job_id, "questions", "; ".join(pending))
             while not self._resume_event.is_set() and not self._stop_event.is_set():
                 self._drain_user_actions(page)
-                self._resume_event.wait(0.2)
+                self._capture_live(page)
+                self._resume_event.wait(0.4)
             if self._stop_event.is_set():
                 return
             self._set(status="filling", message="Filling your saved answers", questions=[])
@@ -527,7 +591,7 @@ class ApplyEngine:
                     except Exception:
                         pass
                 else:
-                    el.fill(value)
+                    self._write_value(el, value)
                 if value:
                     self._answers[label] = value
             except Exception:
@@ -575,12 +639,20 @@ class ApplyEngine:
             wall=None,
         )
         log_apply_event(self.state.job_id, "review", "Waiting for approval before submit")
+        self._capture_live(page)
+        if self._headed:
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
         while not self._resume_event.is_set() and not self._stop_event.is_set():
             self._drain_user_actions(page)
-            self._resume_event.wait(0.2)
+            self._capture_live(page)
+            self._resume_event.wait(0.4)
         if self._stop_event.is_set():
             return
         self._apply_review_edits(page)
+        self._capture_live(page)
         self._set(status="filling", message="Applying the approved review", review={})
 
     def _submit(self, page: Page) -> None:
@@ -613,8 +685,14 @@ class ApplyEngine:
         try:
             page = self._launch(headless=headless)
             log_apply_event(job_id, "launch", self._apply_url)
-            self._set(status="opening", message=f"Opening {self._apply_url}")
+            self._set(status="opening", message="Opening the application in the visible browser")
             page.goto(self._apply_url, wait_until="domcontentloaded", timeout=60000)
+            self._capture_live(page)
+            if self._headed:
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
             self._pace()
             self._wait_if_wall(page)
             if self._stop_event.is_set():
@@ -626,17 +704,20 @@ class ApplyEngine:
                     apply_btn.first.click()
                     self._pace()
                     page.wait_for_timeout(600)
+                    self._capture_live(page)
                 except Exception:
                     pass
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
-            self._set(status="filling", message="Filling profile fields")
+            self._set(status="filling", message="Filling profile fields in the visible browser")
             self._fill_profile(page)
+            self._capture_live(page)
             self._set(status="uploading", message="Uploading tailored resume")
             self._upload_resume(page, self._resume_path)
             self._set(status="filling", message="Checking application questions")
             self._answer_questions(page)
+            self._capture_live(page)
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
@@ -646,13 +727,14 @@ class ApplyEngine:
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
-            self._set(status="submitting", message="Submitting application")
+            self._set(status="submitting", message="Submitting application in the visible browser")
             self._submit(page)
             page.wait_for_timeout(1000)
             confirmation = self._confirmation(page)
             shot = DATA_DIR / "screenshots" / f"{job_id}_confirmation.png"
             shot.parent.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(shot), full_page=True)
+            self._capture_live(page)
             increment_daily_apply()
             log_apply_event(job_id, "submitted", confirmation[:500])
             try:
@@ -666,7 +748,7 @@ class ApplyEngine:
                 pass
             self._set(
                 status="applied",
-                message="Application submitted",
+                message="Application submitted. The browser stays open so you can see the confirmation.",
                 confirmation=confirmation,
                 screenshot=str(shot),
                 wall=None,
@@ -675,8 +757,15 @@ class ApplyEngine:
             log_apply_event(job_id, "error", str(exc))
             self._set(status="error", message=str(exc))
         finally:
-            # Keep the browser open while paused; close after terminal states.
-            if self.state.status in {"applied", "error", "stopped"}:
+            # Keep the browser open after submit so the confirmation stays visible.
+            if self.state.status == "applied":
+                while not self._stop_event.is_set():
+                    if self._page:
+                        self._drain_user_actions(self._page)
+                        self._capture_live(self._page)
+                    self._stop_event.wait(0.4)
+                self._cleanup()
+            elif self.state.status in {"error", "stopped"}:
                 self._cleanup()
 
 

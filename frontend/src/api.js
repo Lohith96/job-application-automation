@@ -87,6 +87,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   applyStatus: () => request("/api/apply/status"),
+  applyLiveScreenshot: (stamp) => `/api/apply/live-screenshot?v=${stamp || 0}`,
   applyResume: () => request("/api/apply/resume", { method: "POST" }),
   applyAnswers: () => request("/api/apply/answers"),
   submitApplyAnswers: (answers) =>

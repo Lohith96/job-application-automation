@@ -67,6 +67,7 @@ export default function App() {
   const [applyState, setApplyState] = useState(null);
   const [applyAnswers, setApplyAnswers] = useState({});
   const [reviewFields, setReviewFields] = useState({});
+  const [applyLiveStamp, setApplyLiveStamp] = useState(0);
   const [savedApplyAnswers, setSavedApplyAnswers] = useState({});
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -175,10 +176,13 @@ export default function App() {
   }, [busy]);
 
   useEffect(() => {
-    if (applyState?.status && !["applied", "error", "idle", "stopped", "questions", "review"].includes(applyState.status)) {
+    if (applyState?.status && !["idle", "stopped"].includes(applyState.status)) {
       const timer = setInterval(() => {
-        api.applyStatus().then(setApplyState).catch(() => {});
-      }, 1000);
+        api.applyStatus().then((state) => {
+          setApplyState(state);
+          setApplyLiveStamp(state.live_stamp || Date.now());
+        }).catch(() => {});
+      }, 700);
       return () => clearInterval(timer);
     }
   }, [applyState?.status]);
@@ -493,9 +497,10 @@ export default function App() {
                 disabled={!selectedId || !!busy}
                 onClick={() =>
                   run("Starting apply workflow", async () => {
-                    const state = await api.apply(selectedId, {});
+                    const state = await api.apply(selectedId, { headless: false });
                     setApplyState(state);
                     setReviewFields({});
+                    setApplyLiveStamp(state.live_stamp || Date.now());
                   })
                 }
               >
@@ -876,6 +881,21 @@ export default function App() {
               <div className="card stack" ref={applyReviewRef}>
                 <h3>Apply status: {applyState.status}</h3>
                 <p>{applyState.message}</p>
+                {applyState.live_stamp ? (
+                  <div className="stack">
+                    <p className="muted">Live view of the application browser</p>
+                    <img
+                      className="apply-live-shot"
+                      alt="Live application browser"
+                      src={api.applyLiveScreenshot(applyLiveStamp || applyState.live_stamp)}
+                    />
+                  </div>
+                ) : null}
+                {applyState.status === "applied" && (
+                  <button className="btn secondary" onClick={() => api.applyStop().then(setApplyState).catch((err) => setError(err.message))}>
+                    Close apply browser
+                  </button>
+                )}
                 {applyState.status === "paused" && (
                   <button className="btn teal" onClick={() => api.applyResume().then(setApplyState)}>
                     Resume after sign-in

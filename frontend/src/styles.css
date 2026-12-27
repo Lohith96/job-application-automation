@@ -166,6 +166,13 @@ textarea { min-height: 110px; resize: vertical; }
   border-radius: 12px;
   background: white;
 }
+.apply-live-shot {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: white;
+}
 .resume-line { overflow-wrap: anywhere; }
 .topbar-upload { min-width: 0; }
 .table-wrap { overflow-x: auto; }
