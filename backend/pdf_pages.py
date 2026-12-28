@@ -12,6 +12,8 @@ from pypdf import PdfReader
 
 from .paths import DATA_DIR, ensure_data_dirs
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
 
 class PdfRenderError(RuntimeError):
     pass
@@ -193,6 +195,12 @@ def _cleanup_word_stage(staged_docx: Path, staged_pdf: Path, stage_dir: Path) ->
             pass
 
 
+def _word_blocked_for_tests() -> bool:
+    if os.environ.get("JOBSEARCH_LIVE_WORD", "").lower() in {"1", "true", "yes"}:
+        return False
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("JOBSEARCH_BLOCK_WORD"))
+
+
 def _convert_with_word(source: Path, pdf_path: Path | str | None) -> Path:
     target = Path(pdf_path).resolve() if pdf_path else Path(tempfile.mkdtemp(prefix="resume-pdf-")) / (source.stem + ".pdf")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +208,8 @@ def _convert_with_word(source: Path, pdf_path: Path | str | None) -> Path:
         target.unlink()
     staged_docx, staged_pdf, stage_dir = _stage_for_word(source)
     try:
+        if _word_blocked_for_tests() and subprocess.run is _REAL_SUBPROCESS_RUN:
+            raise PdfRenderError("Tests must not convert resumes with Microsoft Word")
         proc = subprocess.run(
             ["osascript", "-", str(staged_docx), str(staged_pdf), staged_docx.name],
             input=WORD_APPLESCRIPT,

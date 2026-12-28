@@ -1066,6 +1066,48 @@ class ApplyEngine:
                     continue
         return None
 
+    def _apply_control_name(self, btn: Any) -> str:
+        try:
+            aria = (btn.get_attribute("aria-label") or "").strip()
+        except Exception:
+            aria = ""
+        try:
+            label = (btn.inner_text() or "").strip()
+        except Exception:
+            label = ""
+        visible = re.sub(r"\s+", " ", label).strip()
+        if re.fullmatch(r"(Easy Apply|Apply Now|Apply)", visible, re.I):
+            return visible
+        return re.sub(r"\s+", " ", aria or visible).strip()
+
+    def _is_similar_job_control(self, btn: Any) -> bool:
+        try:
+            href = btn.get_attribute("href") or ""
+        except Exception:
+            href = ""
+        hay = href.lower()
+        if "similar_jobs" in hay or "origintolandingjobpostings" in hay:
+            return True
+        started = linkedin_job_id(self._apply_url)
+        other = linkedin_job_id(href)
+        return bool(started and other and started != other)
+
+    def _is_current_job_apply_control(self, btn: Any) -> bool:
+        name = self._apply_control_name(btn).lower()
+        if not name or "save" in name or "saved" in name:
+            return False
+        if self._is_similar_job_control(btn):
+            return False
+        if len(name) > 48:
+            return False
+        return bool(
+            re.fullmatch(
+                r"(easy apply|apply now|apply)( to this job| on company website)?",
+                name,
+            )
+            or re.search(r"\bapply on company website\b", name)
+        )
+
     def _visible_apply_button(self, page: Page) -> Any | None:
         selectors = [
             "[role='menuitem']:has-text('Apply Now')",
@@ -1089,16 +1131,24 @@ class ApplyEngine:
             for i in range(count):
                 btn = loc.nth(i)
                 try:
-                    label = (btn.inner_text() or "").strip().lower()
-                    aria = (btn.get_attribute("aria-label") or "").strip().lower()
-                    hay = f"{label} {aria}"
-                    if "save" in hay or "saved" in hay or "linkedin" in hay:
-                        continue
-                    if btn.is_visible():
+                    if btn.is_visible() and self._is_current_job_apply_control(btn):
                         return btn
                 except Exception:
                     continue
         return None
+
+    def _restore_original_linkedin_job(self, page: Page) -> Page:
+        started = linkedin_job_id(self._apply_url)
+        current = linkedin_job_id(page.url or "")
+        if not started or not current or started == current:
+            return page
+        self._set(status="opening", message="Returning to the original LinkedIn job")
+        log_apply_event(self.state.job_id, "restore_job", page.url or "")
+        page.goto(self._apply_url, wait_until="domcontentloaded", timeout=60000)
+        if self._shared_linkedin:
+            SESSION._set(page_url=page.url)
+        self._pace()
+        return page
 
     def _open_pages(self, page: Page) -> list[Page]:
         context = self._context or page.context
@@ -1207,8 +1257,9 @@ class ApplyEngine:
         pages = self._open_pages(page)
         newcomers = [item for item in pages if item not in before]
         if newcomers:
-            return self._wait_for_handoff_page(page, before, timeout_ms=4000)
-        return page
+            nxt = self._wait_for_handoff_page(page, before, timeout_ms=4000)
+            return self._restore_original_linkedin_job(nxt)
+        return self._restore_original_linkedin_job(page)
 
     def _click_apply_now_choice(self, page: Page) -> Page:
         if self._has_application_form(page):
@@ -1323,6 +1374,7 @@ class ApplyEngine:
         return "/jobs/" in url
 
     def _open_application(self, page: Page) -> Page:
+        page = self._restore_original_linkedin_job(page)
         page = self._click_apply_button(page)
         self._capture_live(page)
         for _ in range(16):

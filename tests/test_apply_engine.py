@@ -492,6 +492,101 @@ def test_offsite_apply_clicks_continue_and_opens_company_form(fixture_resume, tm
     assert job["status"] == "resume_approved"
 
 
+def test_offsite_apply_ignores_similar_job_cards(fixture_resume, tmp_path):
+    init_db()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
+    save_profile(
+        {
+            "full_name": "Alex Example",
+            "email": "alex.example@email.com",
+            "phone": "+1 (555) 010-0100",
+            "linkedin_url": "https://www.linkedin.com/in/example",
+            "work_authorization": "Authorized to work in the United States",
+            "salary_expectation": "160000",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    resume_copy = tmp_path / "Casey_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    upsert_job(
+        {
+            "job_id": "apply-similar",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/offsite-similar-job",
+            "jd_snapshot": "Senior Cloud Engineer AWS Kubernetes",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+
+    ENGINE.start(
+        job_id="apply-similar",
+        apply_url=f"http://127.0.0.1:{port}/offsite-similar-job",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer AWS Kubernetes",
+        headless=True,
+    )
+
+    asked = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "questions":
+            asked = True
+            break
+        if state["status"] in {"review", "applied", "error"}:
+            break
+        time.sleep(0.2)
+    if asked:
+        question = ENGINE.snapshot()["questions"][0]
+        ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
+
+    reviewed = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "review":
+            reviewed = True
+            break
+        if state["status"] in {"applied", "error"}:
+            break
+        time.sleep(0.2)
+    assert reviewed, ENGINE.snapshot()
+
+    current_url = ENGINE.run_on_page(lambda page: page.url)
+    assert "/company-apply" in current_url, current_url
+
+    import urllib.request
+
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/state") as resp:
+        mock_state = json_load(resp.read())
+    assert mock_state["similar_job_opened"] is False, mock_state
+    assert mock_state["continue_clicked"] is True, mock_state
+    assert mock_state["company_opened"] is True, mock_state
+    assert ENGINE.snapshot()["status"] == "review"
+
+    try:
+        ENGINE.stop()
+    except Exception:
+        pass
+    server.should_exit = True
+    job = get_job("apply-similar")
+    assert job["status"] == "resume_approved"
+
+
 def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_resume, tmp_path):
     init_db()
     stored = answers_path()

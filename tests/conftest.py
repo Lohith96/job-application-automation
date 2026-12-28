@@ -13,6 +13,7 @@ os.environ["JOBSEARCH_DATA_DIR"] = str(TEST_DATA)
 os.environ["JOBSEARCH_CONFIG"] = str(TEST_DATA / "config.json")
 os.environ["JOBSEARCH_PROFILE"] = str(TEST_DATA / "profile.json")
 os.environ["JOBSEARCH_ENV"] = str(TEST_DATA / ".env")
+os.environ["JOBSEARCH_BLOCK_WORD"] = "1"
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -55,7 +56,8 @@ def _write_pdf(pdf_path: Path, pages: int) -> Path:
 @pytest.fixture(autouse=True)
 def _mock_pdf_conversion(monkeypatch, request):
     module = Path(str(request.node.fspath)).name
-    if module in {"test_pdf_pages.py", "test_docx_pdf.py"}:
+    live_word = os.environ.get("JOBSEARCH_LIVE_WORD", "").lower() in {"1", "true", "yes"}
+    if module == "test_pdf_pages.py" or (live_word and module == "test_docx_pdf.py"):
         yield
         return
 
