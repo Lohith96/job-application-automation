@@ -536,7 +536,8 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
     assert mock_state["easy_apply_opened"] is True, mock_state
     assert mock_state["easy_apply_submitted"] is False, mock_state
     assert mock_state["last_fields"]["citizen"] == "No", mock_state["last_fields"]
-    assert mock_state["last_upload"]
+    assert mock_state["last_upload"] == resume_copy.name, mock_state
+    assert mock_state["selected_resume"] == resume_copy.name, mock_state
     assert ENGINE.snapshot()["status"] == "review"
     job = get_job("apply-easy")
     assert job["status"] == "resume_approved"
