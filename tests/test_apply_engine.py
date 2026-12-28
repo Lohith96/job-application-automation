@@ -152,6 +152,72 @@ def test_detect_wall_signals():
         "any-city-senior-aws-cloud-solutions-engineer"
     )
     assert detect_wall(encoded_apply, "https://www.linkedin.com/jobs/view/4496149302") is None
+    ashby_source = (
+        "Name Email Resume recaptchaUniversalPublicSiteKey .grecaptcha-badge "
+        "iframe src=/recaptcha/enterprise/anchor"
+    )
+    assert detect_wall(ashby_source, "https://jobs.ashbyhq.com/aevius/example/application") == "captcha"
+
+
+def test_hidden_ashby_recaptcha_is_not_a_wall(fixture_resume, tmp_path):
+    init_db()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
+    save_profile(
+        {
+            "full_name": "Alex Example",
+            "email": "alex.example@email.com",
+            "phone": "+1 (555) 010-0100",
+            "location": "United States",
+            "requires_sponsorship": False,
+            "salary_expectation": "160000",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+    resume_copy = tmp_path / "Lohith_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    upsert_job(
+        {
+            "job_id": "apply-captcha",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/captcha",
+            "jd_snapshot": "Senior Cloud Engineer",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+    ENGINE.start(
+        job_id="apply-captcha",
+        apply_url=f"http://127.0.0.1:{port}/captcha",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer",
+        headless=True,
+    )
+    deadline = time.time() + 20
+    state = ENGINE.snapshot()
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] in {"paused", "error", "questions", "review"}:
+            break
+        time.sleep(0.2)
+    try:
+        ENGINE.stop()
+    except Exception:
+        pass
+    server.should_exit = True
+    assert state["status"] == "paused", state
+    assert state["wall"] == "captcha", state
 
 
 def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
