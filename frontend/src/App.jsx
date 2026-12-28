@@ -1126,6 +1126,7 @@ export default function App() {
               >
                 Apply with AI
               </button>
+              <p className="muted">Apply with AI uses the signed-in LinkedIn window from fetch.</p>
               <label style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <input type="checkbox" checked={showDiff} onChange={(e) => setShowDiff(e.target.checked)} />
                 Diff view

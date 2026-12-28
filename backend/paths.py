@@ -18,6 +18,7 @@ def ensure_data_dirs() -> None:
         DATA_DIR / "pdfs",
         DATA_DIR / "screenshots",
         DATA_DIR / "browser" / "apply",
+        DATA_DIR / "browser" / "linkedin",
         DATA_DIR / "browser" / "chatgpt",
         DATA_DIR / "browser" / "claude",
         DATA_DIR / "browser" / "grok",

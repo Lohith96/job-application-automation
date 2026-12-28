@@ -8,7 +8,8 @@ from pathlib import Path
 import uvicorn
 
 from backend.apply.answers import answers_path, load_answers
-from backend.apply.engine import ENGINE, detect_wall
+from backend.apply.engine import ENGINE, detect_wall, uses_shared_linkedin_browser
+from backend.linkedin_signed import SESSION, is_linkedin_url
 from backend.db import init_db, update_job, upsert_job
 from backend.paths import DATA_DIR
 from backend.mock_ats import create_mock_ats
@@ -21,6 +22,48 @@ def _free_port() -> int:
     port = sock.getsockname()[1]
     sock.close()
     return port
+
+
+def test_linkedin_apply_reuses_fetch_browser():
+    assert is_linkedin_url("https://www.linkedin.com/jobs/view/4505529725")
+    assert uses_shared_linkedin_browser("https://www.linkedin.com/jobs/view/4505529725")
+    assert uses_shared_linkedin_browser("https://linkedin.com/checkpoint/challenge")
+    assert not uses_shared_linkedin_browser("http://127.0.0.1:8765/apply")
+    assert not uses_shared_linkedin_browser("https://boards.greenhouse.io/example/jobs/1")
+
+
+def test_linkedin_apply_start_does_not_launch_unsigned_browser(fixture_resume, tmp_path, monkeypatch):
+    init_db()
+    launched = {"apply_profile": False, "queued": False}
+
+    def fail_launch(headless):
+        launched["apply_profile"] = True
+        raise AssertionError("LinkedIn apply launched a separate unsigned browser")
+
+    def fake_enqueue(fn):
+        launched["queued"] = True
+
+    monkeypatch.setattr(ENGINE, "_launch", fail_launch)
+    monkeypatch.setattr(SESSION, "enqueue", fake_enqueue)
+    resume_copy = tmp_path / "Casey_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    ENGINE.start(
+        job_id="apply-linkedin-shared",
+        apply_url="https://www.linkedin.com/jobs/view/4505529725",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer",
+        headless=True,
+    )
+    try:
+        assert launched["queued"]
+        assert not launched["apply_profile"]
+        assert ENGINE._shared_linkedin
+        assert "signed-in LinkedIn window" in ENGINE.snapshot()["message"]
+    finally:
+        ENGINE._apply_done.set()
+        ENGINE._shared_linkedin = False
+        ENGINE._owns_browser = True
+        ENGINE.stop()
 
 
 def test_detect_wall_signals():
