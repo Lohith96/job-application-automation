@@ -5,6 +5,7 @@ from typing import Any
 
 from .ai.adapter import AIAdapter, PasteRequired
 from .ai.payload import build_suggest_payload, build_suggest_prompt, validate_suggestions_json
+from .ats_gaps import refine_suggestions
 from .resume_docx import build_diff, parse_resume
 from .tailor import TailorError, _working_docx, enforce_one_page
 
@@ -29,7 +30,14 @@ def generate_suggestions(
         raw = adapter.complete_json(prompt)
     except PasteRequired:
         raise
-    return validate_suggestions_json(raw, allowed_ids)
+    validated = validate_suggestions_json(raw, allowed_ids)
+    return refine_suggestions(
+        validated,
+        slots,
+        jd_text,
+        original=original,
+        allowed_ids=allowed_ids,
+    )
 
 
 def apply_suggestion_choices(

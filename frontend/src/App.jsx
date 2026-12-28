@@ -813,7 +813,7 @@ export default function App() {
               <div className="card stack" ref={suggestionsRef}>
                 <h3>Suggested changes</h3>
                 <p className="muted">
-                  Keep the current line, or replace it with the suggested wording. Applied choices update the .docx.
+                  These suggestions come from the job description: ATS skills, tools, and keywords your resume already supports. Keep the current line, or replace it with the suggested wording. Applied choices update the .docx.
                 </p>
                 <button
                   className="btn secondary"
@@ -889,7 +889,7 @@ export default function App() {
               <div className="card stack">
                 <h3>More resume points</h3>
                 <p className="muted">
-                  These extra points can replace an existing bullet so the resume stays one page. Skip a point to leave the current bullet unchanged.
+                  These extra points cover job-description responsibilities using experience already on your resume. Replace a weaker bullet so the resume stays one page. Skip a point to leave the current bullet unchanged.
                 </p>
                 {(detail.job?.suggestions_json?.extra_points || []).length === 0 && (
                   <p className="muted">No extra points suggested yet.</p>
