@@ -553,7 +553,7 @@ export default function App() {
       const timer = setInterval(() => {
         api.applyStatus().then((state) => {
           setApplyState(state);
-          setApplyLiveStamp(state.live_stamp || Date.now());
+          if (state.live_stamp) setApplyLiveStamp(state.live_stamp);
         }).catch(() => {});
       }, 700);
       return () => clearInterval(timer);

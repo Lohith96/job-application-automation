@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import queue
 import random
@@ -24,6 +25,7 @@ from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
     choose_option,
     is_linkedin_easy_apply_url,
+    option_matches,
     profile_value_for_field,
 )
 
@@ -377,10 +379,24 @@ class ApplyEngine:
                 page.screenshot(path=str(shot), full_page=False)
             except Exception:
                 return
+        try:
+            digest = hashlib.sha256(shot.read_bytes()).hexdigest()
+        except Exception:
+            digest = ""
         with self._lock:
+            if digest and digest == getattr(self, "_live_digest", "") and self.state.live_stamp:
+                return
+            self._live_digest = digest
             self.state.live_screenshot = str(shot)
             self.state.screenshot = str(shot)
             self.state.live_stamp = int(time.time() * 1000)
+
+    def _idle_capture(self, page: Page) -> None:
+        now = time.time()
+        if now - getattr(self, "_last_idle_capture", 0) < 2.5:
+            return
+        self._last_idle_capture = now
+        self._capture_live(page)
 
     def _write_value(self, el: Any, value: str) -> None:
         text = str(value)
@@ -509,7 +525,7 @@ class ApplyEngine:
             log_apply_event(self.state.job_id, "paused", wall)
             while not self._resume_event.is_set() and not self._stop_event.is_set():
                 self._drain_user_actions(page)
-                self._capture_live(page)
+                self._idle_capture(page)
                 self._resume_event.wait(0.4)
             self._resume_event.clear()
             self._drain_user_actions(page)
@@ -1131,6 +1147,32 @@ class ApplyEngine:
     def _easy_apply_scope(self, page: Page) -> Any:
         return self._easy_apply_root(page) or page.locator("body")
 
+    def _reveal_review_answers(self, page: Page) -> None:
+        root = self._easy_apply_root(page)
+        if root is None:
+            return
+        try:
+            root.evaluate(
+                """root => {
+                  const nodes = [...root.querySelectorAll('h3, h4, p, span, div, li')];
+                  const target = nodes.find((node) => {
+                    const text = String(node.innerText || '').replace(/\\s+/g, ' ').trim();
+                    return /citizen|green card/i.test(text) && text.length < 220;
+                  });
+                  const scrollers = [root, ...root.querySelectorAll('*')].filter((node) => node.scrollHeight > node.clientHeight + 20);
+                  const scroller = scrollers.sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight))[0];
+                  if (target && scroller) {
+                    const top = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+                    scroller.scrollTop = Math.max(0, top - 80);
+                  } else if (scroller) {
+                    scroller.scrollTop = scroller.scrollHeight;
+                  }
+                }"""
+            )
+            page.wait_for_timeout(200)
+        except Exception:
+            return
+
     def _easy_apply_text(self, page: Page) -> str:
         root = self._easy_apply_root(page)
         try:
@@ -1368,11 +1410,26 @@ class ApplyEngine:
                       const norm = (text) => String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase();
                       const wanted = norm(option);
                       const radios = [...root.querySelectorAll('input[type="radio"]')];
+                        const labelOf = (radio) => {
+                        if (radio.id) {
+                          const lab = radio.ownerDocument.querySelector(`label[for="${CSS.escape(radio.id)}"]`);
+                          if (lab && norm(lab.innerText)) return norm(lab.innerText);
+                        }
+                        const wrap = radio.closest('label');
+                        if (wrap && norm(wrap.innerText)) return norm(wrap.innerText);
+                        return norm(radio.getAttribute('aria-label') || radio.value || '');
+                      };
+                      const matches = (label) => {
+                        if (!label || !wanted) return false;
+                        if (label === wanted) return true;
+                        if (label.length > 40) return false;
+                        return (' ' + label + ' ').includes(' ' + wanted + ' ');
+                      };
                       return radios.some((radio) => {
                         if (!(radio.checked || radio.getAttribute('aria-checked') === 'true')) return false;
                         const group = radio.closest('fieldset, [role="radiogroup"], [role="group"], div');
                         const hay = norm((group && group.innerText) || '');
-                        return hay.includes(norm(question).slice(0, 48)) && hay.includes(wanted);
+                        return hay.includes(norm(question).slice(0, 48)) && matches(labelOf(radio));
                       });
                     }""",
                     [question, option],
@@ -1382,12 +1439,11 @@ class ApplyEngine:
             return False
 
     def _question_radio_accepted(self, page: Page, field: dict[str, Any], option: str) -> bool:
-        wanted = (option or "").strip().lower()
         for live in self._read_easy_apply_fields(page):
             if normalize_question(str(live.get("label") or "")) != normalize_question(str(field.get("label") or "")):
                 continue
-            current = str(live.get("value") or "").strip().lower()
-            if current and (current == wanted or wanted in current or current in wanted):
+            current = str(live.get("value") or "").strip()
+            if option_matches(current, option):
                 return True
         return False
 
@@ -1427,9 +1483,8 @@ class ApplyEngine:
                         )
                     except Exception:
                         radio_label = radio.get_attribute("value") or ""
-                    hay = str(radio_label or "").strip().lower()
-                    wanted = option.lower()
-                    if hay == wanted or wanted in hay or (hay and hay in wanted):
+                    hay = str(radio_label or "").strip()
+                    if option_matches(hay, option):
                         matched = radio
                         break
                 if matched is None:
@@ -1647,7 +1702,7 @@ class ApplyEngine:
         log_apply_event(self.state.job_id, "questions", "; ".join(pending))
         while not self._resume_event.is_set() and not self._stop_event.is_set():
             self._drain_user_actions(page)
-            self._capture_live(page)
+            self._idle_capture(page)
             self._resume_event.wait(0.4)
         if self._stop_event.is_set():
             return
@@ -1671,6 +1726,9 @@ class ApplyEngine:
         return known
 
     def _resume_choice_field(self, field: dict[str, Any]) -> bool:
+        label = str(field.get("label") or "").strip().lower()
+        if label.endswith((".pdf", ".docx", ".doc")):
+            return True
         options = [str(option).strip().lower() for option in (field.get("options") or []) if str(option).strip()]
         if not options:
             return False
@@ -1688,10 +1746,29 @@ class ApplyEngine:
                 continue
             if self._optional_choice_can_stay(field) and not self._field_rejected(page, field):
                 continue
+            if self._saved_answer_differs(field):
+                pending.append(field)
+                continue
             if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
                 continue
             pending.append(field)
         return pending
+
+    def _saved_answer_differs(self, field: dict[str, Any]) -> bool:
+        label = str(field.get("label") or "").strip()
+        known = remembered_answer(label) or str(self._answers.get(label) or "").strip()
+        if not known:
+            for key, value in self._answers.items():
+                if normalize_question(key) == normalize_question(label) and str(value).strip():
+                    known = str(value).strip()
+                    break
+        if not known:
+            return False
+        current = str(field.get("value") or "").strip()
+        if not current:
+            return True
+        mapped = choose_option(known, list(field.get("options") or [])) or known
+        return not (option_matches(current, mapped) or option_matches(current, known) or current.lower() == known.lower())
 
     def _optional_choice_can_stay(self, field: dict[str, Any]) -> bool:
         if str(field.get("kind") or "") != "checkbox":
@@ -1885,10 +1962,10 @@ class ApplyEngine:
             return str(profile.get("salary_expectation") or "")
         if "notice" in q:
             return str(profile.get("notice_period") or "")
-        if re.search(r"how many years of (total |overall )?(work |professional )?experience\b", q) or q.strip(" ?") in {
-            "years of experience",
-            "total years of experience",
-        }:
+        if " with " not in q and (
+            re.search(r"how many years of (total |overall )?(work |professional )?experience\b", q)
+            or q.strip(" ?") in {"years of experience", "total years of experience"}
+        ):
             return str(profile.get("years_of_experience") or "")
         return ""
 
@@ -1995,6 +2072,7 @@ class ApplyEngine:
             wall=None,
         )
         log_apply_event(self.state.job_id, "review", "Waiting for approval before submit")
+        self._reveal_review_answers(page)
         self._capture_live(page)
         if self._headed:
             try:
@@ -2003,7 +2081,7 @@ class ApplyEngine:
                 pass
         while not self._resume_event.is_set() and not self._stop_event.is_set():
             self._drain_user_actions(page)
-            self._capture_live(page)
+            self._idle_capture(page)
             self._resume_event.wait(0.4)
         if self._stop_event.is_set():
             return
@@ -2163,7 +2241,7 @@ class ApplyEngine:
                 while not self._stop_event.is_set():
                     if self._page:
                         self._drain_user_actions(self._page)
-                        self._capture_live(self._page)
+                        self._idle_capture(self._page)
                     self._stop_event.wait(0.4)
                 self._cleanup()
             elif self._stop_event.is_set() or self.state.status in {"error", "stopped"}:

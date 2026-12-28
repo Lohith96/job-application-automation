@@ -65,6 +65,18 @@ def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
     return ""
 
 
+def option_matches(label: str, option: str) -> bool:
+    hay = re.sub(r"\s+", " ", (label or "").strip().lower())
+    wanted = re.sub(r"\s+", " ", (option or "").strip().lower())
+    if not hay or not wanted:
+        return False
+    if hay == wanted:
+        return True
+    if len(hay) > 40:
+        return False
+    return bool(re.search(rf"\b{re.escape(wanted)}\b", hay))
+
+
 def choose_option(answer: str, options: list[str]) -> str:
     wanted = (answer or "").strip().lower()
     if not wanted:

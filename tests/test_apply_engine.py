@@ -9,7 +9,7 @@ from pathlib import Path
 import uvicorn
 
 from backend.apply.answers import answers_path, load_answers
-from backend.apply.easy_apply import choose_option, is_linkedin_easy_apply_url, national_phone, profile_value_for_field
+from backend.apply.easy_apply import choose_option, is_linkedin_easy_apply_url, national_phone, option_matches, profile_value_for_field
 from backend.apply.engine import ENGINE, detect_wall, linkedin_job_id, uses_shared_linkedin_browser
 from backend.linkedin_signed import SESSION, is_linkedin_url
 from backend.db import get_job, init_db, update_job, upsert_job
@@ -51,6 +51,13 @@ def test_easy_apply_url_and_contact_mapping():
     )
     assert ENGINE._profile_answer(years_question, {"years_of_experience": "6"}) == ""
     assert choose_option("yes", ["Yes", "No"]) == "Yes"
+    citizen_question = "This role is not open for C2C or Visa Transfer. Are you a U.S. Citizen or Green Card Holder?"
+    assert not option_matches(citizen_question, "No")
+    assert option_matches("No", "no")
+    assert ENGINE._profile_answer(
+        "How many years of work experience do you have with Amazon Web Services (AWS)?",
+        {"years_of_experience": "8"},
+    ) == ""
     ENGINE._answers[years_question] = "yes"
     mapped = ENGINE._known_easy_apply_answer(
         {"label": years_question, "options": ["Yes", "No"]},
@@ -79,6 +86,16 @@ def test_easy_apply_url_and_contact_mapping():
     ENGINE._answers.pop("Mark job as a top choice", None)
     required_box = {**optional_box, "required": True, "optional": False}
     assert not ENGINE._optional_choice_can_stay(required_box)
+    assert ENGINE._resume_choice_field({"label": "Casey Resume.docx", "options": []})
+    assert not ENGINE._resume_choice_field({"label": "Are you a U.S. Citizen or Green Card Holder?", "options": ["Yes", "No"]})
+    ENGINE._answers[citizen_question] = "no"
+    assert ENGINE._saved_answer_differs(
+        {"label": citizen_question, "value": "Yes", "options": ["Yes", "No"]}
+    )
+    assert not ENGINE._saved_answer_differs(
+        {"label": citizen_question, "value": "No", "options": ["Yes", "No"]}
+    )
+    ENGINE._answers.pop(citizen_question, None)
 
 
 def test_linkedin_apply_reuses_fetch_browser():
@@ -478,12 +495,15 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
     assert "6+ years" in joined, questions
     assert "production incident" in joined, questions
     assert "why are you a fit" in joined, questions
+    assert "u.s. citizen" in joined, questions
     assert "top choice" not in joined, questions
     ENGINE.submit_answers(
         {
             question: (
                 "Yes"
                 if "6+ years" in question.lower()
+                else "No"
+                if "u.s. citizen" in question.lower()
                 else "0"
                 if "production incident" in question.lower()
                 else "I have led AWS and Kubernetes platforms and can support this cloud role."
@@ -515,6 +535,7 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
         mock_state = json_load(resp.read())
     assert mock_state["easy_apply_opened"] is True, mock_state
     assert mock_state["easy_apply_submitted"] is False, mock_state
+    assert mock_state["last_fields"]["citizen"] == "No", mock_state["last_fields"]
     assert mock_state["last_upload"]
     assert ENGINE.snapshot()["status"] == "review"
     job = get_job("apply-easy")
