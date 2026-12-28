@@ -383,6 +383,44 @@ def insert_bullet(
     return parse_resume(dest)
 
 
+def replace_paragraph_text(
+    source_docx: Path | str,
+    dest_docx: Path | str,
+    para_index: int,
+    new_text: str,
+) -> ParsedResume:
+    src = Path(source_docx)
+    dest = Path(dest_docx)
+    parsed = parse_resume(src)
+    text = str(new_text or "").strip()
+    if not text:
+        raise ValueError("Each resume line needs text before it can be saved.")
+    line = next((item for item in parsed.paragraphs if item["index"] == para_index), None)
+    if line is None:
+        raise ValueError(f"Unknown resume line {para_index}")
+    if line.get("kind") == "heading":
+        raise ValueError("Section headings stay as they are.")
+    slot_id = line.get("slot_id")
+    if slot_id:
+        return apply_slot_replacements(src, dest, {slot_id: text})
+    current = str(line.get("text") or "").strip()
+    if text == current:
+        if src.resolve() != dest.resolve():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+        return parse_resume(dest)
+    zin, root, body, paragraphs = _load_body(src)
+    try:
+        if para_index < 0 or para_index >= len(paragraphs):
+            raise ValueError(f"Unknown resume line {para_index}")
+        _replace_runs_text(paragraphs[para_index], text, prefix_run_count=0)
+        new_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        _write_document_xml(src, dest, new_xml, zin)
+    finally:
+        zin.close()
+    return parse_resume(dest)
+
+
 def remove_bullet(
     source_docx: Path | str,
     dest_docx: Path | str,

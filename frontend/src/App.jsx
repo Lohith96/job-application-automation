@@ -157,6 +157,16 @@ function dropDestination(payload, targetId, detail) {
     : "This point will be added to the resume.";
 }
 
+function lineEditId(line) {
+  if (line?.slot_id) return line.slot_id;
+  if (line?.index == null) return "";
+  return `para_${line.index}`;
+}
+
+function lineCanEdit(line) {
+  return Boolean(String(line?.text || "").trim()) && line?.kind !== "heading";
+}
+
 function ResumePreview({
   preview,
   diff,
@@ -164,6 +174,7 @@ function ResumePreview({
   editable,
   onDropPoint,
   onDragBullet,
+  onEditLine,
   dropOver,
   setDropOver,
   landedSlotId,
@@ -173,6 +184,21 @@ function ResumePreview({
     for (const slot of diff?.slots || []) map[slot.id] = slot;
     return map;
   }, [diff]);
+  const [editingId, setEditingId] = useState("");
+  const [draft, setDraft] = useState("");
+
+  function closeEditor() {
+    setEditingId("");
+    setDraft("");
+  }
+
+  function saveEditor(line) {
+    const next = String(draft || "").trim();
+    const current = String(line.text || "").trim();
+    closeEditor();
+    if (!next || next === current) return;
+    onEditLine?.(line, next);
+  }
 
   if (!preview?.paragraphs) return <p className="muted">No resume preview yet.</p>;
   return (
@@ -196,32 +222,98 @@ function ResumePreview({
         const change = line.slot_id ? changes[line.slot_id] : null;
         const isBullet = Boolean(line.slot_id && String(line.slot_id).startsWith("bullet_"));
         const isDropLine = Boolean(line.slot_id);
+        const editId = lineEditId(line);
+        const canEdit = Boolean(editable && lineCanEdit(line) && editId);
+        const isEditing = canEdit && editingId === editId;
+        const dropKey = line.slot_id || editId;
         return (
-          <div key={`${line.slot_id || "line"}-${line.index}`}>
-            <p
-              data-slot-id={line.slot_id || ""}
-              className={`resume-line ${line.kind}${showDiff && change ? " changed" : ""}${isDropLine ? " resume-drop-line" : ""}${dropOver === line.slot_id ? " over" : ""}${landedSlotId && landedSlotId === line.slot_id ? " landed" : ""}`}
-              draggable={Boolean(editable && isBullet)}
-              onDragStart={(event) => {
-                if (!editable || !isBullet) return;
-                onDragBullet?.(event, line);
-              }}
-              onDragOver={(event) => {
-                if (!editable || !isDropLine) return;
-                event.preventDefault();
-                event.stopPropagation();
-                setDropOver?.(line.slot_id);
-              }}
-              onDrop={(event) => {
-                if (!editable || !isDropLine) return;
-                event.preventDefault();
-                event.stopPropagation();
-                setDropOver?.("");
-                onDropPoint?.(event, line.slot_id);
-              }}
-            >
-              {line.text}
-            </p>
+          <div key={`${line.slot_id || "line"}-${line.index}`} className={`resume-edit-row${isEditing ? " editing" : ""}`}>
+            {isEditing ? (
+              <div
+                data-slot-id={line.slot_id || ""}
+                className={`resume-line ${line.kind} resume-edit-box${isDropLine ? " resume-drop-line" : ""}${landedSlotId && landedSlotId === line.slot_id ? " landed" : ""}`}
+              >
+                <textarea
+                  value={draft}
+                  autoFocus
+                  draggable={false}
+                  aria-label={`Edit ${line.kind === "bullet" ? "resume bullet" : "resume line"}`}
+                  onMouseDown={(event) => event.stopPropagation()}
+                  onDragStart={(event) => event.preventDefault()}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      closeEditor();
+                    }
+                    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                      event.preventDefault();
+                      saveEditor(line);
+                    }
+                  }}
+                />
+                <div className="row resume-edit-actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => saveEditor(line)}
+                  >
+                    Save line
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => closeEditor()}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p
+                data-slot-id={line.slot_id || ""}
+                className={`resume-line ${line.kind}${showDiff && change ? " changed" : ""}${isDropLine ? " resume-drop-line" : ""}${dropOver === dropKey ? " over" : ""}${landedSlotId && landedSlotId === line.slot_id ? " landed" : ""}${canEdit ? " resume-editable-line" : ""}`}
+                draggable={Boolean(editable && isBullet)}
+                onDragStart={(event) => {
+                  if (!editable || !isBullet) return;
+                  onDragBullet?.(event, line);
+                }}
+                onDragOver={(event) => {
+                  if (!editable || !isDropLine) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setDropOver?.(line.slot_id);
+                }}
+                onDrop={(event) => {
+                  if (!editable || !isDropLine) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setDropOver?.("");
+                  onDropPoint?.(event, line.slot_id);
+                }}
+              >
+                <span className="resume-line-text">{line.text}</span>
+                {canEdit && (
+                  <button
+                    type="button"
+                    className="btn secondary resume-edit-btn"
+                    draggable={false}
+                    onMouseDown={(event) => event.stopPropagation()}
+                    onDragStart={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setEditingId(editId);
+                      setDraft(line.text || "");
+                    }}
+                  >
+                    Edit
+                  </button>
+                )}
+              </p>
+            )}
             {showDiff && change && (
               <p className="resume-line diff-before">Was: {change.before}</p>
             )}
@@ -564,9 +656,12 @@ export default function App() {
 
   async function applyResumePoint(payload, placement = {}) {
     if (!selectedId || busy) return null;
-    const anchorTop = suggestionsRef.current?.getBoundingClientRect().top;
+    const previewEdit = Boolean(placement.previewEdit);
+    const anchorTop = previewEdit
+      ? resumePreviewRef.current?.getBoundingClientRect().top
+      : suggestionsRef.current?.getBoundingClientRect().top;
     let outcome = null;
-    await run("Updating resume preview", async () => {
+    await run(previewEdit ? "Saving resume line" : "Updating resume preview", async () => {
       const result = await api.resumePoints(selectedId, payload);
       setPdfStamp(Date.now());
       const nextDetail = await api.job(selectedId);
@@ -578,6 +673,9 @@ export default function App() {
       if (payload.action === "remove") {
         setLandedSlotId("");
         setPlacementNote("That bullet was removed from the resume. The preview above is updated.");
+      } else if (previewEdit) {
+        setLandedSlotId(landed?.slot_id || "");
+        setPlacementNote("That resume line was saved. The formatted preview is updated.");
       } else if (landed) {
         setLandedSlotId(landed.slot_id);
         setPlacementNote(`This point landed on the resume at ${slotTitle(landed.slot_id)}: ${snippet(landed.text, 120)}`);
@@ -592,15 +690,49 @@ export default function App() {
         setPlacementNote("The resume preview is updated with this point.");
       }
       if (pages > 1) {
-        setNotice(`Resume preview updated. This resume is ${pages} pages. Drag points off until it fits on one page.`);
+        setNotice(
+          previewEdit
+            ? `Resume line saved. This resume is ${pages} pages. Drag points off until it fits on one page.`
+            : `Resume preview updated. This resume is ${pages} pages. Drag points off until it fits on one page.`
+        );
+      } else if (previewEdit) {
+        setNotice("Resume line saved. The formatted page is still one page.");
       } else {
         setNotice("Resume preview updated with the latest points. The formatted page is still one page.");
       }
       outcome = { result, nextDetail, landed };
     });
-    keepSuggestionsInPlace(anchorTop);
-    requestAnimationFrame(() => keepSuggestionsInPlace(anchorTop));
+    if (previewEdit) {
+      const pane = resumePreviewRef.current;
+      if (pane && anchorTop != null) {
+        const nextTop = pane.getBoundingClientRect().top;
+        if (Math.abs(nextTop - anchorTop) > 1) {
+          window.scrollBy(0, nextTop - anchorTop);
+        }
+      }
+    } else {
+      keepSuggestionsInPlace(anchorTop);
+      requestAnimationFrame(() => keepSuggestionsInPlace(anchorTop));
+    }
     return outcome;
+  }
+
+  async function savePreviewLine(line, text) {
+    const cleaned = String(text || "").trim();
+    if (!cleaned) {
+      setError("Keep some text on that resume line.");
+      return;
+    }
+    if (cleaned === String(line.text || "").trim()) return;
+    const targetId = line.slot_id || (line.index == null ? "" : `para_${line.index}`);
+    if (!targetId) {
+      setError("Choose a resume line to edit.");
+      return;
+    }
+    await applyResumePoint(
+      { action: "edit_line", text: cleaned, target_id: targetId },
+      { previewEdit: true }
+    );
   }
 
   function startDrag(event, payload) {
@@ -733,7 +865,7 @@ export default function App() {
               <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
               <div className="muted">
                 {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume. Click a job role to open it."}
-                {view === "review" && "Approve a JD to tailor the resume, edit a suggested point if needed, then select or drag it onto the resume. Drag points off if the preview goes over one page."}
+                {view === "review" && "Approve a JD to tailor the resume, edit a preview line or a suggested point, then select or drag points onto the resume. Drag points off if the preview goes over one page."}
                 {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
                 {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
               </div>
@@ -1094,7 +1226,7 @@ export default function App() {
                       />
                     </div>
                   )}
-                  <p className="muted">Edit a suggested point if needed, then select it or drag it onto a resume line. The highlighted line is where it landed. Drag a bullet off the resume to remove it. The preview updates after each change.</p>
+                  <p className="muted">Click Edit on a resume line, including Professional Experience bullets, to change that text. Saving updates the Word file and this preview. Edit a suggested point if needed, then select it or drag it onto a resume line. The highlighted line is where it landed. Drag a bullet off the resume to remove it. The preview updates after each change.</p>
                   <ResumePreview
                     preview={detailReady ? detail?.tailored_resume || detail?.base_resume : null}
                     diff={detailReady ? detail?.job?.diff_json : null}
@@ -1107,6 +1239,7 @@ export default function App() {
                       if (dragPayload && target) setPlacementNote(dropDestination(dragPayload, target, detail));
                     }}
                     onDropPoint={handleResumeDrop}
+                    onEditLine={savePreviewLine}
                     onDragBullet={(event, line) =>
                       startDrag(event, { source: "resume", slot_id: line.slot_id, text: line.text, kind: "bullet" })
                     }

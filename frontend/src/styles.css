@@ -199,6 +199,31 @@ textarea { min-height: 110px; resize: vertical; }
   background: white;
 }
 .resume-line { overflow-wrap: anywhere; }
+.resume-edit-row { margin: 0 0 8px; }
+.resume-editable-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.resume-line-text { flex: 1; min-width: 0; }
+.resume-edit-btn {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.resume-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: text;
+}
+.resume-edit-box textarea {
+  min-height: 72px;
+  width: 100%;
+  cursor: text;
+}
+.resume-edit-actions { margin: 0; }
 .topbar-upload { min-width: 0; }
 .table-wrap { overflow-x: auto; }
 .resume-line { margin: 0 0 8px; line-height: 1.4; }
@@ -250,7 +275,7 @@ textarea { min-height: 110px; resize: vertical; }
   border-color: var(--navy);
   background: #eef3fb;
 }
-.resume-drop-line { margin: 0 0 8px; }
+.resume-drop-line { margin: 0; }
 .resume-drop-line.bullet { padding-left: 16px; }
 .off-resume {
   min-height: 88px;

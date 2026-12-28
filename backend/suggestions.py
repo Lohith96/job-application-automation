@@ -14,6 +14,7 @@ from .resume_docx import (
     insert_bullet,
     parse_resume,
     remove_bullet,
+    replace_paragraph_text,
 )
 from .tailor import TailorError, _working_docx, _working_pdf, enforce_one_page
 
@@ -108,6 +109,19 @@ def apply_suggestion_choices(
     }
 
 
+def _edit_line_index(parsed, target_id: str) -> int:
+    target_id = (target_id or "").strip()
+    if target_id.startswith("para_"):
+        try:
+            return int(target_id[5:])
+        except ValueError as exc:
+            raise TailorError("Choose a resume line to edit.") from exc
+    slot = parsed.slot_map().get(target_id)
+    if slot is None:
+        raise TailorError("Choose a resume line to edit.")
+    return slot.para_index
+
+
 def apply_resume_point(
     *,
     base_docx: Path,
@@ -154,6 +168,8 @@ def _apply_resume_point_locked(
             raise TailorError("Each resume point needs text before it can be placed.")
         if jd_text and claims_unevidenced_text(cleaned, jd_text, resume_text):
             raise TailorError("That point adds a tool or skill the resume does not already support.")
+    if action == "edit_line" and not cleaned:
+        raise TailorError("Each resume line needs text before it can be saved.")
 
     if action == "add":
         insert_bullet(tailored_path, tailored_path, cleaned, after_slot_id=target_id)
@@ -172,6 +188,12 @@ def _apply_resume_point_locked(
         if action == "replace" and slot.kind != "bullet":
             raise TailorError("Drop extra points onto a resume bullet.")
         apply_slot_replacements(tailored_path, tailored_path, {target_id: cleaned})
+    elif action == "edit_line":
+        para_index = _edit_line_index(parsed, target_id)
+        try:
+            replace_paragraph_text(tailored_path, tailored_path, para_index, cleaned)
+        except ValueError as exc:
+            raise TailorError(str(exc)) from exc
     else:
         raise TailorError("Unknown resume point action.")
 
