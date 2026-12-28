@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import queue
 import random
 import re
@@ -11,11 +12,20 @@ from typing import Any, Callable
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
+from ..ai.adapter import AIAdapter, AIError, PasteRequired
+from ..ai.payload import APPLY_QUESTIONS_PROMPT, clean_jd_text, extract_json_object
 from ..db import daily_apply_count, get_job, increment_daily_apply, log_apply_event, update_job
 from ..linkedin_signed import SESSION, is_linkedin_url
 from ..paths import DATA_DIR
+from ..resume_docx import parse_resume
 from ..settings_store import load_config, load_profile
 from .answers import load_answers, normalize_question, remember_answers, remembered_answer
+from .easy_apply import (
+    EASY_APPLY_ROOT_SELECTORS,
+    choose_option,
+    is_linkedin_easy_apply_url,
+    profile_value_for_field,
+)
 
 
 def uses_shared_linkedin_browser(url: str) -> bool:
@@ -188,10 +198,12 @@ class ApplyEngine:
         if daily_apply_count() >= cap:
             raise RuntimeError(f"Daily apply cap of {cap} reached")
         if self._apply_running():
-            if self.state.status in {"applied", "error", "stopped", "idle"}:
+            if self.state.status in {"applied", "error", "stopped", "idle", "review", "questions", "paused"}:
                 self.stop()
             else:
                 raise RuntimeError("An apply session is already running")
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("The previous apply browser is still closing")
         self._resume_event.clear()
         self._stop_event.clear()
         self._apply_url = apply_url
@@ -263,13 +275,15 @@ class ApplyEngine:
     def stop(self) -> dict[str, Any]:
         self._stop_event.set()
         self._resume_event.set()
-        if self._owns_browser:
-            self._cleanup()
         thread = self._thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=15)
+            thread.join(timeout=20)
         elif self._shared_linkedin and not self._apply_done.is_set():
-            self._apply_done.wait(timeout=15)
+            self._apply_done.wait(timeout=20)
+        if self._owns_browser and (thread is None or not thread.is_alive()):
+            self._cleanup()
+        elif not self._owns_browser:
+            self._cleanup()
         self._set(status="stopped", message="Apply session stopped")
         return self.snapshot()
 
@@ -343,8 +357,11 @@ class ApplyEngine:
         shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_live.png"
         shot.parent.mkdir(parents=True, exist_ok=True)
         try:
+            root = self._easy_apply_root(page)
             form = page.locator("form").first
-            if form.count():
+            if root is not None:
+                root.screenshot(path=str(shot))
+            elif form.count():
                 form.screenshot(path=str(shot))
             else:
                 page.screenshot(path=str(shot), full_page=False)
@@ -548,11 +565,14 @@ class ApplyEngine:
                 except Exception:
                     label_text = ""
                 hay = f"{ident} {label_text}".lower()
-                value = None
-                for keys, candidate in mapping:
-                    if candidate and any(k in hay for k in keys):
-                        value = str(candidate)
-                        break
+                value = profile_value_for_field(hay, profile) or None
+                if not value:
+                    for keys, candidate in mapping:
+                        if "country" in hay and "code" in hay:
+                            break
+                        if candidate and any(k in hay for k in keys):
+                            value = str(candidate)
+                            break
                 if value:
                     if tag == "select":
                         try:
@@ -577,10 +597,21 @@ class ApplyEngine:
                 pass
 
     def _upload_resume(self, page: Page, resume_path: str) -> None:
-        file_inputs = page.locator("input[type='file']")
-        if file_inputs.count() == 0:
+        scope = self._easy_apply_scope(page) if self._easy_apply_open(page) else page
+        file_inputs = scope.locator("input[type='file']")
+        target = None
+        for i in range(file_inputs.count()):
+            candidate = file_inputs.nth(i)
+            try:
+                if candidate.evaluate("e => !e.closest('[hidden], [aria-hidden=\"true\"]')"):
+                    target = candidate
+                    break
+            except Exception:
+                target = candidate
+                break
+        if target is None:
             return
-        file_inputs.first.set_input_files(resume_path)
+        target.set_input_files(resume_path)
         self._capture_live(page)
         self._pace()
 
@@ -666,15 +697,43 @@ class ApplyEngine:
         except Exception:
             return ""
 
-    def _easy_apply_open(self, page: Page) -> bool:
+    def _easy_apply_root(self, page: Page) -> Any | None:
         try:
-            return bool(
-                page.locator(
-                    ".jobs-easy-apply-modal, .jobs-easy-apply-content, [data-test-modal-id='easy-apply-modal']"
-                ).count()
-            )
+            if is_linkedin_easy_apply_url(page.url or ""):
+                for sel in EASY_APPLY_ROOT_SELECTORS:
+                    loc = page.locator(sel)
+                    for i in range(loc.count()):
+                        node = loc.nth(i)
+                        try:
+                            if node.is_visible():
+                                return node
+                        except Exception:
+                            continue
+            for sel in EASY_APPLY_ROOT_SELECTORS:
+                loc = page.locator(sel)
+                for i in range(loc.count()):
+                    node = loc.nth(i)
+                    try:
+                        if not node.is_visible():
+                            continue
+                        text = (node.inner_text() or "").lower()
+                    except Exception:
+                        continue
+                    if (
+                        "apply to" in text
+                        or "contact info" in text
+                        or "easy apply" in text
+                        or re.search(r"\d+\s*/\s*\d+\s*pages", text)
+                    ):
+                        return node
         except Exception:
-            return False
+            return None
+        return None
+
+    def _easy_apply_open(self, page: Page) -> bool:
+        if is_linkedin_easy_apply_url(page.url or ""):
+            return True
+        return self._easy_apply_root(page) is not None
 
     def _has_application_form(self, page: Page) -> bool:
         try:
@@ -891,7 +950,7 @@ class ApplyEngine:
                 continue
 
     def _click_apply_button(self, page: Page) -> Page:
-        if self._has_application_form(page):
+        if self._has_application_form(page) or self._easy_apply_open(page):
             return page
         btn = self._visible_apply_button(page)
         if btn is None:
@@ -994,7 +1053,11 @@ class ApplyEngine:
         url = page.url or ""
         if not is_linkedin_url(url):
             return False
-        if self._has_application_form(page) or self._easy_apply_open(page):
+        if (
+            self._has_application_form(page)
+            or self._easy_apply_open(page)
+            or is_linkedin_easy_apply_url(url)
+        ):
             return False
         if self._share_profile_continue(page) is not None:
             return True
@@ -1058,6 +1121,462 @@ class ApplyEngine:
             log_apply_event(self.state.job_id, "company_posting", page.url or "")
         return page
 
+    def _easy_apply_scope(self, page: Page) -> Any:
+        return self._easy_apply_root(page) or page.locator("body")
+
+    def _easy_apply_text(self, page: Page) -> str:
+        root = self._easy_apply_root(page)
+        try:
+            if root is not None:
+                return root.inner_text() or ""
+        except Exception:
+            pass
+        return self._page_body(page)
+
+    def _easy_apply_review_ready(self, page: Page) -> bool:
+        text = self._easy_apply_text(page).lower()
+        if "review your application" in text or "submit application" in text:
+            submit = self._easy_apply_button(page, ("submit application",))
+            if submit is not None:
+                return True
+        return False
+
+    def _easy_apply_button(self, page: Page, labels: tuple[str, ...]) -> Any | None:
+        root = self._easy_apply_scope(page)
+        try:
+            buttons = root.locator("button, [role='button']")
+            count = buttons.count()
+        except Exception:
+            return None
+        wanted = tuple(label.lower() for label in labels)
+        for i in range(count):
+            btn = buttons.nth(i)
+            try:
+                if not btn.is_visible():
+                    continue
+                label = ((btn.inner_text() or "") + " " + (btn.get_attribute("aria-label") or "")).strip().lower()
+            except Exception:
+                continue
+            if any(token in label for token in wanted):
+                if "submit" in label and "submit application" not in wanted:
+                    continue
+                return btn
+        return None
+
+    def _read_easy_apply_fields(self, page: Page) -> list[dict[str, Any]]:
+        root = self._easy_apply_scope(page)
+        try:
+            return list(
+                root.evaluate(
+                    """root => {
+                      const fields = [];
+                      const seenRadio = new Set();
+                      const clean = (text) => String(text || '').replace(/\\s+/g, ' ').replace(/this field is required/ig, '').replace(/\\*+$/g, '').trim();
+                      const optionOnly = (text) => /^(yes|no|y|n)$/i.test(clean(text));
+                      const visibleEnough = (el) => {
+                        if (!el || el.closest('[hidden], [aria-hidden="true"]')) return false;
+                        const nodes = [el, el.closest('label'), el.closest('fieldset, [role="radiogroup"], [role="group"]')].filter(Boolean);
+                        return nodes.some((node) => {
+                          const style = window.getComputedStyle(node);
+                          if (style.display === 'none' || style.visibility === 'hidden') return false;
+                          if (typeof node.checkVisibility === 'function' && node.checkVisibility()) return true;
+                          const rect = node.getBoundingClientRect();
+                          return rect.width > 0 && rect.height > 0;
+                        });
+                      };
+                      const labelFor = (el) => {
+                        const labelledBy = el.getAttribute('aria-labelledby');
+                        if (labelledBy) {
+                          const text = labelledBy.split(/\\s+/).map((id) => {
+                            const node = document.getElementById(id);
+                            return node ? node.innerText : '';
+                          }).join(' ');
+                          if (clean(text) && !optionOnly(text)) return clean(text);
+                        }
+                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element');
+                        if (group) {
+                          const legend = group.querySelector('legend, [role="heading"], h3, h4, .fb-dash-form-element__label, label.fb-dash-form-element__label');
+                          if (legend && clean(legend.innerText) && !optionOnly(legend.innerText)) return clean(legend.innerText);
+                          const question = [...group.querySelectorAll('span, p, legend, label, h3, h4')]
+                            .map((node) => clean(node.innerText))
+                            .find((text) => text && !optionOnly(text) && text.length > 8);
+                          if (question) return question;
+                        }
+                        if (el.id) {
+                          const lab = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                          if (lab && clean(lab.innerText) && !optionOnly(lab.innerText)) return clean(lab.innerText);
+                        }
+                        const parent = el.closest('label');
+                        if (parent && clean(parent.innerText) && !optionOnly(parent.innerText)) return clean(parent.innerText);
+                        let node = (group || el).previousElementSibling;
+                        while (node) {
+                          const text = clean(node.innerText);
+                          if (text && text.length > 8 && !optionOnly(text) && !/^(back|next|review)$/i.test(text)) return text;
+                          node = node.previousElementSibling;
+                        }
+                        return clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '');
+                      };
+                      const isRequired = (el) => {
+                        if (el.required || el.getAttribute('aria-required') === 'true') return true;
+                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element');
+                        const hay = ((group && group.innerText) || labelFor(el) || '');
+                        return /\\*/.test(hay) || /this field is required/i.test(hay);
+                      };
+                      const blankValue = (value) => {
+                        const text = String(value || '').trim();
+                        return !text || /^select\\b/i.test(text);
+                      };
+                      for (const el of root.querySelectorAll('input, textarea, select')) {
+                        const typ = (el.getAttribute('type') || el.tagName.toLowerCase()).toLowerCase();
+                        if (['hidden', 'submit', 'button', 'file', 'password'].includes(typ)) continue;
+                        if (!visibleEnough(el)) continue;
+                        if (el.closest('header, nav, footer, [role="banner"]')) continue;
+                        if (typ === 'radio') {
+                          const name = el.getAttribute('name') || labelFor(el);
+                          if (seenRadio.has(name)) continue;
+                          seenRadio.add(name);
+                          const radios = el.name
+                            ? [...root.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)]
+                            : [el];
+                          const options = radios.map(item => {
+                            const lab = item.closest('label');
+                            return clean(lab ? lab.innerText : item.value || '');
+                          }).filter(Boolean);
+                          const checked = radios.find(item => item.checked || item.getAttribute('aria-checked') === 'true');
+                          fields.push({
+                            kind: 'radio',
+                            name,
+                            label: labelFor(el),
+                            value: checked ? clean(((checked.closest('label') || {}).innerText || checked.value || '')) : '',
+                            options,
+                            required: radios.some(isRequired),
+                          });
+                          continue;
+                        }
+                        if (typ === 'checkbox') {
+                          fields.push({
+                            kind: 'checkbox',
+                            name: el.getAttribute('name') || '',
+                            label: labelFor(el),
+                            value: el.checked ? 'Yes' : '',
+                            options: ['Yes', 'No'],
+                            required: isRequired(el),
+                          });
+                          continue;
+                        }
+                        const tag = el.tagName.toLowerCase();
+                        const options = tag === 'select' ? [...el.options].map(opt => (opt.label || opt.text || opt.value || '').trim()).filter(Boolean) : [];
+                        const value = tag === 'select'
+                          ? ((el.selectedOptions[0] && (el.selectedOptions[0].label || el.selectedOptions[0].text)) || el.value || '')
+                          : (el.value || '');
+                        fields.push({
+                          kind: tag === 'select' ? 'select' : (tag === 'textarea' ? 'textarea' : 'text'),
+                          name: el.getAttribute('name') || '',
+                          label: labelFor(el),
+                          value: blankValue(value) ? '' : String(value || '').trim(),
+                          options,
+                          required: isRequired(el),
+                        });
+                      }
+                      return fields;
+                    }"""
+                )
+                or []
+            )
+        except Exception:
+            return []
+
+    def _radio_accepted(self, radio: Any) -> bool:
+        try:
+            return bool(
+                radio.evaluate("e => !!(e.checked || e.getAttribute('aria-checked') === 'true')")
+            )
+        except Exception:
+            return False
+
+    def _fill_easy_apply_field(self, page: Page, field: dict[str, Any], value: str) -> bool:
+        if not value:
+            return False
+        root = self._easy_apply_scope(page)
+        label = str(field.get("label") or "")
+        kind = str(field.get("kind") or "text")
+        name = str(field.get("name") or "")
+        try:
+            if kind == "radio":
+                option = choose_option(value, list(field.get("options") or [])) or value
+                radios = root.locator(f"input[type='radio'][name='{name}']") if name else root.locator("input[type='radio']")
+                for i in range(radios.count()):
+                    radio = radios.nth(i)
+                    radio_label = ""
+                    try:
+                        radio_label = radio.evaluate(
+                            "e => ((e.closest('label') && e.closest('label').innerText) || e.value || '')"
+                        )
+                    except Exception:
+                        radio_label = radio.get_attribute("value") or ""
+                    if option.lower() not in str(radio_label).lower() and str(radio_label).lower() not in option.lower():
+                        continue
+                    clicked = False
+                    try:
+                        host = radio.locator("xpath=ancestor::label[1]")
+                        if host.count() and host.first.is_visible():
+                            host.first.click(timeout=3000)
+                            clicked = True
+                    except Exception:
+                        clicked = False
+                    if not clicked:
+                        try:
+                            radio.click(timeout=3000, force=True)
+                        except Exception:
+                            pass
+                    page.wait_for_timeout(200)
+                    if not self._radio_accepted(radio):
+                        try:
+                            option_text = root.get_by_text(re.compile(rf"^\s*{re.escape(option)}\s*$", re.I))
+                            if option_text.count():
+                                option_text.first.click(timeout=3000)
+                                page.wait_for_timeout(200)
+                        except Exception:
+                            pass
+                    self._capture_live(page)
+                    self._pace()
+                    return self._radio_accepted(radio)
+                return False
+            if kind == "checkbox":
+                box = root.locator(f"input[type='checkbox'][name='{name}']").first if name else root.locator("input[type='checkbox']").first
+                if value.strip().lower() in {"yes", "true", "y", "1"}:
+                    box.check()
+                self._capture_live(page)
+                self._pace()
+                return bool(box.is_checked()) if value.strip().lower() in {"yes", "true", "y", "1"} else True
+            target = None
+            loc = root.locator("input, textarea, select")
+            for i in range(loc.count()):
+                el = loc.nth(i)
+                try:
+                    current_label = self._question_label(el)
+                except Exception:
+                    continue
+                try:
+                    if not el.is_visible():
+                        continue
+                except Exception:
+                    continue
+                if current_label == label or (name and (el.get_attribute("name") or "") == name):
+                    target = el
+                    break
+            if target is None:
+                return False
+            tag = target.evaluate("e => e.tagName.toLowerCase()")
+            if tag == "select":
+                option = choose_option(value, list(field.get("options") or [])) or value
+                try:
+                    target.select_option(label=option)
+                except Exception:
+                    try:
+                        target.select_option(value=option)
+                    except Exception:
+                        pass
+            else:
+                self._write_value(target, value)
+            self._capture_live(page)
+            self._pace()
+            current = ""
+            try:
+                current = target.input_value()
+            except Exception:
+                current = ""
+            return bool(str(current or "").strip())
+        except Exception:
+            return False
+
+    def _resume_text(self) -> str:
+        try:
+            return parse_resume(self._resume_path).full_text[:5000]
+        except Exception:
+            return ""
+
+    def _ask_model_for_answers(self, questions: list[dict[str, Any]]) -> dict[str, str]:
+        if not questions:
+            return {}
+        cfg = load_config()
+        provider = str(cfg.get("ai_provider") or "paste")
+        if provider == "paste":
+            return {}
+        profile = load_profile()
+        payload = {
+            "task": "answer_application_questions",
+            "questions": [
+                {
+                    "question": item.get("label") or item.get("question") or "",
+                    "kind": item.get("kind") or "text",
+                    "options": item.get("options") or [],
+                }
+                for item in questions
+            ],
+            "profile": {
+                key: profile.get(key)
+                for key in (
+                    "full_name",
+                    "email",
+                    "phone",
+                    "linkedin_url",
+                    "location",
+                    "work_authorization",
+                    "requires_sponsorship",
+                    "salary_expectation",
+                    "willing_to_relocate",
+                    "relocation_preferences",
+                    "years_of_experience",
+                    "notice_period",
+                    "website",
+                )
+            },
+            "resume": self._resume_text(),
+            "jd": clean_jd_text(self._jd),
+            "saved_answers": load_answers(),
+        }
+        prompt = APPLY_QUESTIONS_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
+        try:
+            raw = AIAdapter(provider).complete(prompt)
+            data = extract_json_object(raw)
+        except (PasteRequired, AIError, ValueError, Exception):
+            return {}
+        answered: dict[str, str] = {}
+        for item in data.get("answers") or []:
+            if not isinstance(item, dict) or item.get("unknown"):
+                continue
+            question = str(item.get("question") or "").strip()
+            answer = str(item.get("answer") or "").strip()
+            if question and answer:
+                answered[question] = answer
+        return answered
+
+    def _pause_for_questions(self, page: Page, pending: list[str]) -> None:
+        self._resume_event.clear()
+        self._set(
+            status="questions",
+            message="Answer these application questions. The app will remember them for later applications.",
+            questions=pending,
+            wall=None,
+        )
+        log_apply_event(self.state.job_id, "questions", "; ".join(pending))
+        while not self._resume_event.is_set() and not self._stop_event.is_set():
+            self._drain_user_actions(page)
+            self._capture_live(page)
+            self._resume_event.wait(0.4)
+        if self._stop_event.is_set():
+            return
+        self._set(status="filling", message="Filling your saved answers", questions=[])
+
+    def _easy_apply_field_answered(self, field: dict[str, Any]) -> bool:
+        current = str(field.get("value") or "").strip()
+        return bool(current) and not current.lower().startswith("select ")
+
+    def _known_easy_apply_answer(self, field: dict[str, Any], profile: dict[str, Any]) -> str:
+        label = str(field.get("label") or "").strip()
+        known = (
+            self._known_answer(label, profile)
+            or profile_value_for_field(label, profile)
+            or self._profile_answer(label, profile)
+        )
+        if known and field.get("options"):
+            known = choose_option(known, list(field.get("options") or []))
+        return known
+
+    def _unanswered_easy_apply_fields(self, page: Page) -> list[dict[str, Any]]:
+        pending: list[dict[str, Any]] = []
+        for field in self._read_easy_apply_fields(page):
+            label = str(field.get("label") or "").strip()
+            if not label:
+                continue
+            if self._easy_apply_field_answered(field):
+                continue
+            pending.append(field)
+        return pending
+
+    def _complete_easy_apply_step(self, page: Page) -> None:
+        profile = load_profile()
+        self._set(status="filling", message="Reading this Easy Apply step")
+        self._capture_live(page)
+        self._upload_resume(page, self._resume_path)
+        pending_fields = self._unanswered_easy_apply_fields(page)
+        while not self._stop_event.is_set():
+            still_pending: list[dict[str, Any]] = []
+            for field in pending_fields:
+                known = self._known_easy_apply_answer(field, profile)
+                if known and self._fill_easy_apply_field(page, field, known):
+                    continue
+                still_pending.append(field)
+            pending_fields = still_pending or self._unanswered_easy_apply_fields(page)
+            if not pending_fields:
+                break
+            labels = [str(field.get("label") or "question") for field in pending_fields]
+            self._pause_for_questions(page, labels)
+            if self._stop_event.is_set():
+                return
+            current_fields = {
+                normalize_question(str(field.get("label") or "")): field
+                for field in self._read_easy_apply_fields(page)
+            }
+            refreshed: list[dict[str, Any]] = []
+            for field in pending_fields:
+                label = str(field.get("label") or "").strip()
+                refreshed.append(current_fields.get(normalize_question(label), field))
+            pending_fields = refreshed
+        self._set(questions=[])
+
+    def _advance_easy_apply(self, page: Page) -> bool:
+        if self._easy_apply_review_ready(page):
+            return False
+        btn = self._easy_apply_button(page, ("continue to next step", "review your application", "next", "review"))
+        if btn is None:
+            return False
+        before = self._easy_apply_text(page)
+        try:
+            btn.click(timeout=5000)
+        except Exception:
+            try:
+                btn.click(timeout=3000, force=True)
+            except Exception:
+                return False
+        self._pace()
+        page.wait_for_timeout(700)
+        self._capture_live(page)
+        after = self._easy_apply_text(page)
+        if "this field is required" in after.lower():
+            return False
+        return after != before or self._easy_apply_review_ready(page)
+
+    def _run_easy_apply(self, page: Page) -> None:
+        for _ in range(12):
+            if self._stop_event.is_set():
+                return
+            self._wait_if_wall(page)
+            if self._stop_event.is_set():
+                return
+            if self._easy_apply_review_ready(page):
+                return
+            self._complete_easy_apply_step(page)
+            if self._stop_event.is_set():
+                return
+            if self._easy_apply_review_ready(page):
+                return
+            advanced = self._advance_easy_apply(page)
+            if self._easy_apply_review_ready(page):
+                return
+            if not advanced:
+                # Stay on the current step if Next did not move forward.
+                # Unanswered or unaccepted required questions pause instead of erroring.
+                self._complete_easy_apply_step(page)
+                if self._stop_event.is_set():
+                    return
+                if self._unanswered_easy_apply_fields(page):
+                    continue
+                if not self._advance_easy_apply(page) and not self._easy_apply_review_ready(page):
+                    raise RuntimeError("Easy Apply did not advance after this step was filled.")
+        raise RuntimeError("Easy Apply had more steps than expected.")
+
     def _screening_fields(self, page: Page) -> list[Any]:
         fields: list[Any] = []
         for selector in ("textarea", "input"):
@@ -1078,8 +1597,10 @@ class ApplyEngine:
 
     def _answer_questions(self, page: Page) -> None:
         profile = load_profile()
+        asked_model = False
         while True:
             pending: list[str] = []
+            pending_fields: list[dict[str, Any]] = []
             for el in self._screening_fields(page):
                 try:
                     current = el.input_value()
@@ -1093,26 +1614,40 @@ class ApplyEngine:
                         self._pace()
                     elif label and label not in pending:
                         pending.append(label)
+                        pending_fields.append({"label": label, "kind": "text", "options": []})
                 except Exception:
                     continue
+            if pending_fields and not asked_model:
+                asked_model = True
+                self._set(status="filling", message="Asking the configured model about this application step")
+                modeled = self._ask_model_for_answers(pending_fields)
+                still_pending: list[str] = []
+                for label in pending:
+                    answer = modeled.get(label) or ""
+                    if not answer:
+                        for question, value in modeled.items():
+                            if normalize_question(question) == normalize_question(label):
+                                answer = value
+                                break
+                    if not answer:
+                        still_pending.append(label)
+                        continue
+                    for el in self._screening_fields(page):
+                        try:
+                            if self._question_label(el) == label and not el.input_value().strip():
+                                self._write_value(el, answer)
+                                self._capture_live(page)
+                                self._pace()
+                                break
+                        except Exception:
+                            continue
+                pending = still_pending
             if not pending:
                 self._set(questions=[])
                 return
-            self._resume_event.clear()
-            self._set(
-                status="questions",
-                message="Answer these application questions. The app will remember them for later applications.",
-                questions=pending,
-                wall=None,
-            )
-            log_apply_event(self.state.job_id, "questions", "; ".join(pending))
-            while not self._resume_event.is_set() and not self._stop_event.is_set():
-                self._drain_user_actions(page)
-                self._capture_live(page)
-                self._resume_event.wait(0.4)
+            self._pause_for_questions(page, pending)
             if self._stop_event.is_set():
                 return
-            self._set(status="filling", message="Filling your saved answers", questions=[])
 
     def _profile_answer(self, question: str, profile: dict[str, Any]) -> str:
         q = (question or "").lower()
@@ -1126,12 +1661,24 @@ class ApplyEngine:
             return str(profile.get("salary_expectation") or "")
         if "notice" in q:
             return str(profile.get("notice_period") or "")
-        if "years" in q and "experience" in q:
+        if re.search(r"how many years of (total |overall )?(work |professional )?experience\b", q) or q.strip(" ?") in {
+            "years of experience",
+            "total years of experience",
+        }:
             return str(profile.get("years_of_experience") or "")
         return ""
 
     def _form_fields(self, page: Page) -> list[dict[str, str]]:
         fields: list[dict[str, str]] = []
+        if self._easy_apply_open(page):
+            for field in self._read_easy_apply_fields(page):
+                fields.append(
+                    {
+                        "label": str(field.get("label") or "field"),
+                        "value": str(field.get("value") or ""),
+                    }
+                )
+            return fields
         loc = page.locator("input, textarea, select")
         for i in range(loc.count()):
             el = loc.nth(i)
@@ -1193,8 +1740,11 @@ class ApplyEngine:
         shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_review.png"
         shot.parent.mkdir(parents=True, exist_ok=True)
         try:
+            root = self._easy_apply_root(page)
             form = page.locator("form").first
-            if form.count():
+            if root is not None:
+                root.screenshot(path=str(shot))
+            elif form.count():
                 form.screenshot(path=str(shot))
             else:
                 page.screenshot(path=str(shot), full_page=True)
@@ -1238,6 +1788,15 @@ class ApplyEngine:
         self._set(status="filling", message="Applying the approved review", review={})
 
     def _submit(self, page: Page) -> None:
+        if self._still_on_linkedin_job(page):
+            raise RuntimeError("Refusing to submit from the LinkedIn job page")
+        if self._easy_apply_open(page):
+            btn = self._easy_apply_button(page, ("submit application",))
+            if btn is None:
+                raise RuntimeError("Could not find the Easy Apply Submit application button")
+            btn.click()
+            self._pace()
+            return
         candidates = [
             "button[type='submit']",
             "input[type='submit']",
@@ -1245,8 +1804,6 @@ class ApplyEngine:
             "button:has-text('Apply')",
             "button:has-text('Send application')",
         ]
-        if self._still_on_linkedin_job(page):
-            raise RuntimeError("Refusing to submit from the LinkedIn job page")
         for sel in candidates:
             loc = page.locator(sel)
             if loc.count():
@@ -1317,13 +1874,17 @@ class ApplyEngine:
                 and not self._easy_apply_open(page)
             ):
                 raise RuntimeError("The application form did not open.")
-            self._set(status="filling", message="Filling profile fields in the visible browser")
-            self._fill_profile(page)
-            self._capture_live(page)
-            self._set(status="uploading", message="Uploading tailored resume")
-            self._upload_resume(page, self._resume_path)
-            self._set(status="filling", message="Checking application questions")
-            self._answer_questions(page)
+            if self._easy_apply_open(page):
+                self._set(status="filling", message="Reading the Easy Apply page")
+                self._run_easy_apply(page)
+            else:
+                self._set(status="filling", message="Filling profile fields in the visible browser")
+                self._fill_profile(page)
+                self._capture_live(page)
+                self._set(status="uploading", message="Uploading tailored resume")
+                self._upload_resume(page, self._resume_path)
+                self._set(status="filling", message="Checking application questions")
+                self._answer_questions(page)
             self._capture_live(page)
             self._wait_if_wall(page)
             if self._stop_event.is_set():
@@ -1381,7 +1942,7 @@ class ApplyEngine:
                         self._capture_live(self._page)
                     self._stop_event.wait(0.4)
                 self._cleanup()
-            elif self.state.status in {"error", "stopped"}:
+            elif self._stop_event.is_set() or self.state.status in {"error", "stopped"}:
                 self._cleanup()
 
 
