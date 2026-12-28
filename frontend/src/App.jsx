@@ -8,6 +8,36 @@ const VIEWS = [
   ["settings", "Settings"],
 ];
 
+const INITIAL_NAV = { view: "fetch", selectedId: null };
+
+function normalizeNav(nav) {
+  const view = VIEWS.some(([id]) => id === nav?.view) ? nav.view : "fetch";
+  const selectedId = nav?.selectedId ? String(nav.selectedId) : null;
+  return { view, selectedId };
+}
+
+function sameNav(left, right) {
+  const a = normalizeNav(left);
+  const b = normalizeNav(right);
+  return a.view === b.view && a.selectedId === b.selectedId;
+}
+
+function navToHash(nav) {
+  const { view, selectedId } = normalizeNav(nav);
+  if (selectedId) return `#/${view}/${encodeURIComponent(selectedId)}`;
+  return `#/${view}`;
+}
+
+function navFromLocation() {
+  const raw = String(window.location.hash || "").replace(/^#\/?/, "");
+  if (!raw) return { ...INITIAL_NAV };
+  const [viewPart, jobPart] = raw.split("/");
+  return normalizeNav({
+    view: viewPart,
+    selectedId: jobPart ? decodeURIComponent(jobPart) : null,
+  });
+}
+
 function currentSlotText(slots, slotId) {
   if (!slots || !slotId) return "";
   if (slotId === "summary") return slots.summary || "";
@@ -72,13 +102,19 @@ function ResumePreview({ preview, diff, showDiff }) {
 }
 
 export default function App() {
-  const [view, setView] = useState("fetch");
+  const startingNav = typeof window === "undefined" ? INITIAL_NAV : navFromLocation();
+  const [navHistory, setNavHistory] = useState({ entries: [startingNav], index: 0 });
+  const navRef = useRef(navHistory);
+  navRef.current = navHistory;
+  const view = navHistory.entries[navHistory.index]?.view || "fetch";
+  const selectedId = navHistory.entries[navHistory.index]?.selectedId || null;
+  const canGoBack = navHistory.index > 0;
+  const canGoForward = navHistory.index < navHistory.entries.length - 1;
   const [config, setConfig] = useState(null);
   const [profile, setProfile] = useState(null);
   const [providers, setProviders] = useState([]);
   const [resume, setResume] = useState({ loaded: false });
   const [jobs, setJobs] = useState([]);
-  const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
   const [showDiff, setShowDiff] = useState(false);
   const [pastePrompt, setPastePrompt] = useState("");
@@ -127,6 +163,60 @@ export default function App() {
     setJobs(jobList.jobs || []);
     setLinkedin(li);
   }
+
+  function navigateTo(nextView, nextSelectedId = selectedId) {
+    const next = normalizeNav({ view: nextView, selectedId: nextSelectedId || null });
+    const prev = navRef.current;
+    const current = prev.entries[prev.index];
+    setNotice("");
+    setError("");
+    if (sameNav(current, next)) return;
+    const entries = [...prev.entries.slice(0, prev.index + 1), next];
+    const updated = { entries, index: entries.length - 1 };
+    navRef.current = updated;
+    setNavHistory(updated);
+    window.history.pushState({ jssNav: true, index: updated.index }, "", navToHash(next));
+  }
+
+  function goBack() {
+    if (navRef.current.index <= 0) return;
+    window.history.back();
+  }
+
+  function goForward() {
+    if (navRef.current.index >= navRef.current.entries.length - 1) return;
+    window.history.forward();
+  }
+
+  useEffect(() => {
+    const start = navFromLocation();
+    const initial = { entries: [start], index: 0 };
+    navRef.current = initial;
+    setNavHistory(initial);
+    window.history.replaceState({ jssNav: true, index: 0 }, "", navToHash(start));
+
+    function onPopState(event) {
+      const parsed = navFromLocation();
+      const index = event.state?.jssNav ? event.state.index : null;
+      setNavHistory((prev) => {
+        let updated;
+        if (typeof index === "number" && prev.entries[index]) {
+          const entries = prev.entries.slice();
+          entries[index] = parsed;
+          updated = { entries, index };
+        } else {
+          updated = { entries: [parsed], index: 0 };
+        }
+        navRef.current = updated;
+        return updated;
+      });
+      setNotice("");
+      setError("");
+    }
+
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     refresh().catch((err) => setError(err.message));
@@ -256,11 +346,7 @@ export default function App() {
             <button
               key={id}
               className={view === id ? "active" : ""}
-              onClick={() => {
-                setView(id);
-                setNotice("");
-                setError("");
-              }}
+              onClick={() => navigateTo(id)}
             >
               {label}
             </button>
@@ -274,13 +360,23 @@ export default function App() {
       </aside>
       <main className="main">
         <div className="topbar">
-          <div>
-            <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
-            <div className="muted">
-              {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume."}
-              {view === "review" && "Approve a JD to tailor the resume, choose which suggested lines and extra points to keep or replace, then save the PDF locally."}
-              {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
-              {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
+          <div className="topbar-heading">
+            <div className="nav-history">
+              <button type="button" className="btn secondary" disabled={!canGoBack} onClick={goBack}>
+                Back
+              </button>
+              <button type="button" className="btn secondary" disabled={!canGoForward} onClick={goForward}>
+                Forward
+              </button>
+            </div>
+            <div>
+              <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
+              <div className="muted">
+                {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume. Click a job role to open it."}
+                {view === "review" && "Approve a JD to tailor the resume, choose which suggested lines and extra points to keep or replace, then save the PDF locally."}
+                {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
+                {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
+              </div>
             </div>
           </div>
           <label className="row topbar-upload" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -413,7 +509,15 @@ export default function App() {
               {visibleJobs.map((job) => (
                 <div className="job" key={job.job_id}>
                   <div>
-                    <strong>{job.role}</strong> · {job.company}
+                    <button
+                      type="button"
+                      className="job-role"
+                      onClick={() => navigateTo("review", job.job_id)}
+                    >
+                      {job.role}
+                    </button>
+                    {" · "}
+                    {job.company}
                     <div className="muted">
                       {job.location} · {job.status}
                       {job.url ? ` · ${job.job_id}` : ""}
@@ -430,18 +534,7 @@ export default function App() {
                     </div>
                     <div className="muted">{(job.fit_reasons || []).slice(0, 2).join(" · ")}</div>
                   </div>
-                  <div className="stack">
-                    <div className="score">{job.fit_score}</div>
-                    <button
-                      className="btn secondary"
-                      onClick={() => {
-                        setSelectedId(job.job_id);
-                        setView("review");
-                      }}
-                    >
-                      Open
-                    </button>
-                  </div>
+                  <div className="score">{job.fit_score}</div>
                 </div>
               ))}
             </div>
@@ -463,7 +556,7 @@ export default function App() {
             <div className="card row">
               <select
                 value={selectedId || ""}
-                onChange={(e) => setSelectedId(e.target.value)}
+                onChange={(e) => navigateTo("review", e.target.value || null)}
               >
                 <option value="">Select a job</option>
                 {jobs
@@ -480,7 +573,7 @@ export default function App() {
                 onClick={() =>
                   run("Skipping job", async () => {
                     await api.skip(selectedId);
-                    setSelectedId(null);
+                    navigateTo("review", null);
                     setDetail(null);
                   })
                 }

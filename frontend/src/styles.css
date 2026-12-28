@@ -63,6 +63,18 @@ button { cursor: pointer; }
   align-items: center;
   margin-bottom: 20px;
 }
+.topbar-heading {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  min-width: 0;
+}
+.nav-history {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+  padding-top: 4px;
+}
 
 h1, h2, h3 { font-family: "Iowan Old Style", "Palatino Linotype", serif; margin: 0 0 8px; }
 .muted { color: var(--muted); }
@@ -110,6 +122,19 @@ textarea { min-height: 110px; resize: vertical; }
   border-bottom: 1px solid var(--line);
 }
 .job:last-child { border-bottom: 0; }
+.job-role {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--navy);
+  font-weight: 700;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.job-role:hover, .job-role:focus-visible {
+  text-decoration: underline;
+}
 .score {
   min-width: 64px;
   text-align: center;
@@ -220,6 +245,7 @@ th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); v
   .nav button { width: auto; }
   .main { padding: 16px; min-width: 0; }
   .topbar { flex-direction: column; align-items: stretch; }
+  .topbar-heading { flex-direction: column; }
   .review, .grid-2 { grid-template-columns: 1fr; }
   .pane { max-height: none; max-width: 100%; }
   .job { grid-template-columns: 1fr; }
