@@ -10,6 +10,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from .paths import ROOT, config_path, ensure_data_dirs, profile_path
+from .profile_contact import is_sample_contact_value
 
 load_dotenv(ROOT / ".env")
 
@@ -115,20 +116,38 @@ def save_config(update: dict[str, Any]) -> dict[str, Any]:
     return current
 
 
+def _live_profile_path() -> Path:
+    return (ROOT / "profile.json").resolve()
+
+
+def _writing_live_profile() -> bool:
+    try:
+        return profile_path().resolve() == _live_profile_path()
+    except OSError:
+        return False
+
+
 def load_profile() -> dict[str, Any]:
     path = profile_path()
     if not path.exists():
-        example = ROOT / "profile.example.json"
-        if example.exists():
-            shutil.copy(example, path)
-        else:
-            _write_json(path, DEFAULT_PROFILE)
+        _write_json(path, DEFAULT_PROFILE)
     return _read_json(path, DEFAULT_PROFILE)
 
 
 def save_profile(update: dict[str, Any]) -> dict[str, Any]:
+    if os.environ.get("PYTEST_CURRENT_TEST") and _writing_live_profile():
+        raise RuntimeError("Tests must not write the live profile.json")
     current = load_profile()
-    current.update(update)
+    incoming = dict(update or {})
+    if _writing_live_profile():
+        for field in ("full_name", "email", "phone", "linkedin_url"):
+            if field not in incoming:
+                continue
+            if is_sample_contact_value(field, incoming.get(field)) and not is_sample_contact_value(
+                field, current.get(field)
+            ):
+                incoming.pop(field)
+    current.update(incoming)
     _write_json(profile_path(), current)
     return current
 

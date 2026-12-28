@@ -24,7 +24,7 @@ python -m pip install -q --upgrade pip
 python -m pip install -q -r requirements.txt
 python -m playwright install chromium
 
-if not exist profile.json copy profile.example.json profile.json
+if not exist profile.json python -c "from backend.settings_store import load_profile; load_profile()"
 if not exist config.json copy config.example.json config.json
 if not exist .env if exist .env.example copy .env.example .env
 

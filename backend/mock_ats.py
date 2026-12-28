@@ -176,7 +176,7 @@ EASY_APPLY_JOB_HTML = """
       <label>Email address
         <select id="email" name="email">
           <option value="">Select an email</option>
-          <option>alex.example@email.com</option>
+          <option>casey.applicant@apply.test</option>
         </select>
       </label>
       <label>Phone country code

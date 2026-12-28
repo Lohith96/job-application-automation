@@ -80,7 +80,7 @@ python -m backend
 
 ## First-run setup
 
-1. Copy `profile.example.json` to `profile.json` and fill contact info, work authorization, salary expectations, and relocation preferences. `start.sh` / `start.bat` do this automatically if `profile.json` is missing.
+1. Fill contact info, work authorization, salary expectations, and relocation preferences in Settings. `profile.example.json` is only a sample. `start.sh` / `start.bat` create an empty `profile.json` if it is missing, and Apply does not fill the sample contact values.
 2. Optionally copy `.env.example` to `.env` and add API keys.
 3. Open the UI and upload your existing 1-page `.docx` resume. Do not commit a personal resume; `*.docx` is gitignored except `fixtures/sample_resume.docx`.
 

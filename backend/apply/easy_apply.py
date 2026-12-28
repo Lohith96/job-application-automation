@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..profile_contact import national_phone, usable_apply_profile
+
 EASY_APPLY_ROOT_SELECTORS = (
     ".jobs-easy-apply-modal",
     ".jobs-easy-apply-modal__content",
@@ -31,13 +33,6 @@ def is_linkedin_easy_apply_url(url: str) -> bool:
     return bool(re.search(r"linkedin\.com/jobs/view/\d+/apply\b", url or "", re.I))
 
 
-def national_phone(phone: str) -> str:
-    digits = re.sub(r"\D", "", phone or "")
-    if digits.startswith("1") and len(digits) == 11:
-        return digits[1:]
-    return digits
-
-
 def country_code_label(phone: str, location: str = "") -> str:
     digits = re.sub(r"\D", "", phone or "")
     blob = f"{phone} {location}".lower()
@@ -48,6 +43,7 @@ def country_code_label(phone: str, location: str = "") -> str:
 
 def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
     hay = (label or "").lower()
+    profile = usable_apply_profile(profile)
     if "country" in hay and "code" in hay:
         return country_code_label(str(profile.get("phone") or ""), str(profile.get("location") or ""))
     if any(token in hay for token in ("mobile", "phone number", "phone", "tel")):

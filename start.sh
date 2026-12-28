@@ -40,7 +40,10 @@ python -m pip install -q -r requirements.txt
 python -m playwright install chromium
 
 if [[ ! -f profile.json ]]; then
-  cp profile.example.json profile.json
+  python - <<'PY'
+from backend.settings_store import load_profile
+load_profile()
+PY
 fi
 if [[ ! -f config.json ]]; then
   cp config.example.json config.json
