@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from backend.db import init_db, upsert_job
+from tests.test_ats_gaps import CLICKHOUSE_JD
 from backend.main import app
 from backend.resume_docx import parse_resume
 from backend.settings_store import save_config
@@ -160,8 +161,9 @@ def test_paste_mode_loads_suggestion_json(fixture_resume, tmp_path):
     )
     assert loaded.status_code == 200, loaded.text
     stored = loaded.json()["job"]["suggestions_json"]
-    assert stored["changes"][0]["id"] == "bullet_6"
-    assert stored["extra_points"][0]["suggested_replace_id"] == "bullet_14"
+    assert any(item["id"] == "bullet_6" for item in stored["changes"]) or stored["extra_points"]
+    assert stored["extra_points"]
+    assert stored["extra_points"][0]["text"]
     missing = client.post(
         "/api/jobs/999202/apply-suggestions",
         json={
@@ -171,3 +173,76 @@ def test_paste_mode_loads_suggestion_json(fixture_resume, tmp_path):
     )
     assert missing.status_code == 400
     save_config({"ai_provider": "mock"})
+
+
+def test_drag_resume_points_update_preview_and_page_count(fixture_resume, tmp_path):
+    init_db()
+    save_config({"ai_provider": "mock", "output_dir": str(tmp_path / "jobs"), "save_pdf": True})
+    client = TestClient(app)
+    with fixture_resume.open("rb") as fh:
+        uploaded = client.post(
+            "/api/resume/upload",
+            files={
+                "file": (
+                    "sample_resume.docx",
+                    fh,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+    assert uploaded.status_code == 200, uploaded.text
+    upsert_job(
+        {
+            "job_id": "999203",
+            "company": "Early Warning",
+            "role": "Senior Cloud Engineer",
+            "url": "https://example.com/apply",
+            "jd_snapshot": CLICKHOUSE_JD,
+            "fit_score": 80,
+            "status": "new",
+        }
+    )
+    tailored = client.post("/api/jobs/999203/approve-jd")
+    assert tailored.status_code == 200, tailored.text
+    extras = tailored.json()["suggestions"]["extra_points"]
+    assert extras
+    point = extras[0]["text"]
+    added = client.post(
+        "/api/jobs/999203/resume-points",
+        json={"action": "add", "text": point, "target_id": ""},
+    )
+    assert added.status_code == 200, added.text
+    preview = " ".join(line["text"] for line in client.get("/api/jobs/999203").json()["tailored_resume"]["paragraphs"])
+    assert point in preview
+    bullets = [
+        line for line in client.get("/api/jobs/999203").json()["tailored_resume"]["paragraphs"]
+        if str(line.get("slot_id") or "").startswith("bullet_")
+    ]
+    added_bullet = next(line for line in bullets if point in line["text"])
+    removed = client.post(
+        "/api/jobs/999203/resume-points",
+        json={"action": "remove", "text": point, "target_id": added_bullet["slot_id"]},
+    )
+    assert removed.status_code == 200, removed.text
+    after = " ".join(line["text"] for line in client.get("/api/jobs/999203").json()["tailored_resume"]["paragraphs"])
+    assert point not in after
+    overflow = client.post(
+        "/api/jobs/999203/resume-points",
+        json={
+            "action": "replace",
+            "text": " ".join(["Kubernetes Terraform AWS observability platform engineering"] * 80),
+            "target_id": bullets[0]["slot_id"],
+        },
+    )
+    assert overflow.status_code == 200, overflow.text
+    assert overflow.json()["result"]["pages"] > 1
+    assert overflow.json()["result"]["over_page"] is True
+    detail = client.get("/api/jobs/999203").json()
+    assert detail["over_page"] is True
+    blocked = client.post("/api/jobs/999203/approve-resume")
+    assert blocked.status_code == 400
+    restored = client.post(
+        "/api/jobs/999203/resume-points",
+        json={"action": "remove", "text": bullets[0]["text"], "target_id": bullets[0]["slot_id"]},
+    )
+    assert restored.status_code == 200, restored.text

@@ -80,6 +80,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  resumePoints: (id, payload) =>
+    request(`/api/jobs/${id}/resume-points`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   approveResume: (id) => request(`/api/jobs/${id}/approve-resume`, { method: "POST" }),
   apply: (id, payload = {}) =>
     request(`/api/jobs/${id}/apply`, {

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from backend.ats_gaps import analyze_ats_gaps, build_jd_suggestions, refine_suggestions
+from backend.ats_gaps import analyze_ats_gaps, build_jd_suggestions, near_duplicate, refine_suggestions
 from backend.resume_docx import parse_resume
 
 
@@ -75,3 +75,43 @@ def test_refine_drops_resume_paraphrases_and_copied_bullets(fixture_resume):
     ).lower()
     assert "node.js" not in blob
     assert refined["changes"] or refined["extra_points"]
+    extra_ids = [item["id"] for item in refined["extra_points"]]
+    extra_texts = [item["text"] for item in refined["extra_points"]]
+    assert len(extra_ids) == len(set(extra_ids))
+    assert len(extra_texts) == len(set(extra_texts))
+    for index, text in enumerate(extra_texts):
+        assert all(not near_duplicate(text, other) for other in extra_texts[index + 1 :])
+        assert all(not near_duplicate(text, bullet["text"]) for bullet in slots["bullets"])
+
+
+def test_refine_drops_duplicate_ids_and_repeated_monitoring_points(fixture_resume):
+    parsed = parse_resume(fixture_resume)
+    slots = parsed.payload_slots()
+    refined = refine_suggestions(
+        {
+            "changes": [],
+            "extra_points": [
+                {
+                    "id": "extra_1",
+                    "text": "Instrumented cloud monitoring, alerting, and observability with Prometheus, Grafana, and Alertmanager.",
+                    "reason": "Monitoring.",
+                    "suggested_replace_id": slots["bullets"][-1]["id"],
+                },
+                {
+                    "id": "extra_1",
+                    "text": "Instrumented cloud monitoring, alerting, and observability with Prometheus, Grafana, CloudWatch, Splunk.",
+                    "reason": "Same monitoring point.",
+                    "suggested_replace_id": slots["bullets"][-1]["id"],
+                },
+            ],
+        },
+        slots,
+        CLICKHOUSE_JD,
+        original=slots,
+        allowed_ids={slot.id for slot in parsed.slots},
+    )
+    texts = [item["text"] for item in refined["extra_points"]]
+    ids = [item["id"] for item in refined["extra_points"]]
+    assert len(ids) == len(set(ids))
+    monitoring = [text for text in texts if "monitoring" in text.lower() and "observability" in text.lower()]
+    assert len(monitoring) <= 1

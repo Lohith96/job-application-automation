@@ -38,7 +38,7 @@ from .filenames import resume_filename
 from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited, jd_is_complete, stub_jd
 from .linkedin_signed import SESSION, LinkedInLoginRequired
 from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
-from .pdf_pages import PdfRenderError, convert_docx_to_pdf, render_pdf_preview
+from .pdf_pages import PdfRenderError, convert_docx_to_pdf, count_pdf_pages, render_pdf_preview
 from .resume_docx import compare_formatting, parse_resume
 from .scoring import evaluate_job
 from .settings_store import (
@@ -50,7 +50,7 @@ from .settings_store import (
     save_env_keys,
     save_profile,
 )
-from .suggestions import apply_suggestion_choices, generate_suggestions, suggestion_prompt
+from .suggestions import apply_resume_point, apply_suggestion_choices, generate_suggestions, suggestion_prompt
 from .tailor import TailorError, preview_payload, tailor_resume
 
 ensure_data_dirs()
@@ -116,10 +116,19 @@ class ApplySuggestionsRequest(BaseModel):
     extras: list[SuggestionChoice] = Field(default_factory=list)
 
 
+class ResumePointRequest(BaseModel):
+    action: str
+    text: str = ""
+    target_id: str = ""
+
+
 def _refresh_suggestions(job_id: str, slots: dict[str, Any], jd_text: str) -> dict[str, Any]:
     resume_path = current_resume_path()
     parsed = parse_resume(resume_path)
     allowed = {slot.id for slot in parsed.slots}
+    tailored_path = DATA_DIR / "tailored" / f"{job_id}.docx"
+    if tailored_path.exists():
+        allowed |= {slot.id for slot in parse_resume(tailored_path).slots}
     adapter = get_adapter()
     try:
         suggestions = generate_suggestions(
@@ -528,14 +537,21 @@ def job_detail(job_id: str) -> dict[str, Any]:
         base = None
     tailored_path = DATA_DIR / "tailored" / f"{job_id}.docx"
     pdf_path = DATA_DIR / "pdfs" / f"{job_id}.pdf"
+    pages = None
     if tailored_path.exists():
         tailored = preview_payload(tailored_path)
+        if pdf_path.exists():
+            pages = count_pdf_pages(pdf_path)
+            tailored["pages"] = pages
+            tailored["over_page"] = pages > 1
     return {
         "job": job,
         "base_resume": base,
         "tailored_resume": tailored,
         "has_pdf": pdf_path.exists() or tailored_path.exists(),
         "pdf_url": f"/api/jobs/{job_id}/pdf",
+        "pages": pages,
+        "over_page": bool(pages and pages > 1),
     }
 
 
@@ -713,6 +729,7 @@ def paste_suggestions(job_id: str, body: PasteRequest) -> dict[str, Any]:
     except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(400, "Paste the suggestions JSON reply, starting with {\"changes\":.") from exc
     allowed = {slot.id for slot in parse_resume(current_resume_path()).slots}
+    allowed |= {slot.id for slot in parse_resume(tailored).slots}
     suggestions = generate_suggestions(
         slots=job.get("tailored_slots") or {},
         jd_text=job["jd_snapshot"],
@@ -757,12 +774,46 @@ def apply_suggestions(job_id: str, body: ApplySuggestionsRequest) -> dict[str, A
     return {"job": job, "result": _public_tailor(result)}
 
 
+@app.post("/api/jobs/{job_id}/resume-points")
+def edit_resume_points(job_id: str, body: ResumePointRequest) -> dict[str, Any]:
+    job = require_job(job_id)
+    try:
+        result = apply_resume_point(
+            base_docx=current_resume_path(),
+            job_id=job_id,
+            action=body.action,
+            text=body.text,
+            target_id=body.target_id,
+            jd_text=job.get("jd_snapshot") or "",
+        )
+    except TailorError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    job = update_job(
+        job_id,
+        status="tailored",
+        tailored_slots=result["slots"],
+        diff_json=result["diff"],
+    )
+    return {"job": job, "result": _public_tailor(result)}
+
+
 @app.post("/api/jobs/{job_id}/approve-resume")
 def approve_resume(job_id: str) -> dict[str, Any]:
     job = require_job(job_id)
     tailored = DATA_DIR / "tailored" / f"{job_id}.docx"
     if not tailored.exists():
         raise HTTPException(400, "Tailor the resume before approving it")
+    pdf_path = DATA_DIR / "pdfs" / f"{job_id}.pdf"
+    if not pdf_path.exists():
+        convert_docx_to_pdf(tailored, pdf_path)
+    pages = count_pdf_pages(pdf_path)
+    if pages != 1:
+        raise HTTPException(
+            400,
+            f"This resume is {pages} pages. Drag points off the resume until the preview fits on one page.",
+        )
     cfg = load_config()
     filename = resume_filename(
         str(cfg.get("resume_filename_prefix") or "Lohith_resume"),
@@ -970,6 +1021,7 @@ def _public_tailor(result: dict[str, Any]) -> dict[str, Any]:
         "preview": result["preview"],
         "diff": result["diff"],
         "history": result["history"],
+        "over_page": bool(result.get("over_page") or (result.get("pages") or 1) > 1),
     }
 
 

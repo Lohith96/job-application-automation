@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import uuid
 import zipfile
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -265,6 +266,21 @@ def _replace_runs_text(
                 node.text = None
 
 
+def _write_document_xml(source_docx: Path, dest_docx: Path, new_xml: bytes, zin: zipfile.ZipFile) -> None:
+    dest_docx.parent.mkdir(parents=True, exist_ok=True)
+    target = dest_docx
+    tmp_path = None
+    if source_docx.resolve() == dest_docx.resolve():
+        tmp_path = dest_docx.with_name(f"{dest_docx.stem}.{uuid.uuid4().hex}.tmp.docx")
+        target = tmp_path
+    with zipfile.ZipFile(target, "w") as zout:
+        for item in zin.infolist():
+            data = new_xml if item.filename == "word/document.xml" else zin.read(item.filename)
+            zout.writestr(item, data)
+    if tmp_path is not None:
+        tmp_path.replace(dest_docx)
+
+
 def apply_slot_replacements(
     source_docx: Path | str,
     dest_docx: Path | str,
@@ -323,12 +339,68 @@ def apply_slot_replacements(
             encoding="UTF-8",
             standalone=True,
         )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(dest, "w") as zout:
-            for item in zin.infolist():
-                data = new_xml if item.filename == "word/document.xml" else zin.read(item.filename)
-                zout.writestr(item, data)
+        _write_document_xml(src, dest, new_xml, zin)
 
+    return parse_resume(dest)
+
+
+def _load_body(docx_path: Path) -> tuple[zipfile.ZipFile, etree._Element, etree._Element, list[etree._Element]]:
+    zin = zipfile.ZipFile(docx_path)
+    xml = zin.read("word/document.xml")
+    parser = etree.XMLParser(remove_blank_text=False)
+    root = etree.fromstring(xml, parser)
+    body = root.find("w:body", NSMAP)
+    if body is None:
+        zin.close()
+        raise ValueError("Resume is missing word/document.xml body")
+    paragraphs = body.findall("w:p", NSMAP)
+    return zin, root, body, paragraphs
+
+
+def insert_bullet(
+    source_docx: Path | str,
+    dest_docx: Path | str,
+    text: str,
+    *,
+    after_slot_id: str = "",
+) -> ParsedResume:
+    src = Path(source_docx)
+    dest = Path(dest_docx)
+    parsed = parse_resume(src)
+    bullets = [slot for slot in parsed.slots if slot.kind == "bullet"]
+    if not bullets:
+        raise ValueError("Resume has no bullet paragraph to copy formatting from")
+    template = next((slot for slot in bullets if slot.id == after_slot_id), bullets[-1])
+    zin, root, body, paragraphs = _load_body(src)
+    try:
+        clone = deepcopy(paragraphs[template.para_index])
+        _replace_runs_text(clone, text.strip(), prefix_run_count=0)
+        paragraphs[template.para_index].addnext(clone)
+        new_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        _write_document_xml(src, dest, new_xml, zin)
+    finally:
+        zin.close()
+    return parse_resume(dest)
+
+
+def remove_bullet(
+    source_docx: Path | str,
+    dest_docx: Path | str,
+    slot_id: str,
+) -> ParsedResume:
+    src = Path(source_docx)
+    dest = Path(dest_docx)
+    parsed = parse_resume(src)
+    slot = parsed.slot_map().get(slot_id)
+    if slot is None or slot.kind != "bullet":
+        raise ValueError(f"Unknown resume bullet {slot_id}")
+    zin, root, body, paragraphs = _load_body(src)
+    try:
+        body.remove(paragraphs[slot.para_index])
+        new_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        _write_document_xml(src, dest, new_xml, zin)
+    finally:
+        zin.close()
     return parse_resume(dest)
 
 

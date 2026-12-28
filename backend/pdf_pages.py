@@ -242,7 +242,20 @@ def render_pdf_preview(pdf_path: Path | str, png_path: Path | str, *, scale: flo
     try:
         if len(pdf) < 1:
             raise PdfRenderError("The resume PDF has no pages to preview")
-        image = pdf[0].render(scale=scale).to_pil()
+        images = [pdf[index].render(scale=scale).to_pil() for index in range(len(pdf))]
+        if len(images) == 1:
+            image = images[0]
+        else:
+            from PIL import Image
+
+            width = max(item.width for item in images)
+            gap = 16
+            height = sum(item.height for item in images) + gap * (len(images) - 1)
+            image = Image.new("RGB", (width, height), "white")
+            top = 0
+            for item in images:
+                image.paste(item, (0, top))
+                top += item.height + gap
         image.save(target, format="PNG")
     finally:
         pdf.close()

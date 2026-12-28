@@ -74,7 +74,7 @@ function jdLooksComplete(job) {
   return true;
 }
 
-function ResumePreview({ preview, diff, showDiff }) {
+function ResumePreview({ preview, diff, showDiff, editable, onDropPoint, onDragBullet, dropOver, setDropOver }) {
   const changes = useMemo(() => {
     const map = {};
     for (const slot of diff?.slots || []) map[slot.id] = slot;
@@ -83,12 +83,49 @@ function ResumePreview({ preview, diff, showDiff }) {
 
   if (!preview?.paragraphs) return <p className="muted">No resume preview yet.</p>;
   return (
-    <div>
+    <div
+      className={`drop-target${dropOver === "resume" ? " over" : ""}`}
+      onDragOver={(event) => {
+        if (!editable) return;
+        event.preventDefault();
+        setDropOver?.("resume");
+      }}
+      onDragLeave={() => setDropOver?.("")}
+      onDrop={(event) => {
+        if (!editable) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setDropOver?.("");
+        onDropPoint?.(event, "");
+      }}
+    >
       {preview.paragraphs.map((line) => {
         const change = line.slot_id ? changes[line.slot_id] : null;
+        const isBullet = Boolean(line.slot_id && String(line.slot_id).startsWith("bullet_"));
+        const isDropLine = Boolean(line.slot_id);
         return (
-          <div key={line.index}>
-            <p className={`resume-line ${line.kind}${showDiff && change ? " changed" : ""}`}>
+          <div key={`${line.slot_id || "line"}-${line.index}`}>
+            <p
+              className={`resume-line ${line.kind}${showDiff && change ? " changed" : ""}${isDropLine ? " resume-drop-line" : ""}${dropOver === line.slot_id ? " over" : ""}`}
+              draggable={Boolean(editable && isBullet)}
+              onDragStart={(event) => {
+                if (!editable || !isBullet) return;
+                onDragBullet?.(event, line);
+              }}
+              onDragOver={(event) => {
+                if (!editable || !isDropLine) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setDropOver?.(line.slot_id);
+              }}
+              onDrop={(event) => {
+                if (!editable || !isDropLine) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setDropOver?.("");
+                onDropPoint?.(event, line.slot_id);
+              }}
+            >
               {line.text}
             </p>
             {showDiff && change && (
@@ -99,6 +136,14 @@ function ResumePreview({ preview, diff, showDiff }) {
       })}
     </div>
   );
+}
+
+function readDragPayload(event) {
+  try {
+    return JSON.parse(event.dataTransfer.getData("application/json") || "{}");
+  } catch {
+    return {};
+  }
 }
 
 export default function App() {
@@ -141,6 +186,9 @@ export default function App() {
   const [extraChoices, setExtraChoices] = useState({});
   const [suggestPrompt, setSuggestPrompt] = useState("");
   const [suggestJson, setSuggestJson] = useState("");
+  const [removedPoints, setRemovedPoints] = useState([]);
+  const [dropOver, setDropOver] = useState("");
+  const [selectedPoints, setSelectedPoints] = useState({});
 
   const selected = (detail?.job?.job_id === selectedId ? detail.job : null) || jobs.find((j) => j.job_id === selectedId) || detail?.job;
   const detailReady = detail?.job?.job_id === selectedId;
@@ -269,7 +317,12 @@ export default function App() {
     }
     setChangeChoices(nextChanges);
     setExtraChoices(nextExtras);
+    setSelectedPoints({});
   }, [detail?.job?.job_id, suggestionStamp]);
+
+  useEffect(() => {
+    setRemovedPoints([]);
+  }, [detail?.job?.job_id]);
 
   useEffect(() => {
     if (!detailsPending) return;
@@ -333,6 +386,83 @@ export default function App() {
   }
 
   const visibleJobs = jobs.filter((job) => includeFiltered || !job.filtered_out);
+  const previewPages = detail?.pages || detail?.tailored_resume?.pages || 0;
+  const previewOverPage = Boolean(detail?.over_page || detail?.tailored_resume?.over_page || previewPages > 1);
+  const resumeBullets = (detail?.tailored_resume?.paragraphs || []).filter(
+    (line) => line.slot_id && String(line.slot_id).startsWith("bullet_")
+  );
+  const suggestedPoints = [
+    ...(detail?.job?.suggestions_json?.changes || []).map((item) => ({
+      id: `change-${item.id}`,
+      kind: "change",
+      slot_id: item.id,
+      text: changeChoices[item.id]?.text || item.suggested || "",
+      reason: item.reason || "",
+    })),
+    ...(detail?.job?.suggestions_json?.extra_points || []).map((item) => ({
+      id: item.id,
+      kind: "extra",
+      slot_id: "",
+      text: extraChoices[item.id]?.text || item.text || "",
+      reason: item.reason || "",
+    })),
+  ];
+
+  function pointOnResume(text) {
+    const needle = String(text || "").trim();
+    if (!needle) return false;
+    return resumeBullets.some((line) => String(line.text || "").trim() === needle)
+      || String(detail?.job?.tailored_slots?.summary || "").trim() === needle
+      || (detail?.job?.tailored_slots?.skills || []).some((item) => String(item.text || "").trim() === needle);
+  }
+
+  async function applyResumePoint(payload) {
+    if (!selectedId || busy) return;
+    await run("Updating resume preview", async () => {
+      const result = await api.resumePoints(selectedId, payload);
+      setPdfStamp(Date.now());
+      const nextDetail = await api.job(selectedId);
+      setDetail(nextDetail);
+      const pages = result.result?.pages || nextDetail.pages || 1;
+      if (pages > 1) {
+        setNotice(`Resume preview updated. This resume is ${pages} pages. Drag points off until it fits on one page.`);
+      } else {
+        setNotice("Resume preview updated with the latest points. The formatted page is still one page.");
+      }
+      resumePreviewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  function startDrag(event, payload) {
+    event.dataTransfer.setData("application/json", JSON.stringify(payload));
+    event.dataTransfer.effectAllowed = "move";
+  }
+
+  async function handleResumeDrop(event, targetId) {
+    const payload = readDragPayload(event);
+    if (!payload?.text) return;
+    if (payload.source === "resume") return;
+    if (pointOnResume(payload.text) && payload.kind !== "change") return;
+    if (payload.kind === "change" && payload.slot_id) {
+      await applyResumePoint({ action: "apply_line", text: payload.text, target_id: payload.slot_id });
+      return;
+    }
+    if (targetId && String(targetId).startsWith("bullet_")) {
+      await applyResumePoint({ action: "replace", text: payload.text, target_id: targetId });
+      return;
+    }
+    await applyResumePoint({ action: "add", text: payload.text, target_id: targetId || "" });
+  }
+
+  async function handleRemoveDrop(event) {
+    const payload = readDragPayload(event);
+    if (payload?.source !== "resume" || !payload.slot_id) return;
+    await applyResumePoint({ action: "remove", text: payload.text || "", target_id: payload.slot_id });
+    setRemovedPoints((prev) => {
+      if (prev.some((item) => item.text === payload.text)) return prev;
+      return [...prev, { id: payload.slot_id, text: payload.text }];
+    });
+  }
 
   return (
     <div className="app">
@@ -373,7 +503,7 @@ export default function App() {
               <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
               <div className="muted">
                 {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume. Click a job role to open it."}
-                {view === "review" && "Approve a JD to tailor the resume, choose which suggested lines and extra points to keep or replace, then save the PDF locally."}
+                {view === "review" && "Approve a JD to tailor the resume, drag the suggested points you want onto the resume, and drag points off if the preview goes over one page."}
                 {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
                 {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
               </div>
@@ -594,7 +724,7 @@ export default function App() {
                       setPdfStamp(Date.now());
                       if (result.suggestions?.mode === "paste") setSuggestPrompt(result.suggestions.prompt || "");
                       if (result.suggestions?.mode === "error") setError(result.suggestions.detail || "Suggestions could not be generated.");
-                      setNotice(`Tailored resume is ${result.result.pages} page. Review the formatted PDF, choose keep or replace, then click Approve Resume and save PDF.`);
+                      setNotice(`Tailored resume is ${result.result.pages} page. Review the formatted PDF, drag the points you want onto the resume, then click Approve Resume and save PDF.`);
                       suggestionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                     }
                     setDetail(await api.job(selectedId));
@@ -685,8 +815,31 @@ export default function App() {
                   )}
                   <div className="jd">{selected.jd_snapshot}</div>
                 </div>
-                <div className="pane" ref={resumePreviewRef}>
+                <div
+                  className={`pane${dropOver === "resume" ? " over" : ""}`}
+                  ref={resumePreviewRef}
+                  onDragOver={(event) => {
+                    if (!(detailReady && detail?.tailored_resume && !busy)) return;
+                    event.preventDefault();
+                    setDropOver("resume");
+                  }}
+                  onDrop={(event) => {
+                    if (!(detailReady && detail?.tailored_resume && !busy)) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setDropOver("");
+                    handleResumeDrop(event, "");
+                  }}
+                >
                   <h2>Resume preview</h2>
+                  {detailReady && previewOverPage && (
+                    <div className="banner page-warning">
+                      This preview is {previewPages} pages. Drag points off the resume until it fits on one page.
+                    </div>
+                  )}
+                  {detailReady && detail?.tailored_resume && !previewOverPage && previewPages === 1 && (
+                    <div className="banner ok">This preview fits on one page.</div>
+                  )}
                   {detailReady && detail?.tailored_resume && (
                     <div className="stack">
                       <div className="row">
@@ -707,11 +860,45 @@ export default function App() {
                       />
                     </div>
                   )}
+                  <p className="muted">Drag a suggested point onto a resume line to place it. Drag a bullet off the resume to remove it. The preview above updates after each drop.</p>
                   <ResumePreview
                     preview={detailReady ? detail?.tailored_resume || detail?.base_resume : null}
                     diff={detailReady ? detail?.job?.diff_json : null}
                     showDiff={showDiff}
+                    editable={Boolean(detailReady && detail?.tailored_resume && !busy)}
+                    dropOver={dropOver}
+                    setDropOver={setDropOver}
+                    onDropPoint={handleResumeDrop}
+                    onDragBullet={(event, line) =>
+                      startDrag(event, { source: "resume", slot_id: line.slot_id, text: line.text, kind: "bullet" })
+                    }
                   />
+                  <div
+                    className={`off-resume${dropOver === "off" ? " over" : ""}`}
+                    onDragOver={(event) => {
+                      event.preventDefault();
+                      setDropOver("off");
+                    }}
+                    onDragLeave={() => setDropOver("")}
+                    onDrop={(event) => {
+                      event.preventDefault();
+                      setDropOver("");
+                      handleRemoveDrop(event);
+                    }}
+                  >
+                    <strong>Drag points off the resume</strong>
+                    <p className="muted">Drop a resume bullet here to remove it. Removed points stay listed so you can drag them back on.</p>
+                    {removedPoints.map((item) => (
+                      <div
+                        className="drag-card"
+                        key={`${item.id}-${item.text}`}
+                        draggable={!busy}
+                        onDragStart={(event) => startDrag(event, { source: "removed", kind: "extra", text: item.text })}
+                      >
+                        {item.text}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
@@ -766,8 +953,8 @@ export default function App() {
                       );
                       setNotice(
                         trimmed
-                          ? `Resume preview updated and kept to ${result.result.pages} page. Some lines were shortened to stay on one page. Choose keep or replace, then click Approve Resume and save PDF.`
-                          : `Resume preview updated and kept to ${result.result.pages} page. Choose keep or replace, then click Approve Resume and save PDF.`
+                          ? `Resume preview updated and kept to ${result.result.pages} page. Some lines were shortened to stay on one page. Drag the points you want, then click Approve Resume and save PDF.`
+                          : `Resume preview updated and kept to ${result.result.pages} page. Drag the points you want, then click Approve Resume and save PDF.`
                       );
                       suggestionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                     })
@@ -811,9 +998,9 @@ export default function App() {
 
             {selectedId && detailReady && detail?.tailored_resume && (
               <div className="card stack" ref={suggestionsRef}>
-                <h3>Suggested changes</h3>
+                <h3>Suggested resume points</h3>
                 <p className="muted">
-                  These suggestions come from the job description: ATS skills, tools, and keywords your resume already supports. Keep the current line, or replace it with the suggested wording. Applied choices update the .docx.
+                  These points come from the job description and only use experience already on your resume. Select the ones you want, then drag a point onto the resume preview. Drop it on a bullet to replace that line, or drop it on the resume to add it. Duplicate and near-duplicate points are left out.
                 </p>
                 <button
                   className="btn secondary"
@@ -826,7 +1013,7 @@ export default function App() {
                         setNotice("Copy the suggestions prompt into your AI chat, then paste the JSON reply below.");
                       } else {
                         setSuggestPrompt("");
-                        setNotice("Suggestions updated. Choose keep or replace, then apply them to the resume.");
+                        setNotice("Suggestions updated. Select the points you want, then drag them onto the resume preview.");
                       }
                       setDetail(await api.job(selectedId));
                     })
@@ -834,139 +1021,58 @@ export default function App() {
                 >
                   Refresh suggestions
                 </button>
-                {(detail.job?.suggestions_json?.changes || []).length === 0 && (
-                  <p className="muted">No line changes suggested yet.</p>
+                {suggestedPoints.length === 0 && (
+                  <p className="muted">No distinct resume points suggested yet. Click Refresh suggestions.</p>
                 )}
-                {(detail.job?.suggestions_json?.changes || []).map((item) => (
-                  <div className="suggestion" key={item.id}>
-                    <div className="muted">{slotLabel(item.id)} · {item.reason}</div>
-                    <p className="current-line">Current: {currentSlotText(detail.job?.tailored_slots, item.id)}</p>
-                    <textarea
-                      value={changeChoices[item.id]?.text || item.suggested || ""}
-                      onChange={(e) =>
-                        setChangeChoices({
-                          ...changeChoices,
-                          [item.id]: { ...(changeChoices[item.id] || {}), text: e.target.value },
+                {suggestedPoints.map((item) => {
+                  const selected = Boolean(selectedPoints[item.id] || pointOnResume(item.text));
+                  return (
+                    <div
+                      className={`drag-card${selected ? " selected" : ""}`}
+                      key={item.id}
+                      draggable={!busy}
+                      onDragStart={(event) =>
+                        startDrag(event, {
+                          source: "suggestion",
+                          kind: item.kind,
+                          id: item.id,
+                          slot_id: item.slot_id,
+                          text: item.text,
                         })
                       }
-                    />
-                    <div className="row">
+                    >
                       <label className="choice">
                         <input
-                          type="radio"
-                          name={`change-${item.id}`}
-                          checked={(changeChoices[item.id]?.action || "keep") === "keep"}
-                          onChange={() =>
-                            setChangeChoices({
-                              ...changeChoices,
-                              [item.id]: { ...(changeChoices[item.id] || { text: item.suggested }), action: "keep" },
-                            })
-                          }
+                          type="checkbox"
+                          checked={selected}
+                          onChange={async (event) => {
+                            const checked = event.target.checked;
+                            setSelectedPoints((prev) => ({ ...prev, [item.id]: checked }));
+                            if (checked && !pointOnResume(item.text)) {
+                              if (item.kind === "change" && item.slot_id) {
+                                await applyResumePoint({ action: "apply_line", text: item.text, target_id: item.slot_id });
+                              } else {
+                                await applyResumePoint({ action: "add", text: item.text, target_id: "" });
+                              }
+                            }
+                            if (!checked && pointOnResume(item.text)) {
+                              const match = resumeBullets.find((line) => String(line.text || "").trim() === item.text.trim());
+                              if (match) {
+                                await applyResumePoint({ action: "remove", text: item.text, target_id: match.slot_id });
+                              }
+                            }
+                          }}
                         />
-                        Keep current
+                        Select this point
                       </label>
-                      <label className="choice">
-                        <input
-                          type="radio"
-                          name={`change-${item.id}`}
-                          checked={changeChoices[item.id]?.action === "replace"}
-                          onChange={() =>
-                            setChangeChoices({
-                              ...changeChoices,
-                              [item.id]: { ...(changeChoices[item.id] || { text: item.suggested }), action: "replace" },
-                            })
-                          }
-                        />
-                        Replace with suggestion
-                      </label>
+                      <div className="muted">{item.kind === "change" ? `${slotLabel(item.slot_id)} · ` : ""}{item.reason}</div>
+                      {item.kind === "change" && (
+                        <p className="current-line">Current: {currentSlotText(detail.job?.tailored_slots, item.slot_id)}</p>
+                      )}
+                      <p className="current-line">{item.text}</p>
                     </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {selectedId && detailReady && detail?.tailored_resume && (
-              <div className="card stack">
-                <h3>More resume points</h3>
-                <p className="muted">
-                  These extra points cover job-description responsibilities using experience already on your resume. Replace a weaker bullet so the resume stays one page. Skip a point to leave the current bullet unchanged.
-                </p>
-                {(detail.job?.suggestions_json?.extra_points || []).length === 0 && (
-                  <p className="muted">No extra points suggested yet.</p>
-                )}
-                {(detail.job?.suggestions_json?.extra_points || []).map((item) => (
-                  <div className="suggestion" key={item.id}>
-                    <div className="muted">{item.reason}</div>
-                    {item.suggested_replace_id && (
-                      <p className="current-line">
-                        Suggested replacement: {currentSlotText(detail.job?.tailored_slots, item.suggested_replace_id)}
-                      </p>
-                    )}
-                    <textarea
-                      value={extraChoices[item.id]?.text || item.text || ""}
-                      onChange={(e) =>
-                        setExtraChoices({
-                          ...extraChoices,
-                          [item.id]: { ...(extraChoices[item.id] || {}), text: e.target.value },
-                        })
-                      }
-                    />
-                    <div className="row">
-                      <label className="choice">
-                        <input
-                          type="radio"
-                          name={`extra-${item.id}`}
-                          checked={(extraChoices[item.id]?.action || "skip") === "skip"}
-                          onChange={() =>
-                            setExtraChoices({
-                              ...extraChoices,
-                              [item.id]: {
-                                ...(extraChoices[item.id] || { text: item.text, replace_id: item.suggested_replace_id }),
-                                action: "skip",
-                              },
-                            })
-                          }
-                        />
-                        Keep current bullet
-                      </label>
-                      <label className="choice">
-                        <input
-                          type="radio"
-                          name={`extra-${item.id}`}
-                          checked={extraChoices[item.id]?.action === "replace"}
-                          onChange={() =>
-                            setExtraChoices({
-                              ...extraChoices,
-                              [item.id]: {
-                                ...(extraChoices[item.id] || { text: item.text, replace_id: item.suggested_replace_id }),
-                                action: "replace",
-                              },
-                            })
-                          }
-                        />
-                        Replace a bullet
-                      </label>
-                      <select
-                        value={extraChoices[item.id]?.replace_id || item.suggested_replace_id || ""}
-                        onChange={(e) =>
-                          setExtraChoices({
-                            ...extraChoices,
-                            [item.id]: { ...(extraChoices[item.id] || { text: item.text, action: "skip" }), replace_id: e.target.value },
-                          })
-                        }
-                      >
-                        <option value="">Choose bullet to replace</option>
-                        {(detail.tailored_resume?.paragraphs || [])
-                          .filter((line) => line.slot_id && String(line.slot_id).startsWith("bullet_"))
-                          .map((line) => (
-                            <option key={line.slot_id} value={line.slot_id}>
-                              {line.text.slice(0, 90)}
-                            </option>
-                          ))}
-                      </select>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {suggestPrompt && (
                   <div className="stack">
                     <textarea readOnly value={suggestPrompt} />
@@ -987,7 +1093,7 @@ export default function App() {
                           setSuggestJson("");
                           setSuggestPrompt("");
                           setDetail(await api.job(selectedId));
-                          setNotice("Suggestions loaded. Choose keep or replace, then apply them to the resume.");
+                          setNotice("Suggestions loaded. Select the points you want, then drag them onto the resume preview.");
                         })
                       }
                     >
@@ -995,42 +1101,6 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                <button
-                  className="btn teal"
-                  disabled={!!busy}
-                  onClick={() =>
-                    run("Applying keep and replace choices", async () => {
-                      const extras = Object.entries(extraChoices).map(([id, choice]) => ({
-                        id,
-                        action: choice.action || "skip",
-                        text: choice.text || "",
-                        replace_id: choice.replace_id || "",
-                      }));
-                      const missingTarget = extras.find((item) => item.action === "replace" && !item.replace_id);
-                      if (missingTarget) {
-                        throw new Error("Choose which bullet each extra point should replace.");
-                      }
-                      const result = await api.applySuggestions(selectedId, {
-                        changes: Object.entries(changeChoices).map(([id, choice]) => ({
-                          id,
-                          action: choice.action || "keep",
-                          text: choice.text || "",
-                        })),
-                        extras,
-                      });
-                      setPdfStamp(Date.now());
-                      setDetail(await api.job(selectedId));
-                      const replacedChanges = Object.values(changeChoices).filter((choice) => choice.action === "replace").length;
-                      const replacedExtras = Object.values(extraChoices).filter((choice) => choice.action === "replace").length;
-                      setNotice(
-                        `Resume updated in the Word file and kept to ${result.result.pages} page. Replaced ${replacedChanges} suggested line${replacedChanges === 1 ? "" : "s"} and ${replacedExtras} extra point${replacedExtras === 1 ? "" : "s"}. Review the PDF, then click Approve Resume and save PDF.`
-                      );
-                      resumePreviewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-                    })
-                  }
-                >
-                  Apply keep and replace choices
-                </button>
               </div>
             )}
 

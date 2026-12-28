@@ -37,9 +37,10 @@ Rules:
 - Use ats_gaps.jd_responsibilities to write extra resume points that cover missing JD duties, using only work already evidenced on the resume.
 - Do not invent employers, titles, metrics, tools, or duties. If a JD skill is in ats_gaps.do_not_claim, do not add it to the resume.
 - Do not return near-paraphrases of existing bullets or unchanged skill lines. If a line already covers the JD point, skip it.
+- Return 6 to 8 extra resume points. Each extra point must cover a different job-description duty or keyword cluster.
+- Extra points must not repeat each other, even with different wording. Do not reuse the same id.
 - Suggest changes only for existing slot ids.
-- Each extra point is a replacement candidate for one weaker existing bullet, because the resume must stay one page.
-- Keep suggested text similar in length to the line it would replace.
+- Extra points can be added to the resume or used to replace a weaker bullet. Keep each point concise so the resume can stay one page.
 - In each reason, name the job-description requirement the suggestion covers.
 JSON shape:
 {"changes":[{"id":"bullet_7","suggested":"...","reason":"..."}],"extra_points":[{"id":"extra_1","text":"...","reason":"...","suggested_replace_id":"bullet_12"}]}
