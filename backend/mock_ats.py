@@ -70,6 +70,38 @@ APPLY_HTML = """
 </body></html>
 """
 
+SIMILAR_JOBS_OFFSITE_HTML = """
+<!doctype html>
+<html><head><title>LinkedIn job</title></head>
+<body>
+  <h1>Senior / Staff Platform Engineer</h1>
+  <p>Responses managed off LinkedIn.</p>
+  <section aria-label="Similar jobs">
+    <a href="/jobs/search-results/?currentJobId=4504165439&origin=JOB_DETAILS_SIMILAR_JOBS_CARD&originToLandingJobPostings=4504165439">
+      Senior Cloud Platform Engineer
+      Lantern
+      Dallas, TX (Remote)
+      Easy Apply
+    </a>
+  </section>
+  <button id="apply" type="button">Apply</button>
+  <div id="share-modal" hidden role="dialog" aria-label="Share your profile?">
+    <h2>Share your profile?</h2>
+    <p>Share your full profile with the job poster when you click apply.</p>
+    <button id="continue" type="button">Continue</button>
+  </div>
+  <script>
+    document.getElementById('apply').onclick = () => {
+      document.getElementById('share-modal').hidden = false;
+    };
+    document.getElementById('continue').onclick = () => {
+      fetch('/offsite-continue', { method: 'POST' });
+      window.open('/company-posting', '_blank');
+    };
+  </script>
+</body></html>
+"""
+
 OFFSITE_JOB_HTML = """
 <!doctype html>
 <html><head><title>LinkedIn job</title></head>
@@ -306,6 +338,7 @@ def create_mock_ats() -> FastAPI:
         "easy_apply_opened": False,
         "easy_apply_submitted": False,
         "easy_apply_steps": [],
+        "similar_job_opened": False,
     }
 
     def signed_in(request: Request) -> bool:
@@ -369,6 +402,15 @@ def create_mock_ats() -> FastAPI:
     @app.get("/offsite-job", response_class=HTMLResponse)
     def offsite_job():
         return OFFSITE_JOB_HTML
+
+    @app.get("/offsite-similar-job", response_class=HTMLResponse)
+    def offsite_similar_job():
+        return SIMILAR_JOBS_OFFSITE_HTML
+
+    @app.get("/jobs/search-results/", response_class=HTMLResponse)
+    def similar_job_search():
+        state["similar_job_opened"] = True
+        return "<html><body><h1>Similar job</h1><button>Easy Apply</button></body></html>"
 
     @app.post("/offsite-continue")
     def offsite_continue():

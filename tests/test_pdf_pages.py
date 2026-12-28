@@ -88,6 +88,14 @@ def test_word_conversion_stages_inside_sandbox(monkeypatch, fixture_resume, tmp_
     assert not any(stage.glob("*"))
 
 
+def test_pytest_refuses_real_word_conversion(monkeypatch, fixture_resume, tmp_path):
+    monkeypatch.setattr("backend.pdf_pages.locate_soffice", lambda: None)
+    monkeypatch.setattr("backend.pdf_pages.locate_msword", lambda: Path("/Applications/Microsoft Word.app"))
+    monkeypatch.setattr("backend.pdf_pages.sys.platform", "darwin")
+    with pytest.raises(PdfRenderError, match="must not convert resumes with Microsoft Word"):
+        convert_docx_to_pdf(fixture_resume, tmp_path / "blocked.pdf")
+
+
 def test_word_stage_dir_is_inside_word_container():
     stage = word_stage_dir()
     assert stage.as_posix().endswith(

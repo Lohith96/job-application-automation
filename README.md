@@ -131,7 +131,7 @@ If a consumer web UI changes, use Copy/Paste JSON mode.
 After **Approve Resume**, **Apply with AI** uses the same visible LinkedIn window that fetched the jobs:
 
 - Apply with AI reuses that signed-in LinkedIn browser and session. It does not open a second unsigned Join LinkedIn window.
-- If the job applies on the company website, Apply with AI clicks Apply, then Continue on Share your profile, and follows the posting to that site.
+- If the job applies on the company website, Apply with AI clicks that job's Apply button, then Continue on Share your profile, and follows the posting to that site. Similar-job cards on the LinkedIn page are ignored.
 - The LinkedIn window stays on screen, and Review & tailor shows a live view of that same window while fields are filled.
 - If that shared session is actually signed out, sign-in, sign-up, 2FA, and CAPTCHA still pause the workflow. Complete them in the visible LinkedIn window, then click **Resume after sign-in**.
 - For LinkedIn Easy Apply, the engine reads each step, including Contact info, fills known profile fields, uploads the tailored resume, and clicks Next or Review when the step is complete.
@@ -152,6 +152,8 @@ The tracker stores job id, company, role, URL, full JD snapshot, fit score, filt
 source .venv/bin/activate
 pytest -q
 ```
+
+Pytest uses `data/pytest` and mocks PDF conversion, so it does not open Microsoft Word or LibreOffice. Do not set `JOBSEARCH_LIVE_WORD` unless you intend a live Word conversion on this Mac.
 
 To include a private resume in local verification without committing it:
 
