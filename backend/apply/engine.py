@@ -106,6 +106,7 @@ class ApplyState:
     live_screenshot: str = ""
     live_stamp: int = 0
     questions: list[str] = field(default_factory=list)
+    question_fields: list[dict[str, Any]] = field(default_factory=list)
     review: dict[str, Any] = field(default_factory=dict)
     events: list[dict[str, str]] = field(default_factory=list)
 
@@ -120,6 +121,7 @@ class ApplyState:
             "live_screenshot": self.live_screenshot,
             "live_stamp": self.live_stamp,
             "questions": self.questions,
+            "question_fields": self.question_fields,
             "review": self.review,
             "events": self.events,
         }
@@ -256,7 +258,12 @@ class ApplyEngine:
         remember_answers(cleaned)
         self._answers.update(cleaned)
         self._resume_event.set()
-        self._set(status="resuming", message="Saved your answers and continuing the application", questions=[])
+        self._set(
+            status="resuming",
+            message="Saved your answers and continuing the application",
+            questions=[],
+            question_fields=[],
+        )
         return self.snapshot()
 
     def approve_review(self, fields: dict[str, str] | None = None) -> dict[str, Any]:
@@ -1237,18 +1244,62 @@ class ApplyEngine:
                           seenRadio.add(name);
                           const radios = el.name
                             ? [...root.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)]
-                            : [el];
-                          const options = radios.map(item => {
-                            const lab = item.closest('label');
-                            return clean(lab ? lab.innerText : item.value || '');
-                          }).filter(Boolean);
-                          const checked = radios.find(item => item.checked || item.getAttribute('aria-checked') === 'true');
+                            : [...root.querySelectorAll('input[type="radio"]')].filter((item) => labelFor(item) === labelFor(el));
+                          const optionText = (item) => {
+                            const short = (text) => {
+                              const value = clean(text);
+                              if (!value || value.length > 40) return '';
+                              const question = clean(labelFor(item));
+                              if (question && value === question) return '';
+                              return value;
+                            };
+                            const own = (node) => {
+                              if (!node) return '';
+                              return short([...node.childNodes].filter((child) => child.nodeType === 3).map((child) => child.textContent).join(' '));
+                            };
+                            if (item.id) {
+                              const lab = root.querySelector(`label[for="${CSS.escape(item.id)}"]`);
+                              const labeled = own(lab) || short(lab && lab.innerText);
+                              if (labeled) return labeled;
+                            }
+                            const wrap = item.closest('label');
+                            const wrapped = own(wrap) || short(wrap && wrap.innerText);
+                            if (wrapped) return wrapped;
+                            const aria = short(item.getAttribute('aria-label'));
+                            if (aria) return aria;
+                            const sibling = item.nextElementSibling;
+                            const next = own(sibling) || short(sibling && sibling.innerText);
+                            if (next) return next;
+                            let node = item.parentElement;
+                            for (let depth = 0; depth < 5 && node; depth += 1) {
+                              const lines = String(node.innerText || '').split('\\n').map(clean).filter(Boolean);
+                              const shortLines = lines.filter((line) => line.length <= 40 && line !== clean(labelFor(item)));
+                              if (shortLines.length === 1) return shortLines[0];
+                              node = node.parentElement;
+                            }
+                            const value = short(item.value);
+                            return value && value.toLowerCase() !== 'on' ? value : '';
+                          };
+                          let options = radios.map(optionText).filter((text) => text && text.toLowerCase() !== 'on');
+                          if (options.length < 2) {
+                            const group = el.closest('fieldset, [role="radiogroup"], [role="group"], div');
+                            const lines = String((group && group.innerText) || '').split('\\n').map(clean).filter(Boolean);
+                            const choices = lines.filter((line) => /^(yes|no)$/i.test(line));
+                            if (choices.length >= 2) options = choices;
+                          }
+                          const isChecked = (item) => {
+                            if (item.checked || item.getAttribute('aria-checked') === 'true') return true;
+                            const host = item.closest('[aria-checked="true"], [aria-selected="true"]');
+                            return !!host;
+                          };
+                          const checked = radios.find(isChecked);
                           fields.push({
                             kind: 'radio',
-                            name,
+                            name: el.getAttribute('name') || '',
                             label: labelFor(el),
-                            value: checked ? clean(((checked.closest('label') || {}).innerText || checked.value || '')) : '',
+                            value: checked ? optionText(checked) : '',
                             options,
+                            nearby: clean((el.closest('fieldset, [role="radiogroup"], div') && el.closest('fieldset, [role="radiogroup"], div').innerText) || (el.parentElement && el.parentElement.innerText) || '').slice(0, 180),
                             required: radios.some(isRequired),
                           });
                           continue;
@@ -1289,10 +1340,43 @@ class ApplyEngine:
     def _radio_accepted(self, radio: Any) -> bool:
         try:
             return bool(
-                radio.evaluate("e => !!(e.checked || e.getAttribute('aria-checked') === 'true')")
+                radio.evaluate("e => !!(e.checked || e.getAttribute('aria-checked') === 'true' || (e.closest('[aria-checked=\"true\"], [aria-selected=\"true\"]')))")
             )
         except Exception:
             return False
+
+    def _choice_checked(self, page: Page, question: str, option: str) -> bool:
+        root = self._easy_apply_scope(page)
+        try:
+            return bool(
+                root.evaluate(
+                    """(root, args) => {
+                      const [question, option] = args;
+                      const norm = (text) => String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                      const wanted = norm(option);
+                      const radios = [...root.querySelectorAll('input[type="radio"]')];
+                      return radios.some((radio) => {
+                        if (!(radio.checked || radio.getAttribute('aria-checked') === 'true')) return false;
+                        const group = radio.closest('fieldset, [role="radiogroup"], [role="group"], div');
+                        const hay = norm((group && group.innerText) || '');
+                        return hay.includes(norm(question).slice(0, 48)) && hay.includes(wanted);
+                      });
+                    }""",
+                    [question, option],
+                )
+            )
+        except Exception:
+            return False
+
+    def _question_radio_accepted(self, page: Page, field: dict[str, Any], option: str) -> bool:
+        wanted = (option or "").strip().lower()
+        for live in self._read_easy_apply_fields(page):
+            if normalize_question(str(live.get("label") or "")) != normalize_question(str(field.get("label") or "")):
+                continue
+            current = str(live.get("value") or "").strip().lower()
+            if current and (current == wanted or wanted in current or current in wanted):
+                return True
+        return False
 
     def _fill_easy_apply_field(self, page: Page, field: dict[str, Any], value: str) -> bool:
         if not value:
@@ -1304,44 +1388,105 @@ class ApplyEngine:
         try:
             if kind == "radio":
                 option = choose_option(value, list(field.get("options") or [])) or value
-                radios = root.locator(f"input[type='radio'][name='{name}']") if name else root.locator("input[type='radio']")
+                radios = root.locator("input[type='radio']")
+                matched = None
                 for i in range(radios.count()):
                     radio = radios.nth(i)
+                    try:
+                        radio_name = radio.get_attribute("name") or ""
+                    except Exception:
+                        radio_name = ""
+                    if name and radio_name and radio_name != name:
+                        continue
                     radio_label = ""
                     try:
                         radio_label = radio.evaluate(
-                            "e => ((e.closest('label') && e.closest('label').innerText) || e.value || '')"
+                            """e => {
+                              const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+                              if (e.id) {
+                                const lab = e.ownerDocument.querySelector(`label[for="${CSS.escape(e.id)}"]`);
+                                if (lab && clean(lab.innerText)) return clean(lab.innerText);
+                              }
+                              const wrap = e.closest('label');
+                              if (wrap && clean(wrap.innerText)) return clean(wrap.innerText);
+                              return clean(e.getAttribute('aria-label') || (e.nextElementSibling && e.nextElementSibling.innerText) || e.value || '');
+                            }"""
                         )
                     except Exception:
                         radio_label = radio.get_attribute("value") or ""
-                    if option.lower() not in str(radio_label).lower() and str(radio_label).lower() not in option.lower():
-                        continue
-                    clicked = False
+                    hay = str(radio_label or "").strip().lower()
+                    wanted = option.lower()
+                    if hay == wanted or wanted in hay or (hay and hay in wanted):
+                        matched = radio
+                        break
+                if matched is None:
+                    clicked_choice = False
                     try:
-                        host = radio.locator("xpath=ancestor::label[1]")
+                        clicked_choice = bool(
+                            root.evaluate(
+                                """(root, args) => {
+                                  const [question, option] = args;
+                                  const norm = (text) => String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                                  const wanted = norm(option);
+                                  const groups = [...root.querySelectorAll('fieldset, [role="radiogroup"], [role="group"], div, section')];
+                                  const group = groups.find((node) => norm(node.innerText).includes(norm(question).slice(0, 48)) && node.querySelector('input[type="radio"], [role="radio"]'));
+                                  const scope = group || root;
+                                  const candidates = [...scope.querySelectorAll('*')].filter((el) => norm(el.innerText) === wanted && el.getClientRects().length);
+                                  candidates.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
+                                  const target = candidates[0];
+                                  if (!target) return false;
+                                  target.click();
+                                  const host = target.closest('label') || target.parentElement;
+                                  const input = (target.matches('input') && target) || (host && host.querySelector('input[type="radio"]')) || (target.getAttribute('for') && root.querySelector(`#${CSS.escape(target.getAttribute('for'))}`));
+                                  if (input && typeof input.click === 'function') input.click();
+                                  return true;
+                                }""",
+                                [label, option],
+                            )
+                        )
+                    except Exception:
+                        clicked_choice = False
+                    if clicked_choice:
+                        page.wait_for_timeout(250)
+                        self._capture_live(page)
+                        self._pace()
+                        return self._question_radio_accepted(page, field, option) or self._choice_checked(page, label, option)
+                    return False
+                clicked = False
+                try:
+                    radio_id = matched.get_attribute("id") or ""
+                    if radio_id:
+                        lab = root.locator(f"label[for='{radio_id}']")
+                        if lab.count() and lab.first.is_visible():
+                            lab.first.click(timeout=3000)
+                            clicked = True
+                except Exception:
+                    clicked = False
+                if not clicked:
+                    try:
+                        host = matched.locator("xpath=ancestor::label[1]")
                         if host.count() and host.first.is_visible():
                             host.first.click(timeout=3000)
                             clicked = True
                     except Exception:
                         clicked = False
-                    if not clicked:
-                        try:
-                            radio.click(timeout=3000, force=True)
-                        except Exception:
-                            pass
-                    page.wait_for_timeout(200)
-                    if not self._radio_accepted(radio):
-                        try:
-                            option_text = root.get_by_text(re.compile(rf"^\s*{re.escape(option)}\s*$", re.I))
-                            if option_text.count():
-                                option_text.first.click(timeout=3000)
-                                page.wait_for_timeout(200)
-                        except Exception:
-                            pass
-                    self._capture_live(page)
-                    self._pace()
-                    return self._radio_accepted(radio)
-                return False
+                if not clicked:
+                    try:
+                        matched.click(timeout=3000, force=True)
+                    except Exception:
+                        pass
+                page.wait_for_timeout(200)
+                if not self._radio_accepted(matched):
+                    try:
+                        option_text = root.get_by_text(re.compile(rf"^\s*{re.escape(option)}\s*$", re.I))
+                        if option_text.count():
+                            option_text.first.click(timeout=3000)
+                            page.wait_for_timeout(200)
+                    except Exception:
+                        pass
+                self._capture_live(page)
+                self._pace()
+                return self._radio_accepted(matched) or self._question_radio_accepted(page, field, option)
             if kind == "checkbox":
                 box = root.locator(f"input[type='checkbox'][name='{name}']").first if name else root.locator("input[type='checkbox']").first
                 if value.strip().lower() in {"yes", "true", "y", "1"}:
@@ -1452,12 +1597,35 @@ class ApplyEngine:
                 answered[question] = answer
         return answered
 
-    def _pause_for_questions(self, page: Page, pending: list[str]) -> None:
+    def _pause_for_questions(self, page: Page, pending: list[str], fields: list[dict[str, Any]] | None = None) -> None:
+        by_label = {
+            normalize_question(str(field.get("label") or "")): field
+            for field in (fields or [])
+        }
+        details = []
+        for question in pending:
+            field = by_label.get(normalize_question(question), {})
+            options = [
+                str(option).strip()
+                for option in (field.get("options") or [])
+                if str(option).strip()
+                and len(str(option).strip()) <= 40
+                and str(option).strip().lower() != "on"
+                and normalize_question(str(option)) != normalize_question(question)
+            ]
+            details.append(
+                {
+                    "question": question,
+                    "kind": field.get("kind") or "text",
+                    "options": options,
+                }
+            )
         self._resume_event.clear()
         self._set(
             status="questions",
             message="Answer these application questions. The app will remember them for later applications.",
             questions=pending,
+            question_fields=details,
             wall=None,
         )
         log_apply_event(self.state.job_id, "questions", "; ".join(pending))
@@ -1481,19 +1649,44 @@ class ApplyEngine:
             or self._profile_answer(label, profile)
         )
         if known and field.get("options"):
-            known = choose_option(known, list(field.get("options") or []))
+            mapped = choose_option(known, list(field.get("options") or []))
+            if mapped:
+                known = mapped
         return known
+
+    def _resume_choice_field(self, field: dict[str, Any]) -> bool:
+        options = [str(option).strip().lower() for option in (field.get("options") or []) if str(option).strip()]
+        if not options:
+            return False
+        files = [option for option in options if option.endswith((".pdf", ".docx", ".doc"))]
+        return len(files) >= max(1, len(options) // 2)
 
     def _unanswered_easy_apply_fields(self, page: Page) -> list[dict[str, Any]]:
         pending: list[dict[str, Any]] = []
+        resume_step = "resume" in self._easy_apply_text(page).lower()
         for field in self._read_easy_apply_fields(page):
             label = str(field.get("label") or "").strip()
             if not label:
                 continue
-            if self._easy_apply_field_answered(field):
+            if resume_step and self._resume_choice_field(field):
+                continue
+            if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
                 continue
             pending.append(field)
         return pending
+
+    def _field_rejected(self, page: Page, field: dict[str, Any]) -> bool:
+        text = self._easy_apply_text(page).lower()
+        if "invalid input" not in text and "this field is required" not in text:
+            return False
+        label = str(field.get("label") or "").strip().lower()
+        if not label:
+            return False
+        index = text.find(label[:40])
+        if index < 0:
+            return False
+        window = text[index:index + 180]
+        return "invalid input" in window or "this field is required" in window
 
     def _complete_easy_apply_step(self, page: Page) -> None:
         profile = load_profile()
@@ -1512,7 +1705,7 @@ class ApplyEngine:
             if not pending_fields:
                 break
             labels = [str(field.get("label") or "question") for field in pending_fields]
-            self._pause_for_questions(page, labels)
+            self._pause_for_questions(page, labels, pending_fields)
             if self._stop_event.is_set():
                 return
             current_fields = {
@@ -1524,7 +1717,7 @@ class ApplyEngine:
                 label = str(field.get("label") or "").strip()
                 refreshed.append(current_fields.get(normalize_question(label), field))
             pending_fields = refreshed
-        self._set(questions=[])
+        self._set(questions=[], question_fields=[])
 
     def _advance_easy_apply(self, page: Page) -> bool:
         if self._easy_apply_review_ready(page):
@@ -1544,7 +1737,8 @@ class ApplyEngine:
         page.wait_for_timeout(700)
         self._capture_live(page)
         after = self._easy_apply_text(page)
-        if "this field is required" in after.lower():
+        lowered = after.lower()
+        if "this field is required" in lowered or "invalid input" in lowered:
             return False
         return after != before or self._easy_apply_review_ready(page)
 

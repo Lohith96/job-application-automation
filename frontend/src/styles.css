@@ -101,6 +101,7 @@ input, select, textarea {
 }
 select { width: 100%; }
 textarea { min-height: 110px; resize: vertical; }
+.choice-row { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .btn {
   border: 0;

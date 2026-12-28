@@ -74,7 +74,10 @@ def choose_option(answer: str, options: list[str]) -> str:
         if option.lower() == wanted:
             return option
     for option in cleaned:
-        if wanted in option.lower() or option.lower() in wanted:
+        lowered = option.lower()
+        if ":" in lowered or lowered.startswith("urn"):
+            continue
+        if re.search(rf"\b{re.escape(wanted)}\b", lowered) or re.search(rf"\b{re.escape(lowered)}\b", wanted):
             return option
     if wanted in {"yes", "y", "true"} or wanted.startswith("authorized") or "authorized to work" in wanted:
         for option in cleaned:

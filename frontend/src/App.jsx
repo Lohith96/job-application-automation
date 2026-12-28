@@ -1604,15 +1604,34 @@ export default function App() {
                 {applyState.status === "questions" && (
                   <div className="stack">
                     <p>The application asked something that is not in your profile or saved answers. Your reply is remembered for later applications.</p>
-                    {(applyState.questions || []).map((question) => (
-                      <label key={question}>
-                        {question}
-                        <textarea
-                          value={applyAnswers[question] || ""}
-                          onChange={(e) => setApplyAnswers({ ...applyAnswers, [question]: e.target.value })}
-                        />
-                      </label>
-                    ))}
+                    {(applyState.questions || []).map((question) => {
+                      const detail = (applyState.question_fields || []).find((field) => field.question === question) || {};
+                      const options = detail.options || [];
+                      return (
+                        <div className="stack" key={question}>
+                          <div>{question}</div>
+                          {options.length ? (
+                            <div className="choice-row">
+                              {options.map((option) => (
+                                <button
+                                  key={option}
+                                  type="button"
+                                  className={`btn ${applyAnswers[question] === option ? "teal" : "secondary"}`}
+                                  onClick={() => setApplyAnswers({ ...applyAnswers, [question]: option })}
+                                >
+                                  {option}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <textarea
+                              value={applyAnswers[question] || ""}
+                              onChange={(e) => setApplyAnswers({ ...applyAnswers, [question]: e.target.value })}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
                     <button
                       className="btn teal"
                       disabled={(applyState.questions || []).some((question) => !(applyAnswers[question] || "").trim())}
