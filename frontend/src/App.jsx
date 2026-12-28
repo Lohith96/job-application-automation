@@ -54,6 +54,14 @@ function slotLabel(slotId) {
   return "Line";
 }
 
+function slotTitle(slotId) {
+  const id = String(slotId || "");
+  if (id === "summary") return "Summary";
+  if (id.startsWith("skill_")) return `Skill ${id.slice(6)}`;
+  if (id.startsWith("bullet_")) return `Bullet ${id.slice(7)}`;
+  return "Line";
+}
+
 function jdLooksComplete(job) {
   const text = String(job?.jd_snapshot || "").trim();
   if (!text) return false;
@@ -74,7 +82,92 @@ function jdLooksComplete(job) {
   return true;
 }
 
-function ResumePreview({ preview, diff, showDiff, editable, onDropPoint, onDragBullet, dropOver, setDropOver }) {
+function snippet(text, limit = 92) {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  if (value.length <= limit) return value;
+  return `${value.slice(0, limit - 1)}…`;
+}
+
+function lastResumeBullet(paragraphs) {
+  const bullets = (paragraphs || []).filter(
+    (line) => line.slot_id && String(line.slot_id).startsWith("bullet_")
+  );
+  return bullets[bullets.length - 1] || null;
+}
+
+function currentPlacement(item, detail) {
+  const needle = String(item?.text || "").trim();
+  if (!needle) return null;
+  const paragraphs = detail?.tailored_resume?.paragraphs || [];
+  const match = paragraphs.find((line) => String(line.text || "").trim() === needle);
+  if (match?.slot_id) return match;
+  if (item.kind === "change" && item.slot_id) {
+    const current = currentSlotText(detail?.job?.tailored_slots, item.slot_id);
+    if (String(current || "").trim() === needle) {
+      return { slot_id: item.slot_id, text: current };
+    }
+  }
+  return null;
+}
+
+function plannedDestination(item, detail) {
+  const paragraphs = detail?.tailored_resume?.paragraphs || [];
+  const already = currentPlacement(item, detail);
+  if (already?.slot_id) {
+    return {
+      slot_id: already.slot_id,
+      mode: "placed",
+      label: `On the resume at ${slotTitle(already.slot_id)}.`,
+    };
+  }
+  if (item.kind === "change" && item.slot_id) {
+    const current = currentSlotText(detail?.job?.tailored_slots, item.slot_id);
+    return {
+      slot_id: item.slot_id,
+      mode: "replace",
+      label: `Goes to ${slotTitle(item.slot_id)} and replaces: ${snippet(current) || "the current line"}`,
+    };
+  }
+  const last = lastResumeBullet(paragraphs);
+  return {
+    slot_id: last?.slot_id || "",
+    mode: "add",
+    label: last
+      ? `Goes onto the resume as a new bullet after: ${snippet(last.text)}`
+      : "Goes onto the resume as a new bullet",
+  };
+}
+
+function dropDestination(payload, targetId, detail) {
+  if (!payload?.text) return "";
+  if (payload.source === "resume") {
+    return targetId === "off" ? "This bullet will leave the resume." : "";
+  }
+  if (payload.kind === "change" && payload.slot_id) {
+    const current = currentSlotText(detail?.job?.tailored_slots, payload.slot_id);
+    return `This rewrite goes to ${slotTitle(payload.slot_id)}: ${snippet(current) || "the current line"}`;
+  }
+  if (targetId && String(targetId).startsWith("bullet_")) {
+    const line = (detail?.tailored_resume?.paragraphs || []).find((item) => item.slot_id === targetId);
+    return `This point will replace ${slotTitle(targetId)}: ${snippet(line?.text)}`;
+  }
+  const last = lastResumeBullet(detail?.tailored_resume?.paragraphs || []);
+  return last
+    ? `This point will be added after the last resume bullet: ${snippet(last.text)}`
+    : "This point will be added to the resume.";
+}
+
+function ResumePreview({
+  preview,
+  diff,
+  showDiff,
+  editable,
+  onDropPoint,
+  onDragBullet,
+  dropOver,
+  setDropOver,
+  landedSlotId,
+}) {
   const changes = useMemo(() => {
     const map = {};
     for (const slot of diff?.slots || []) map[slot.id] = slot;
@@ -106,7 +199,8 @@ function ResumePreview({ preview, diff, showDiff, editable, onDropPoint, onDragB
         return (
           <div key={`${line.slot_id || "line"}-${line.index}`}>
             <p
-              className={`resume-line ${line.kind}${showDiff && change ? " changed" : ""}${isDropLine ? " resume-drop-line" : ""}${dropOver === line.slot_id ? " over" : ""}`}
+              data-slot-id={line.slot_id || ""}
+              className={`resume-line ${line.kind}${showDiff && change ? " changed" : ""}${isDropLine ? " resume-drop-line" : ""}${dropOver === line.slot_id ? " over" : ""}${landedSlotId && landedSlotId === line.slot_id ? " landed" : ""}`}
               draggable={Boolean(editable && isBullet)}
               onDragStart={(event) => {
                 if (!editable || !isBullet) return;
@@ -189,6 +283,11 @@ export default function App() {
   const [removedPoints, setRemovedPoints] = useState([]);
   const [dropOver, setDropOver] = useState("");
   const [selectedPoints, setSelectedPoints] = useState({});
+  const [placedPoints, setPlacedPoints] = useState({});
+  const [landedSlotId, setLandedSlotId] = useState("");
+  const [placementNote, setPlacementNote] = useState("");
+  const [dragPayload, setDragPayload] = useState(null);
+  const [editBaseline, setEditBaseline] = useState({});
 
   const selected = (detail?.job?.job_id === selectedId ? detail.job : null) || jobs.find((j) => j.job_id === selectedId) || detail?.job;
   const detailReady = detail?.job?.job_id === selectedId;
@@ -318,10 +417,14 @@ export default function App() {
     setChangeChoices(nextChanges);
     setExtraChoices(nextExtras);
     setSelectedPoints({});
+    setPlacedPoints({});
+    setLandedSlotId("");
+    setPlacementNote("");
   }, [detail?.job?.job_id, suggestionStamp]);
 
   useEffect(() => {
     setRemovedPoints([]);
+    setDragPayload(null);
   }, [detail?.job?.job_id]);
 
   useEffect(() => {
@@ -396,14 +499,14 @@ export default function App() {
       id: `change-${item.id}`,
       kind: "change",
       slot_id: item.id,
-      text: changeChoices[item.id]?.text || item.suggested || "",
+      text: changeChoices[item.id]?.text ?? item.suggested ?? "",
       reason: item.reason || "",
     })),
     ...(detail?.job?.suggestions_json?.extra_points || []).map((item) => ({
       id: item.id,
       kind: "extra",
       slot_id: "",
-      text: extraChoices[item.id]?.text || item.text || "",
+      text: extraChoices[item.id]?.text ?? item.text ?? "",
       reason: item.reason || "",
     })),
   ];
@@ -416,52 +519,179 @@ export default function App() {
       || (detail?.job?.tailored_slots?.skills || []).some((item) => String(item.text || "").trim() === needle);
   }
 
-  async function applyResumePoint(payload) {
-    if (!selectedId || busy) return;
+  function findLandedSlot(nextDetail, text, preferredId = "") {
+    const needle = String(text || "").trim();
+    const paragraphs = nextDetail?.tailored_resume?.paragraphs || [];
+    if (preferredId) {
+      const preferred = paragraphs.find((line) => line.slot_id === preferredId);
+      if (preferred && String(preferred.text || "").trim() === needle) return preferred;
+    }
+    return paragraphs.find((line) => String(line.text || "").trim() === needle) || null;
+  }
+
+  function keepSuggestionsInPlace(anchorTop) {
+    const node = suggestionsRef.current;
+    if (!node || anchorTop == null) return;
+    const nextTop = node.getBoundingClientRect().top;
+    if (Math.abs(nextTop - anchorTop) > 1) {
+      window.scrollBy(0, nextTop - anchorTop);
+    }
+  }
+
+  function revealLandedLine(slotId) {
+    const pane = resumePreviewRef.current;
+    if (!pane || !slotId) return;
+    const line = pane.querySelector(`[data-slot-id="${slotId}"]`);
+    if (!line) return;
+    const paneRect = pane.getBoundingClientRect();
+    const lineRect = line.getBoundingClientRect();
+    pane.scrollTop += lineRect.top - paneRect.top - 48;
+  }
+
+  function updatePointText(item, text) {
+    if (item.kind === "change") {
+      setChangeChoices((prev) => ({
+        ...prev,
+        [item.slot_id]: { ...(prev[item.slot_id] || { action: "keep" }), text },
+      }));
+      return;
+    }
+    setExtraChoices((prev) => ({
+      ...prev,
+      [item.id]: { ...(prev[item.id] || { action: "skip", replace_id: "" }), text },
+    }));
+  }
+
+  async function applyResumePoint(payload, placement = {}) {
+    if (!selectedId || busy) return null;
+    const anchorTop = suggestionsRef.current?.getBoundingClientRect().top;
+    let outcome = null;
     await run("Updating resume preview", async () => {
       const result = await api.resumePoints(selectedId, payload);
       setPdfStamp(Date.now());
       const nextDetail = await api.job(selectedId);
       setDetail(nextDetail);
       const pages = result.result?.pages || nextDetail.pages || 1;
+      const landed = payload.action === "remove"
+        ? null
+        : findLandedSlot(nextDetail, payload.text, payload.target_id);
+      if (payload.action === "remove") {
+        setLandedSlotId("");
+        setPlacementNote("That bullet was removed from the resume. The preview above is updated.");
+      } else if (landed) {
+        setLandedSlotId(landed.slot_id);
+        setPlacementNote(`This point landed on the resume at ${slotTitle(landed.slot_id)}: ${snippet(landed.text, 120)}`);
+        if (placement.pointId) {
+          setPlacedPoints((prev) => ({
+            ...prev,
+            [placement.pointId]: { text: payload.text, slot_id: landed.slot_id },
+          }));
+        }
+        revealLandedLine(landed.slot_id);
+      } else {
+        setPlacementNote("The resume preview is updated with this point.");
+      }
       if (pages > 1) {
         setNotice(`Resume preview updated. This resume is ${pages} pages. Drag points off until it fits on one page.`);
       } else {
         setNotice("Resume preview updated with the latest points. The formatted page is still one page.");
       }
-      resumePreviewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      outcome = { result, nextDetail, landed };
     });
+    keepSuggestionsInPlace(anchorTop);
+    requestAnimationFrame(() => keepSuggestionsInPlace(anchorTop));
+    return outcome;
   }
 
   function startDrag(event, payload) {
     event.dataTransfer.setData("application/json", JSON.stringify(payload));
     event.dataTransfer.effectAllowed = "move";
+    setDragPayload(payload);
+    setPlacementNote(dropDestination(payload, "", detail) || "Drag this point onto the resume preview.");
+  }
+
+  async function placeSuggestion(item, targetId = "") {
+    const text = String(item.text || "").trim();
+    if (!text) {
+      setError("Edit the point so it has text before using it.");
+      return;
+    }
+    if (item.kind === "change" && item.slot_id) {
+      await applyResumePoint(
+        { action: "apply_line", text, target_id: item.slot_id },
+        { pointId: item.id }
+      );
+      return;
+    }
+    if (targetId && String(targetId).startsWith("bullet_")) {
+      await applyResumePoint(
+        { action: "replace", text, target_id: targetId },
+        { pointId: item.id }
+      );
+      return;
+    }
+    await applyResumePoint(
+      { action: "add", text, target_id: targetId || "" },
+      { pointId: item.id }
+    );
   }
 
   async function handleResumeDrop(event, targetId) {
     const payload = readDragPayload(event);
+    setDragPayload(null);
     if (!payload?.text) return;
     if (payload.source === "resume") return;
     if (pointOnResume(payload.text) && payload.kind !== "change") return;
-    if (payload.kind === "change" && payload.slot_id) {
-      await applyResumePoint({ action: "apply_line", text: payload.text, target_id: payload.slot_id });
-      return;
-    }
-    if (targetId && String(targetId).startsWith("bullet_")) {
-      await applyResumePoint({ action: "replace", text: payload.text, target_id: targetId });
-      return;
-    }
-    await applyResumePoint({ action: "add", text: payload.text, target_id: targetId || "" });
+    const item = {
+      id: payload.id || payload.slot_id || payload.text,
+      kind: payload.kind,
+      slot_id: payload.slot_id || "",
+      text: payload.text,
+    };
+    await placeSuggestion(item, targetId);
   }
 
   async function handleRemoveDrop(event) {
     const payload = readDragPayload(event);
+    setDragPayload(null);
     if (payload?.source !== "resume" || !payload.slot_id) return;
     await applyResumePoint({ action: "remove", text: payload.text || "", target_id: payload.slot_id });
     setRemovedPoints((prev) => {
       if (prev.some((item) => item.text === payload.text)) return prev;
       return [...prev, { id: payload.slot_id, text: payload.text }];
     });
+    setPlacedPoints((prev) => {
+      const next = { ...prev };
+      for (const [id, placed] of Object.entries(next)) {
+        if (placed.slot_id === payload.slot_id) delete next[id];
+      }
+      return next;
+    });
+  }
+
+  async function commitEditedPoint(item) {
+    const placed = placedPoints[item.id];
+    const baseline = String(editBaseline[item.id] ?? placed?.text ?? "").trim();
+    const alreadyOnResume = Boolean(placed) || pointOnResume(baseline) || pointOnResume(item.text);
+    if (!alreadyOnResume) return;
+    const text = String(item.text || "").trim();
+    if (!text || text === baseline) return;
+    if (item.kind === "change" && item.slot_id) {
+      await applyResumePoint(
+        { action: "apply_line", text, target_id: item.slot_id },
+        { pointId: item.id }
+      );
+      return;
+    }
+    const targetId = placed?.slot_id
+      || resumeBullets.find((line) => String(line.text || "").trim() === baseline)?.slot_id
+      || resumeBullets.find((line) => String(line.text || "").trim() === String(placed?.text || "").trim())?.slot_id;
+    if (targetId) {
+      await applyResumePoint(
+        { action: "replace", text, target_id: targetId },
+        { pointId: item.id }
+      );
+    }
   }
 
   return (
@@ -503,7 +733,7 @@ export default function App() {
               <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
               <div className="muted">
                 {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume. Click a job role to open it."}
-                {view === "review" && "Approve a JD to tailor the resume, drag the suggested points you want onto the resume, and drag points off if the preview goes over one page."}
+                {view === "review" && "Approve a JD to tailor the resume, edit a suggested point if needed, then select or drag it onto the resume. Drag points off if the preview goes over one page."}
                 {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
                 {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
               </div>
@@ -822,6 +1052,7 @@ export default function App() {
                     if (!(detailReady && detail?.tailored_resume && !busy)) return;
                     event.preventDefault();
                     setDropOver("resume");
+                    if (dragPayload) setPlacementNote(dropDestination(dragPayload, "resume", detail));
                   }}
                   onDrop={(event) => {
                     if (!(detailReady && detail?.tailored_resume && !busy)) return;
@@ -840,6 +1071,9 @@ export default function App() {
                   {detailReady && detail?.tailored_resume && !previewOverPage && previewPages === 1 && (
                     <div className="banner ok">This preview fits on one page.</div>
                   )}
+                  <div className="banner placement-banner">
+                    {placementNote || "Select or drag a point to place it. Each suggestion card says where that point goes."}
+                  </div>
                   {detailReady && detail?.tailored_resume && (
                     <div className="stack">
                       <div className="row">
@@ -860,14 +1094,18 @@ export default function App() {
                       />
                     </div>
                   )}
-                  <p className="muted">Drag a suggested point onto a resume line to place it. Drag a bullet off the resume to remove it. The preview above updates after each drop.</p>
+                  <p className="muted">Edit a suggested point if needed, then select it or drag it onto a resume line. The highlighted line is where it landed. Drag a bullet off the resume to remove it. The preview updates after each change.</p>
                   <ResumePreview
                     preview={detailReady ? detail?.tailored_resume || detail?.base_resume : null}
                     diff={detailReady ? detail?.job?.diff_json : null}
                     showDiff={showDiff}
                     editable={Boolean(detailReady && detail?.tailored_resume && !busy)}
                     dropOver={dropOver}
-                    setDropOver={setDropOver}
+                    landedSlotId={landedSlotId}
+                    setDropOver={(target) => {
+                      setDropOver(target);
+                      if (dragPayload && target) setPlacementNote(dropDestination(dragPayload, target, detail));
+                    }}
                     onDropPoint={handleResumeDrop}
                     onDragBullet={(event, line) =>
                       startDrag(event, { source: "resume", slot_id: line.slot_id, text: line.text, kind: "bullet" })
@@ -878,6 +1116,7 @@ export default function App() {
                     onDragOver={(event) => {
                       event.preventDefault();
                       setDropOver("off");
+                      if (dragPayload) setPlacementNote(dropDestination(dragPayload, "off", detail) || "Drop a resume bullet here to remove it.");
                     }}
                     onDragLeave={() => setDropOver("")}
                     onDrop={(event) => {
@@ -1000,8 +1239,11 @@ export default function App() {
               <div className="card stack" ref={suggestionsRef}>
                 <h3>Suggested resume points</h3>
                 <p className="muted">
-                  These points come from the job description and only use experience already on your resume. Select the ones you want, then drag a point onto the resume preview. Drop it on a bullet to replace that line, or drop it on the resume to add it. Duplicate and near-duplicate points are left out.
+                  These points come from the job description and only use experience already on your resume. Edit a point if you want to change the wording, then select it or drag it onto the resume. Each card says where the point goes, and the preview highlights that line. Selecting a point keeps you on this list. Duplicate and near-duplicate points are left out.
                 </p>
+                <div className="banner placement-banner">
+                  {placementNote || "Select or drag a point to place it. Each card says where that point goes, and this page stays on the suggestions."}
+                </div>
                 <button
                   className="btn secondary"
                   disabled={!!busy}
@@ -1025,7 +1267,12 @@ export default function App() {
                   <p className="muted">No distinct resume points suggested yet. Click Refresh suggestions.</p>
                 )}
                 {suggestedPoints.map((item) => {
-                  const selected = Boolean(selectedPoints[item.id] || pointOnResume(item.text));
+                  const placed = placedPoints[item.id];
+                  const selected = Boolean(selectedPoints[item.id] || placed || pointOnResume(item.text));
+                  const destination = plannedDestination(item, detail);
+                  const landedLabel = placed
+                    ? `On the resume at ${slotTitle(placed.slot_id)}.`
+                    : destination.label;
                   return (
                     <div
                       className={`drag-card${selected ? " selected" : ""}`}
@@ -1040,25 +1287,30 @@ export default function App() {
                           text: item.text,
                         })
                       }
+                      onDragEnd={() => setDragPayload(null)}
                     >
                       <label className="choice">
                         <input
                           type="checkbox"
                           checked={selected}
+                          onMouseDown={(event) => event.stopPropagation()}
                           onChange={async (event) => {
                             const checked = event.target.checked;
                             setSelectedPoints((prev) => ({ ...prev, [item.id]: checked }));
-                            if (checked && !pointOnResume(item.text)) {
-                              if (item.kind === "change" && item.slot_id) {
-                                await applyResumePoint({ action: "apply_line", text: item.text, target_id: item.slot_id });
-                              } else {
-                                await applyResumePoint({ action: "add", text: item.text, target_id: "" });
-                              }
+                            if (checked && !placed && !pointOnResume(item.text)) {
+                              setPlacementNote(destination.label);
+                              await placeSuggestion(item);
                             }
-                            if (!checked && pointOnResume(item.text)) {
-                              const match = resumeBullets.find((line) => String(line.text || "").trim() === item.text.trim());
-                              if (match) {
-                                await applyResumePoint({ action: "remove", text: item.text, target_id: match.slot_id });
+                            if (!checked && (placed || pointOnResume(item.text))) {
+                              const matchId = placed?.slot_id
+                                || resumeBullets.find((line) => String(line.text || "").trim() === item.text.trim())?.slot_id;
+                              if (matchId && String(matchId).startsWith("bullet_")) {
+                                await applyResumePoint({ action: "remove", text: item.text, target_id: matchId });
+                                setPlacedPoints((prev) => {
+                                  const next = { ...prev };
+                                  delete next[item.id];
+                                  return next;
+                                });
                               }
                             }
                           }}
@@ -1069,7 +1321,19 @@ export default function App() {
                       {item.kind === "change" && (
                         <p className="current-line">Current: {currentSlotText(detail.job?.tailored_slots, item.slot_id)}</p>
                       )}
-                      <p className="current-line">{item.text}</p>
+                      <p className="point-destination">{landedLabel}</p>
+                      <label>
+                        Edit this point before using it
+                        <textarea
+                          value={item.text}
+                          draggable={false}
+                          onMouseDown={(event) => event.stopPropagation()}
+                          onDragStart={(event) => event.preventDefault()}
+                          onFocus={() => setEditBaseline((prev) => ({ ...prev, [item.id]: item.text }))}
+                          onChange={(event) => updatePointText(item, event.target.value)}
+                          onBlur={() => commitEditedPoint(item)}
+                        />
+                      </label>
                     </div>
                   );
                 })}

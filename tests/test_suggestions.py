@@ -207,13 +207,15 @@ def test_drag_resume_points_update_preview_and_page_count(fixture_resume, tmp_pa
     extras = tailored.json()["suggestions"]["extra_points"]
     assert extras
     point = extras[0]["text"]
+    edited = f"{point.rstrip('.')} Edited for this role."
     added = client.post(
         "/api/jobs/999203/resume-points",
-        json={"action": "add", "text": point, "target_id": ""},
+        json={"action": "add", "text": edited, "target_id": ""},
     )
     assert added.status_code == 200, added.text
     preview = " ".join(line["text"] for line in client.get("/api/jobs/999203").json()["tailored_resume"]["paragraphs"])
-    assert point in preview
+    assert edited in preview
+    point = edited
     bullets = [
         line for line in client.get("/api/jobs/999203").json()["tailored_resume"]["paragraphs"]
         if str(line.get("slot_id") or "").startswith("bullet_")
@@ -246,3 +248,9 @@ def test_drag_resume_points_update_preview_and_page_count(fixture_resume, tmp_pa
         json={"action": "remove", "text": bullets[0]["text"], "target_id": bullets[0]["slot_id"]},
     )
     assert restored.status_code == 200, restored.text
+    invented = client.post(
+        "/api/jobs/999203/resume-points",
+        json={"action": "add", "text": "Built Node.js services for production APIs.", "target_id": ""},
+    )
+    assert invented.status_code == 400
+    assert "does not already support" in invented.json()["detail"]
