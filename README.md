@@ -134,7 +134,10 @@ After **Approve Resume**, **Apply with AI** uses the same visible LinkedIn windo
 - If the job applies on the company website, Apply with AI clicks Apply, then Continue on Share your profile, and follows the posting to that site.
 - The LinkedIn window stays on screen, and Review & tailor shows a live view of that same window while fields are filled.
 - If that shared session is actually signed out, sign-in, sign-up, 2FA, and CAPTCHA still pause the workflow. Complete them in the visible LinkedIn window, then click **Resume after sign-in**.
-- The engine fills `profile.json` fields and uploads the tailored `.docx`. If a screening question is not already answered by the profile or a remembered reply, the app pauses and asks you. Saved answers are reused on later applications.
+- For LinkedIn Easy Apply, the engine reads each step, including Contact info, fills known profile fields, uploads the tailored resume, and clicks Next or Review when the step is complete.
+- Saved answers in `data/apply_answers.json` are reused when they match. A new question that is not already answered from the profile or those saved answers pauses and asks you. The app does not invent an answer.
+- After you answer, the reply is remembered for later applications. A required choice is treated as unanswered until the page actually accepts it.
+- If a screening question is not already answered by the profile or a saved reply, the app pauses and asks you. Saved answers are reused on later applications.
 - Every application then pauses on a review of the filled fields, answers, resume file, and a screenshot. You can edit a value, then click **Approve and submit**. The application is submitted only after that approval.
 - After submit, the browser stays open on the confirmation page until you click **Close apply browser**.
 - Human-like delays and a daily apply cap are configurable in Settings.

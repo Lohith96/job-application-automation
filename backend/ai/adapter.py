@@ -13,7 +13,7 @@ import httpx
 from ..ats_gaps import build_jd_suggestions
 from ..paths import DATA_DIR
 from ..settings_store import load_config
-from .payload import SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
+from .payload import APPLY_QUESTIONS_PROMPT, SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
 
 CHATGPT_ATTACHMENT_INSTRUCTION = (
     "Follow the instructions in the attached text. Return only the JSON object, with no markdown."
@@ -150,6 +150,8 @@ class AIAdapter:
         jd = (payload.get("jd") or "").lower()
         instruction = (payload.get("instruction") or "").strip()
         current = payload.get("current") or {}
+        if payload.get("task") == "answer_application_questions":
+            return json.dumps(self._mock_apply_answers(payload))
         if payload.get("task") == "suggest_resume_changes":
             original = payload.get("original") if isinstance(payload.get("original"), dict) else None
             built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
@@ -199,7 +201,55 @@ class AIAdapter:
         }
         return json.dumps(result)
 
+    def _mock_apply_answers(self, payload: dict[str, Any]) -> dict[str, Any]:
+        profile = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
+        resume = str(payload.get("resume") or "").lower()
+        saved = payload.get("saved_answers") if isinstance(payload.get("saved_answers"), dict) else {}
+        answers = []
+        for item in payload.get("questions") or []:
+            if not isinstance(item, dict):
+                continue
+            question = str(item.get("question") or "").strip()
+            options = [str(option) for option in (item.get("options") or []) if str(option).strip()]
+            lowered = question.lower()
+            answer = ""
+            for key, value in saved.items():
+                if str(key).strip().lower().rstrip(" ?.") == lowered.rstrip(" ?.") and str(value).strip():
+                    answer = str(value).strip()
+                    break
+            if not answer:
+                if "sponsor" in lowered:
+                    answer = "No" if not profile.get("requires_sponsorship") else "Yes"
+                elif "authoriz" in lowered or "eligible" in lowered:
+                    auth = str(profile.get("work_authorization") or "")
+                    answer = "Yes" if "authoriz" in auth.lower() or "united states" in auth.lower() else auth
+                elif "relocat" in lowered:
+                    answer = "Yes" if profile.get("willing_to_relocate") else str(profile.get("relocation_preferences") or "No")
+                elif "salary" in lowered or "compensation" in lowered:
+                    answer = str(profile.get("salary_expectation") or "")
+                elif "notice" in lowered:
+                    answer = str(profile.get("notice_period") or "")
+                elif (
+                    "years" in lowered
+                    and "experience" in lowered
+                    and "how many years of experience" in lowered
+                    and " with " not in lowered
+                    and " using " not in lowered
+                ):
+                    answer = str(profile.get("years_of_experience") or "")
+                elif ("why" in lowered or "fit" in lowered) and resume:
+                    answer = "My resume already shows the cloud and platform work this role asks for."
+            if options and answer:
+                match = next((option for option in options if option.lower() == answer.lower()), "")
+                if not match:
+                    match = next((option for option in options if answer.lower() in option.lower()), "")
+                answer = match
+            answers.append({"question": question, "answer": answer, "unknown": not bool(answer)})
+        return {"answers": answers}
+
     def _system_prompt(self, prompt: str) -> str:
+        if "answer_application_questions" in prompt:
+            return APPLY_QUESTIONS_PROMPT
         if "suggest_resume_changes" in prompt:
             return SUGGEST_PROMPT
         return SYSTEM_PROMPT

@@ -28,6 +28,18 @@ JSON shape:
 {"summary":"...","bullets":[{"id":"bullet_7","text":"..."}],"skills":[{"id":"skill_30","text":"..."}]}
 """
 
+APPLY_QUESTIONS_PROMPT = """You answer job application questions from the candidate profile, resume, saved answers, and job description.
+Rules:
+- Return JSON only, no markdown.
+- Use only facts already present in the profile, resume, saved answers, or job description.
+- Do not invent employers, titles, years, tools, degrees, metrics, or work authorization.
+- If a saved answer matches the question, reuse it.
+- For yes/no or multiple-choice questions, answer with one of the given options.
+- If the materials do not support an answer, set unknown to true and leave answer empty.
+JSON shape:
+{"answers":[{"question":"...","answer":"...","unknown":false}]}
+"""
+
 SUGGEST_PROMPT = """You write resume suggestions from the JOB DESCRIPTION as full resume bullets, not short skill-line rewrites.
 Goal: give the candidate several complete bullets they can add or use to replace a weaker line.
 Rules:

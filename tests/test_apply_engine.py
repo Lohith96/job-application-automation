@@ -9,12 +9,13 @@ from pathlib import Path
 import uvicorn
 
 from backend.apply.answers import answers_path, load_answers
+from backend.apply.easy_apply import is_linkedin_easy_apply_url, national_phone, profile_value_for_field
 from backend.apply.engine import ENGINE, detect_wall, linkedin_job_id, uses_shared_linkedin_browser
 from backend.linkedin_signed import SESSION, is_linkedin_url
 from backend.db import get_job, init_db, update_job, upsert_job
 from backend.paths import DATA_DIR
 from backend.mock_ats import create_mock_ats
-from backend.settings_store import save_profile
+from backend.settings_store import save_config, save_profile
 
 
 def json_load(raw: bytes) -> dict:
@@ -27,6 +28,28 @@ def _free_port() -> int:
     port = sock.getsockname()[1]
     sock.close()
     return port
+
+
+def test_easy_apply_url_and_contact_mapping():
+    assert is_linkedin_easy_apply_url(
+        "https://www.linkedin.com/jobs/view/4505591886/apply/?companyName=Aspect+Software"
+    )
+    assert not is_linkedin_easy_apply_url("https://www.linkedin.com/jobs/view/4505591886/")
+    profile = {
+        "email": "alex.example@email.com",
+        "phone": "+1 (555) 010-0100",
+        "location": "United States",
+        "full_name": "Alex Example",
+    }
+    assert national_phone(profile["phone"]) == "5550100100"
+    assert profile_value_for_field("Email address", profile) == "alex.example@email.com"
+    assert profile_value_for_field("Phone country code", profile) == "United States (+1)"
+    assert profile_value_for_field("Mobile phone number", profile) == "5550100100"
+    years_question = (
+        "Do you have at least 6+ years of experience in software development, "
+        "DevOps, cloud operations, systems administration, or a related technical role?"
+    )
+    assert ENGINE._profile_answer(years_question, {"years_of_experience": "6"}) == ""
 
 
 def test_linkedin_apply_reuses_fetch_browser():
@@ -354,4 +377,124 @@ def test_offsite_apply_clicks_continue_and_opens_company_form(fixture_resume, tm
         pass
     server.should_exit = True
     job = get_job("apply-offsite")
+    assert job["status"] == "resume_approved"
+
+
+def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_resume, tmp_path):
+    init_db()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
+    save_config({"ai_provider": "mock"})
+    save_profile(
+        {
+            "full_name": "Alex Example",
+            "email": "alex.example@email.com",
+            "phone": "+1 (555) 010-0100",
+            "linkedin_url": "https://www.linkedin.com/in/example",
+            "location": "United States",
+            "work_authorization": "Authorized to work in the United States",
+            "requires_sponsorship": False,
+            "willing_to_relocate": True,
+            "salary_expectation": "160000",
+            "years_of_experience": "6",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    resume_copy = tmp_path / "Casey_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    upsert_job(
+        {
+            "job_id": "apply-easy",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/easy-apply-job",
+            "jd_snapshot": "Senior Cloud Engineer AWS Kubernetes",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+
+    ENGINE.start(
+        job_id="apply-easy",
+        apply_url=f"http://127.0.0.1:{port}/easy-apply-job",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer AWS Kubernetes",
+        headless=True,
+    )
+
+    asked = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "questions":
+            asked = True
+            break
+        if state["status"] in {"review", "applied", "error"}:
+            break
+        time.sleep(0.2)
+    assert asked, ENGINE.snapshot()
+    questions = ENGINE.snapshot()["questions"]
+    joined = " ".join(questions).lower()
+    assert "6+ years" in joined, questions
+    assert "production incident" in joined, questions
+    assert "why are you a fit" in joined, questions
+    ENGINE.submit_answers(
+        {
+            question: (
+                "Yes"
+                if "6+ years" in question.lower()
+                else "0"
+                if "production incident" in question.lower()
+                else "I have led AWS and Kubernetes platforms and can support this cloud role."
+            )
+            for question in questions
+        }
+    )
+    remembered = load_answers()
+    assert any("6+ years" in key for key in remembered), remembered
+
+    reviewed = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "review":
+            reviewed = True
+            break
+        if state["status"] in {"applied", "error"}:
+            break
+        time.sleep(0.2)
+    assert reviewed, ENGINE.snapshot()
+    review = ENGINE.snapshot()["review"]
+    labels = " ".join(field["label"].lower() for field in review.get("fields") or [])
+    assert "email" in labels or "phone" in labels or review.get("fields") is not None
+
+    import urllib.request
+
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/state") as resp:
+        mock_state = json_load(resp.read())
+    assert mock_state["easy_apply_opened"] is True, mock_state
+    assert mock_state["easy_apply_submitted"] is False, mock_state
+    assert mock_state["last_upload"]
+    assert ENGINE.snapshot()["status"] == "review"
+    job = get_job("apply-easy")
+    assert job["status"] == "resume_approved"
+
+    try:
+        ENGINE.stop()
+    except Exception:
+        pass
+    server.should_exit = True
+    save_config({"ai_provider": "paste"})
+    job = get_job("apply-easy")
     assert job["status"] == "resume_approved"

@@ -109,6 +109,138 @@ COMPANY_APPLY_HTML = """
 </body></html>
 """
 
+EASY_APPLY_JOB_HTML = """
+<!doctype html>
+<html><head><title>Easy Apply job</title></head>
+<body>
+  <header>
+    <input aria-label="Search" placeholder="Search" />
+  </header>
+  <h1>Senior Cloud Engineer</h1>
+  <p>This posting uses Easy Apply.</p>
+  <button id="easy-apply" type="button">Easy Apply</button>
+  <div id="easy-modal" hidden role="dialog" aria-label="Apply to Mock Company">
+    <h2>Apply to Mock Company</h2>
+    <p id="progress">1/4 pages</p>
+    <div id="step-contact">
+      <h3>Contact info</h3>
+      <label>Email address
+        <select id="email" name="email">
+          <option value="">Select an email</option>
+          <option>alex.example@email.com</option>
+        </select>
+      </label>
+      <label>Phone country code
+        <select id="country" name="country">
+          <option value="">Select country code</option>
+          <option>United States (+1)</option>
+        </select>
+      </label>
+      <label>Mobile phone number
+        <input id="phone" name="phone" />
+      </label>
+      <button id="next-contact" type="button">Next</button>
+    </div>
+    <div id="step-resume" hidden>
+      <h3>Resume</h3>
+      <label>Upload resume <input id="resume" name="resume" type="file" /></label>
+      <button id="next-resume" type="button">Next</button>
+    </div>
+    <div id="step-questions" hidden>
+      <h3>Additional questions</h3>
+      <label>What are your salary expectations?
+        <input id="salary" name="salary" required />
+      </label>
+      <fieldset>
+        <legend>Are you authorized to work in the United States?</legend>
+        <label><input type="radio" name="authorized" value="Yes" required /> Yes</label>
+        <label><input type="radio" name="authorized" value="No" /> No</label>
+      </fieldset>
+      <fieldset>
+        <legend>Do you have at least 6+ years of experience in software development, DevOps, cloud operations, systems administration, or a related technical role?</legend>
+        <label><input type="radio" name="years_role" value="Yes" required /> Yes</label>
+        <label><input type="radio" name="years_role" value="No" /> No</label>
+        <p id="years-error" hidden>This field is required</p>
+      </fieldset>
+      <label>Why are you a fit for this cloud role?
+        <textarea id="why_fit" name="why_fit" required></textarea>
+      </label>
+      <label>Describe a production incident you led that is not listed on your resume.
+        <input id="unknown_skill" name="unknown_skill" required />
+      </label>
+      <button id="next-questions" type="button">Review</button>
+    </div>
+    <div id="step-review" hidden>
+      <h3>Review your application</h3>
+      <p id="review-summary"></p>
+      <button id="submit-application" type="button">Submit application</button>
+    </div>
+  </div>
+  <script>
+    const modal = document.getElementById('easy-modal');
+    const show = (id, page) => {
+      for (const step of ['step-contact', 'step-resume', 'step-questions', 'step-review']) {
+        document.getElementById(step).hidden = step !== id;
+      }
+      document.getElementById('progress').textContent = page + '/4 pages';
+    };
+    document.getElementById('easy-apply').onclick = () => {
+      modal.hidden = false;
+      fetch('/easy-apply-opened', { method: 'POST' });
+    };
+    document.getElementById('next-contact').onclick = () => {
+      fetch('/easy-apply-step', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step: 'contact' }) });
+      show('step-resume', 2);
+    };
+    document.getElementById('next-resume').onclick = () => {
+      const file = document.getElementById('resume').files[0];
+      const data = new FormData();
+      if (file) data.append('resume', file);
+      fetch('/easy-apply-resume', { method: 'POST', body: data });
+      show('step-questions', 3);
+    };
+    document.getElementById('next-questions').onclick = () => {
+      const authorized = (document.querySelector('input[name="authorized"]:checked') || {}).value || '';
+      const yearsRole = (document.querySelector('input[name="years_role"]:checked') || {}).value || '';
+      const salary = document.getElementById('salary').value;
+      const whyFit = document.getElementById('why_fit').value;
+      const unknown = document.getElementById('unknown_skill').value;
+      const yearsError = document.getElementById('years-error');
+      if (!yearsRole) {
+        yearsError.hidden = false;
+        return;
+      }
+      yearsError.hidden = true;
+      if (!authorized || !salary || !whyFit || !unknown) {
+        return;
+      }
+      fetch('/easy-apply-step', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          step: 'questions',
+          authorized,
+          years_role: yearsRole,
+          salary,
+          why_fit: whyFit,
+          unknown_skill: unknown,
+        }),
+      });
+      document.getElementById('review-summary').textContent =
+        'Email ' + document.getElementById('email').value +
+        ' Phone ' + document.getElementById('phone').value +
+        ' Authorized ' + authorized;
+      show('step-review', 4);
+    };
+    document.getElementById('submit-application').onclick = () => {
+      fetch('/easy-apply-submit', { method: 'POST' }).then(() => {
+        document.body.innerHTML = '<h1>Application submitted</h1><p>Thank you. Your Easy Apply application was received.</p>';
+      });
+    };
+  </script>
+</body></html>
+"""
+
 CONFIRM_HTML = """
 <!doctype html>
 <html><head><title>Application submitted</title></head>
@@ -123,7 +255,15 @@ CONFIRM_HTML = """
 
 def create_mock_ats() -> FastAPI:
     app = FastAPI(title="Mock ATS")
-    state = {"last_upload": "", "last_fields": {}, "continue_clicked": False, "company_opened": False}
+    state = {
+        "last_upload": "",
+        "last_fields": {},
+        "continue_clicked": False,
+        "company_opened": False,
+        "easy_apply_opened": False,
+        "easy_apply_submitted": False,
+        "easy_apply_steps": [],
+    }
 
     def signed_in(request: Request) -> bool:
         return request.cookies.get(SESSION_COOKIE) == "ok"
@@ -149,6 +289,38 @@ def create_mock_ats() -> FastAPI:
         if email and password:
             response.set_cookie(SESSION_COOKIE, "ok")
         return response
+
+    @app.get("/easy-apply-job", response_class=HTMLResponse)
+    def easy_apply_job():
+        return EASY_APPLY_JOB_HTML
+
+    @app.post("/easy-apply-opened")
+    def easy_apply_opened():
+        state["easy_apply_opened"] = True
+        return {"ok": True}
+
+    @app.post("/easy-apply-step")
+    async def easy_apply_step(request: Request):
+        payload = await request.json()
+        state["easy_apply_steps"].append(payload)
+        state["last_fields"] = payload
+        return {"ok": True}
+
+    @app.post("/easy-apply-resume")
+    async def easy_apply_resume(request: Request):
+        form = await request.form()
+        resume = form.get("resume")
+        if resume is not None and hasattr(resume, "read"):
+            content = await resume.read()
+            state["last_upload"] = getattr(resume, "filename", "") or ""
+            state["last_fields"] = {**state.get("last_fields", {}), "bytes": len(content)}
+        state["easy_apply_steps"].append({"step": "resume"})
+        return {"ok": True}
+
+    @app.post("/easy-apply-submit")
+    def easy_apply_submit():
+        state["easy_apply_submitted"] = True
+        return {"ok": True}
 
     @app.get("/offsite-job", response_class=HTMLResponse)
     def offsite_job():
