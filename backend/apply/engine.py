@@ -619,24 +619,101 @@ class ApplyEngine:
             except Exception:
                 pass
 
+    def _easy_apply_resume_step(self, page: Page) -> bool:
+        if not self._easy_apply_open(page) or self._easy_apply_review_ready(page):
+            return False
+        text = self._easy_apply_text(page).lower()
+        return "resume" in text and ("upload resume" in text or "select or upload a resume" in text or ".docx" in text or ".pdf" in text)
+
+    def _approved_resume_selected(self, page: Page, resume_path: str) -> bool:
+        wanted = Path(resume_path).name.lower()
+        if not wanted:
+            return False
+        text = self._easy_apply_text(page).lower()
+        root = self._easy_apply_scope(page)
+        try:
+            return bool(
+                root.evaluate(
+                    """(root, wanted) => {
+                      const norm = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                      const name = norm(wanted);
+                      const stem = name.replace(/\\.(docx|pdf|doc)$/i, '');
+                      const matchesName = (value) => {
+                        const text = norm(value).replace(/\\.+$/, '').replace(/…$/, '').trim();
+                        if (!text) return false;
+                        if (text.includes(name) || text.includes(stem)) return true;
+                        const shown = text.split('\\n')[0].replace(/\\.+$/, '').replace(/…$/, '').trim();
+                        return shown.length >= 20 && (stem.startsWith(shown) || name.startsWith(shown));
+                      };
+                      const radios = [...root.querySelectorAll('input[type="radio"], [role="radio"]')];
+                      const checked = radios.filter((radio) => radio.checked || radio.getAttribute('aria-checked') === 'true' || !!radio.closest('[aria-checked="true"], [aria-selected="true"]'));
+                      if (checked.some((radio) => {
+                        const host = radio.closest('label, li, div') || radio.parentElement;
+                        return matchesName((host && host.innerText) || radio.getAttribute('aria-label') || '');
+                      })) return true;
+                      const selectedCard = [...root.querySelectorAll('[aria-checked="true"], [aria-selected="true"]')].some((node) => matchesName(node.innerText || ''));
+                      if (selectedCard) return true;
+                      const file = root.querySelector('input[type="file"]') || document.querySelector('input[type="file"]');
+                      const uploaded = file && file.files && file.files[0] ? norm(file.files[0].name) : '';
+                      return uploaded === name;
+                    }""",
+                    wanted,
+                )
+            )
+        except Exception:
+            return wanted in text or Path(resume_path).stem.lower()[:24] in text
+
     def _upload_resume(self, page: Page, resume_path: str) -> None:
-        scope = self._easy_apply_scope(page) if self._easy_apply_open(page) else page
-        file_inputs = scope.locator("input[type='file']")
-        target = None
-        for i in range(file_inputs.count()):
-            candidate = file_inputs.nth(i)
+        if not resume_path or not Path(resume_path).is_file():
+            return
+        easy = self._easy_apply_open(page)
+        if easy and not self._easy_apply_resume_step(page):
+            return
+        if easy and self._approved_resume_selected(page, resume_path):
+            return
+        scope = self._easy_apply_scope(page) if easy else page
+        target = self._resume_file_input(scope) or (self._resume_file_input(page) if easy else None)
+        if target is None and easy:
             try:
-                if candidate.evaluate("e => !e.closest('[hidden], [aria-hidden=\"true\"]')"):
-                    target = candidate
-                    break
+                upload = page.get_by_text(re.compile(r"upload resume", re.I))
+                if upload.count():
+                    upload.first.click(timeout=3000)
+                    page.wait_for_timeout(400)
             except Exception:
-                target = candidate
-                break
+                pass
+            target = self._resume_file_input(scope) or self._resume_file_input(page)
         if target is None:
             return
         target.set_input_files(resume_path)
+        page.wait_for_timeout(1500)
+        if easy:
+            self._select_approved_resume(page, resume_path)
         self._capture_live(page)
         self._pace()
+
+    def _resume_file_input(self, scope: Any) -> Any | None:
+        file_inputs = scope.locator("input[type='file']")
+        for i in range(file_inputs.count()):
+            candidate = file_inputs.nth(i)
+            try:
+                if candidate.evaluate("e => !e.disabled"):
+                    return candidate
+            except Exception:
+                return candidate
+        return None
+
+    def _select_approved_resume(self, page: Page, resume_path: str) -> None:
+        wanted = Path(resume_path).name
+        if self._approved_resume_selected(page, resume_path):
+            return
+        root = self._easy_apply_scope(page)
+        try:
+            choice = root.get_by_text(wanted, exact=False)
+            if choice.count():
+                choice.first.click(timeout=3000)
+                page.wait_for_timeout(300)
+        except Exception:
+            return
 
     def _question_label(self, el: Any) -> str:
         try:
@@ -1800,6 +1877,8 @@ class ApplyEngine:
         self._set(status="filling", message="Reading this Easy Apply step")
         self._capture_live(page)
         self._upload_resume(page, self._resume_path)
+        if self._easy_apply_resume_step(page) and not self._approved_resume_selected(page, self._resume_path):
+            self._upload_resume(page, self._resume_path)
         pending_fields = self._unanswered_easy_apply_fields(page)
         while not self._stop_event.is_set():
             still_pending: list[dict[str, Any]] = []
@@ -1863,6 +1942,10 @@ class ApplyEngine:
                 return
             if self._easy_apply_review_ready(page):
                 return
+            if self._easy_apply_resume_step(page) and not self._approved_resume_selected(page, self._resume_path):
+                self._upload_resume(page, self._resume_path)
+            if self._easy_apply_resume_step(page) and not self._approved_resume_selected(page, self._resume_path):
+                raise RuntimeError("The approved resume was not uploaded to this Easy Apply form.")
             advanced = self._advance_easy_apply(page)
             if self._easy_apply_review_ready(page):
                 return

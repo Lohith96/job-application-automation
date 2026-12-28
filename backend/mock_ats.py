@@ -143,7 +143,10 @@ EASY_APPLY_JOB_HTML = """
     </div>
     <div id="step-resume" hidden>
       <h3>Resume</h3>
-      <label>Upload resume <input id="resume" name="resume" type="file" /></label>
+      <p>Select or upload a resume in DOC, DOCX, or PDF format that is less than 2MB</p>
+      <label><input type="radio" name="resume_choice" value="Casey Resume.docx" checked /> Casey Resume.docx</label>
+      <label>Upload resume <input id="resume" name="resume" type="file" hidden /></label>
+      <p id="uploaded-resume" hidden></p>
       <button id="next-resume" type="button">Next</button>
     </div>
     <div id="step-questions" hidden>
@@ -201,10 +204,22 @@ EASY_APPLY_JOB_HTML = """
       fetch('/easy-apply-step', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step: 'contact' }) });
       show('step-resume', 2);
     };
+    document.getElementById('resume').onchange = () => {
+      const file = document.getElementById('resume').files[0];
+      const uploaded = document.getElementById('uploaded-resume');
+      if (!file) return;
+      uploaded.hidden = false;
+      uploaded.textContent = file.name;
+      const choice = document.querySelector('input[name="resume_choice"]');
+      choice.checked = false;
+      choice.value = file.name;
+      choice.parentElement.lastChild.textContent = ' ' + file.name;
+    };
     document.getElementById('next-resume').onclick = () => {
       const file = document.getElementById('resume').files[0];
       const data = new FormData();
       if (file) data.append('resume', file);
+      data.append('selected', file ? file.name : 'Casey Resume.docx');
       fetch('/easy-apply-resume', { method: 'POST', body: data });
       show('step-questions', 3);
     };
@@ -325,6 +340,7 @@ def create_mock_ats() -> FastAPI:
             content = await resume.read()
             state["last_upload"] = getattr(resume, "filename", "") or ""
             state["last_fields"] = {**state.get("last_fields", {}), "bytes": len(content)}
+        state["selected_resume"] = str(form.get("selected") or "")
         state["easy_apply_steps"].append({"step": "resume"})
         return {"ok": True}
 
