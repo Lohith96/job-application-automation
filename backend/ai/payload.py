@@ -4,6 +4,8 @@ import json
 import re
 from typing import Any
 
+from ..ats_gaps import analyze_ats_gaps, slots_text
+
 FORBIDDEN_MARKERS = (
     "<html",
     "<div",
@@ -26,13 +28,19 @@ JSON shape:
 {"summary":"...","bullets":[{"id":"bullet_7","text":"..."}],"skills":[{"id":"skill_30","text":"..."}]}
 """
 
-SUGGEST_PROMPT = """You review a tailored one-page resume against a job description.
+SUGGEST_PROMPT = """You write ATS resume suggestions from the JOB DESCRIPTION, not by paraphrasing the current resume.
+Goal: help this one-page resume pass an ATS screen for this job.
 Rules:
 - Return JSON only, no markdown.
+- Start from the job description: required skills, tools, and responsibilities an ATS would look for.
+- Use ats_gaps.surface_for_ats for JD terms the resume already supports under another name. Put those exact JD keywords into a skill line, summary, or bullet.
+- Use ats_gaps.jd_responsibilities to write extra resume points that cover missing JD duties, using only work already evidenced on the resume.
+- Do not invent employers, titles, metrics, tools, or duties. If a JD skill is in ats_gaps.do_not_claim, do not add it to the resume.
+- Do not return near-paraphrases of existing bullets or unchanged skill lines. If a line already covers the JD point, skip it.
 - Suggest changes only for existing slot ids.
-- Extra points must come from experience already on the resume. Do not invent employers, titles, or tools that are not evidenced.
-- Each extra point is a replacement candidate for one existing bullet, because the resume must stay one page.
+- Each extra point is a replacement candidate for one weaker existing bullet, because the resume must stay one page.
 - Keep suggested text similar in length to the line it would replace.
+- In each reason, name the job-description requirement the suggestion covers.
 JSON shape:
 {"changes":[{"id":"bullet_7","suggested":"...","reason":"..."}],"extra_points":[{"id":"extra_1","text":"...","reason":"...","suggested_replace_id":"bullet_12"}]}
 """
@@ -122,6 +130,7 @@ def build_suggest_payload(
     *,
     original: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    resume_text = f"{slots_text(original)} {slots_text(slots)}".strip()
     payload = {
         "task": "suggest_resume_changes",
         "jd": clean_jd_text(jd_text),
@@ -130,6 +139,7 @@ def build_suggest_payload(
             "bullets": slots.get("bullets") or [],
             "skills": slots.get("skills") or [],
         },
+        "ats_gaps": analyze_ats_gaps(jd_text, resume_text),
     }
     if original:
         payload["original"] = original

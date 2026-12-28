@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from ..ats_gaps import build_jd_suggestions
 from ..paths import DATA_DIR
 from ..settings_store import load_config
 from .payload import SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
@@ -150,7 +151,9 @@ class AIAdapter:
         instruction = (payload.get("instruction") or "").strip()
         current = payload.get("current") or {}
         if payload.get("task") == "suggest_resume_changes":
-            return json.dumps(self._mock_suggestions(slots, jd))
+            original = payload.get("original") if isinstance(payload.get("original"), dict) else None
+            built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
+            return json.dumps({"changes": built["changes"], "extra_points": built["extra_points"]})
 
         def rewrite(text: str, *, allow_append: bool) -> str:
             base = text.strip()
@@ -189,37 +192,6 @@ class AIAdapter:
             ],
         }
         return json.dumps(result)
-
-    def _mock_suggestions(self, slots: dict[str, Any], jd: str) -> dict[str, Any]:
-        bullets = [item for item in (slots.get("bullets") or []) if isinstance(item, dict)]
-        changes = []
-        if bullets:
-            first = bullets[0]
-            text = (first.get("text") or "").rstrip(".")
-            changes.append(
-                {
-                    "id": first.get("id"),
-                    "suggested": f"{text}, with clearer impact for this role.",
-                    "reason": "Make the opening bullet speak more directly to the job.",
-                }
-            )
-        extras = []
-        replace_ids = [item.get("id") for item in bullets[-3:]]
-        seeds = [
-            "Kept production changes reviewable with security and platform partners.",
-            "Documented incident runbooks so on-call engineers could restore service faster.",
-            "Reviewed infrastructure changes for least-privilege access before production.",
-        ]
-        for index, text in enumerate(seeds, start=1):
-            extras.append(
-                {
-                    "id": f"extra_{index}",
-                    "text": text,
-                    "reason": "Adds a concrete operating detail that supports the job description.",
-                    "suggested_replace_id": replace_ids[index - 1] if index - 1 < len(replace_ids) else "",
-                }
-            )
-        return {"changes": changes, "extra_points": extras}
 
     def _system_prompt(self, prompt: str) -> str:
         if "suggest_resume_changes" in prompt:

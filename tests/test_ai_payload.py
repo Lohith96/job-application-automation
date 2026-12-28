@@ -12,6 +12,8 @@ from backend.ai.adapter import (
 from backend.ai.payload import (
     FORBIDDEN_MARKERS,
     build_prompt,
+    build_suggest_payload,
+    build_suggest_prompt,
     build_tailor_payload,
     payload_token_estimate,
     validate_tailor_json,
@@ -32,6 +34,21 @@ def test_payload_contains_slots_not_markup(fixture_resume):
     prompt = build_prompt(payload)
     assert "word/document.xml" not in prompt
     assert "<w:r" not in prompt
+
+
+def test_suggest_payload_is_driven_by_jd_ats_gaps(fixture_resume):
+    parsed = parse_resume(fixture_resume)
+    payload = build_suggest_payload(
+        parsed.payload_slots(),
+        "Need Kubernetes, RDBMS, Node.JS, monitoring, and SQS.",
+        original=parsed.payload_slots(),
+    )
+    prompt = build_suggest_prompt(payload)
+    assert payload["task"] == "suggest_resume_changes"
+    assert "ats_gaps" in payload
+    assert "do_not_claim" in payload["ats_gaps"]
+    assert "JOB DESCRIPTION" in prompt
+    assert "ats_gaps" in prompt
 
 
 def test_validate_tailor_json_drops_unknown_slots():
