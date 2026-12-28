@@ -162,6 +162,11 @@ EASY_APPLY_JOB_HTML = """
         <label><input type="radio" name="years_role" value="No" /> No</label>
         <p id="years-error" hidden>This field is required</p>
       </fieldset>
+      <fieldset>
+        <legend>This role is not open for C2C or Visa Transfer. Are you a U.S. Citizen or Green Card Holder?</legend>
+        <label><input type="radio" name="citizen" value="Yes" required /> Yes</label>
+        <label><input type="radio" name="citizen" value="No" /> No</label>
+      </fieldset>
       <label>Why are you a fit for this cloud role?
         <textarea id="why_fit" name="why_fit" required></textarea>
       </label>
@@ -206,6 +211,7 @@ EASY_APPLY_JOB_HTML = """
     document.getElementById('next-questions').onclick = () => {
       const authorized = (document.querySelector('input[name="authorized"]:checked') || {}).value || '';
       const yearsRole = (document.querySelector('input[name="years_role"]:checked') || {}).value || '';
+      const citizen = (document.querySelector('input[name="citizen"]:checked') || {}).value || '';
       const salary = document.getElementById('salary').value;
       const whyFit = document.getElementById('why_fit').value;
       const unknown = document.getElementById('unknown_skill').value;
@@ -215,7 +221,7 @@ EASY_APPLY_JOB_HTML = """
         return;
       }
       yearsError.hidden = true;
-      if (!authorized || !salary || !whyFit || !unknown) {
+      if (!authorized || !citizen || !salary || !whyFit || !unknown) {
         return;
       }
       fetch('/easy-apply-step', {
@@ -225,6 +231,7 @@ EASY_APPLY_JOB_HTML = """
           step: 'questions',
           authorized,
           years_role: yearsRole,
+          citizen,
           salary,
           why_fit: whyFit,
           unknown_skill: unknown,
