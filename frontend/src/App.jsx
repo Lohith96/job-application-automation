@@ -1606,7 +1606,9 @@ export default function App() {
                     <p>The application asked something that is not in your profile or saved answers. Your reply is remembered for later applications.</p>
                     {(applyState.questions || []).map((question) => {
                       const detail = (applyState.question_fields || []).find((field) => field.question === question) || {};
-                      const options = detail.options || [];
+                      const options = (detail.options && detail.options.length)
+                        ? detail.options
+                        : (detail.kind === "checkbox" || detail.kind === "radio" ? ["Yes", "No"] : []);
                       return (
                         <div className="stack" key={question}>
                           <div>{question}</div>

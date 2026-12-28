@@ -1223,11 +1223,23 @@ class ApplyEngine:
                         }
                         return clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '');
                       };
+                      const nearbyText = (el) => {
+                        let node = el;
+                        for (let i = 0; i < 6 && node; i++) {
+                          const text = clean(node.innerText || '');
+                          if (text && text.length < 500) return text;
+                          node = node.parentElement;
+                        }
+                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element');
+                        return clean((group && group.innerText) || labelFor(el) || '');
+                      };
+                      const isOptional = (el) => /\\boptional\\b/i.test(nearbyText(el));
                       const isRequired = (el) => {
+                        const hay = nearbyText(el);
+                        if (/this field is required/i.test(hay)) return true;
+                        if (isOptional(el)) return false;
                         if (el.required || el.getAttribute('aria-required') === 'true') return true;
-                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element');
-                        const hay = ((group && group.innerText) || labelFor(el) || '');
-                        return /\\*/.test(hay) || /this field is required/i.test(hay);
+                        return /\\*/.test(hay);
                       };
                       const blankValue = (value) => {
                         const text = String(value || '').trim();
@@ -1312,6 +1324,7 @@ class ApplyEngine:
                             value: el.checked ? 'Yes' : '',
                             options: ['Yes', 'No'],
                             required: isRequired(el),
+                            optional: isOptional(el),
                           });
                           continue;
                         }
@@ -1489,11 +1502,14 @@ class ApplyEngine:
                 return self._radio_accepted(matched) or self._question_radio_accepted(page, field, option)
             if kind == "checkbox":
                 box = root.locator(f"input[type='checkbox'][name='{name}']").first if name else root.locator("input[type='checkbox']").first
-                if value.strip().lower() in {"yes", "true", "y", "1"}:
+                wanted_on = value.strip().lower() in {"yes", "true", "y", "1"}
+                if wanted_on:
                     box.check()
+                elif box.is_checked():
+                    box.uncheck()
                 self._capture_live(page)
                 self._pace()
-                return bool(box.is_checked()) if value.strip().lower() in {"yes", "true", "y", "1"} else True
+                return bool(box.is_checked()) if wanted_on else not bool(box.is_checked())
             target = None
             loc = root.locator("input, textarea, select")
             for i in range(loc.count()):
@@ -1670,10 +1686,24 @@ class ApplyEngine:
                 continue
             if resume_step and self._resume_choice_field(field):
                 continue
+            if self._optional_choice_can_stay(field) and not self._field_rejected(page, field):
+                continue
             if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
                 continue
             pending.append(field)
         return pending
+
+    def _optional_choice_can_stay(self, field: dict[str, Any]) -> bool:
+        if str(field.get("kind") or "") != "checkbox":
+            return False
+        label = str(field.get("label") or "")
+        optional = bool(field.get("optional")) or "optional" in label.lower() or not field.get("required")
+        if not optional:
+            return False
+        known = self._known_answer(label, load_profile())
+        if known and known.strip().lower() in {"yes", "true", "y", "1"}:
+            return False
+        return True
 
     def _field_rejected(self, page: Page, field: dict[str, Any]) -> bool:
         text = self._easy_apply_text(page).lower()

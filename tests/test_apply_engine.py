@@ -63,6 +63,22 @@ def test_easy_apply_url_and_contact_mapping():
     )
     assert kept == "yes"
     ENGINE._answers.pop(years_question, None)
+    optional_box = {
+        "kind": "checkbox",
+        "label": "Mark job as a top choice",
+        "value": "",
+        "options": ["Yes", "No"],
+        "required": False,
+        "optional": True,
+    }
+    assert ENGINE._optional_choice_can_stay(optional_box)
+    ENGINE._answers["Mark job as a top choice"] = "no"
+    assert ENGINE._optional_choice_can_stay(optional_box)
+    ENGINE._answers["Mark job as a top choice"] = "yes"
+    assert not ENGINE._optional_choice_can_stay(optional_box)
+    ENGINE._answers.pop("Mark job as a top choice", None)
+    required_box = {**optional_box, "required": True, "optional": False}
+    assert not ENGINE._optional_choice_can_stay(required_box)
 
 
 def test_linkedin_apply_reuses_fetch_browser():
@@ -462,6 +478,7 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
     assert "6+ years" in joined, questions
     assert "production incident" in joined, questions
     assert "why are you a fit" in joined, questions
+    assert "top choice" not in joined, questions
     ENGINE.submit_answers(
         {
             question: (

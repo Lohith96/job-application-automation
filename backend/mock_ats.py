@@ -168,6 +168,10 @@ EASY_APPLY_JOB_HTML = """
       <label>Describe a production incident you led that is not listed on your resume.
         <input id="unknown_skill" name="unknown_skill" required />
       </label>
+      <div class="fb-dash-form-element">
+        <p>Mark this job as a top choice (Optional)</p>
+        <label><input id="top-choice" name="top_choice" type="checkbox" /> Mark job as a top choice</label>
+      </div>
       <button id="next-questions" type="button">Review</button>
     </div>
     <div id="step-review" hidden>
