@@ -346,6 +346,7 @@ export default function App() {
   const [providers, setProviders] = useState([]);
   const [resume, setResume] = useState({ loaded: false });
   const [jobs, setJobs] = useState([]);
+  const [trackerStatus, setTrackerStatus] = useState("all");
   const [detail, setDetail] = useState(null);
   const [showDiff, setShowDiff] = useState(false);
   const [pastePrompt, setPastePrompt] = useState("");
@@ -513,6 +514,11 @@ export default function App() {
     setLandedSlotId("");
     setPlacementNote("");
   }, [detail?.job?.job_id, suggestionStamp]);
+
+  useEffect(() => {
+    if (view !== "tracker") return;
+    api.jobs(true).then((jobList) => setJobs(jobList.jobs || [])).catch(() => {});
+  }, [view]);
 
   useEffect(() => {
     setRemovedPoints([]);
@@ -1658,6 +1664,18 @@ export default function App() {
         {view === "tracker" && (
           <section className="card stack">
             <div className="row">
+              <label className="tracker-filter">
+                Status
+                <select value={trackerStatus} onChange={(e) => setTrackerStatus(e.target.value)}>
+                  <option value="all">All</option>
+                  <option value="applied">Applied</option>
+                  <option value="skipped">Skipped</option>
+                  <option value="resume_approved">Resume approved</option>
+                  <option value="tailored">Tailored</option>
+                  <option value="approved_jd">JD approved</option>
+                  <option value="new">New</option>
+                </select>
+              </label>
               <a className="btn" href="/api/tracker/export.csv">
                 Export CSV
               </a>
@@ -1670,17 +1688,29 @@ export default function App() {
                   <th>Role</th>
                   <th>Score</th>
                   <th>Status</th>
+                  <th>LinkedIn</th>
+                  <th>Job link</th>
                   <th>Resume</th>
                   <th>JD snapshot</th>
                 </tr>
               </thead>
               <tbody>
-                {jobs.map((job) => (
+                {jobs.filter((job) => trackerStatus === "all" || job.status === trackerStatus).map((job) => (
                   <tr key={job.job_id}>
                     <td>{job.company}</td>
                     <td>{job.role}</td>
                     <td>{job.fit_score}</td>
                     <td>{job.status}</td>
+                    <td>
+                      {job.linkedin_url ? (
+                        <a href={job.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a>
+                      ) : "—"}
+                    </td>
+                    <td>
+                      {job.job_url ? (
+                        <a href={job.job_url} target="_blank" rel="noreferrer">Job link</a>
+                      ) : "—"}
+                    </td>
                     <td>
                       {job.saved_resume_path || "—"}
                       {job.saved_pdf_path ? (

@@ -38,6 +38,22 @@ def test_tracker_snapshot_and_csv(tmp_path, fixture_resume):
     match = next(row for row in rows if row["job_id"] == "999001")
     assert match["company"] == "Early Warning"
     assert "Full JD snapshot" in match["jd_snapshot"]
+    assert stored["linkedin_url"] == "https://www.linkedin.com/jobs/view/999001"
+    assert stored["job_url"] == "https://www.linkedin.com/jobs/view/999001"
+    assert match["linkedin_url"] == stored["linkedin_url"]
+    assert match["job_url"] == stored["job_url"]
+    upsert_job(
+        {
+            "job_id": "999003",
+            "company": "Early Warning",
+            "role": "Skipped Cloud Engineer",
+            "url": "https://www.linkedin.com/jobs/view/999003",
+            "status": "skipped",
+        }
+    )
+    skipped = get_job("999003")
+    assert skipped["status"] == "skipped"
+    assert skipped["linkedin_url"].endswith("/999003")
 
 
 def test_resume_upload_tailor_approve_and_filename(fixture_resume, tmp_path):

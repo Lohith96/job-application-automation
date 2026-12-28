@@ -1018,6 +1018,7 @@ class ApplyEngine:
                 SESSION._page = nxt
                 SESSION._set(page_url=nxt.url)
             log_apply_event(self.state.job_id, "company_posting", nxt.url or "")
+            self._save_apply_links(nxt.url or "")
             return nxt
         except Exception:
             if not clicked:
@@ -1028,6 +1029,7 @@ class ApplyEngine:
             self._pace()
             nxt = self._wait_for_handoff_page(page, before)
             log_apply_event(self.state.job_id, "company_posting", nxt.url or "")
+            self._save_apply_links(nxt.url or "")
             return nxt
 
     def _dismiss_cookie_banner(self, page: Page) -> None:
@@ -1149,6 +1151,25 @@ class ApplyEngine:
             pass
         return nxt
 
+    def _save_apply_links(self, url: str) -> None:
+        job_id = str(self.state.job_id or "")
+        if not job_id:
+            return
+        fields: dict[str, str] = {}
+        if job_id.isdigit():
+            fields["linkedin_url"] = f"https://www.linkedin.com/jobs/view/{job_id}"
+        cleaned = (url or "").strip()
+        if cleaned and not is_linkedin_url(cleaned):
+            fields["job_url"] = cleaned
+        elif cleaned:
+            fields["job_url"] = cleaned
+        if not fields:
+            return
+        try:
+            update_job(job_id, **fields)
+        except KeyError:
+            return
+
     def _still_on_linkedin_job(self, page: Page) -> bool:
         url = page.url or ""
         if not is_linkedin_url(url):
@@ -1219,6 +1240,7 @@ class ApplyEngine:
             )
         if not is_linkedin_url(page.url or ""):
             log_apply_event(self.state.job_id, "company_posting", page.url or "")
+            self._save_apply_links(page.url or "")
         return page
 
     def _easy_apply_scope(self, page: Page) -> Any:
@@ -2295,6 +2317,7 @@ class ApplyEngine:
             increment_daily_apply()
             log_apply_event(job_id, "submitted", confirmation[:500])
             try:
+                self._save_apply_links(page.url or "")
                 update_job(
                     job_id,
                     status="applied",

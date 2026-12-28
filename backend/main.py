@@ -1008,6 +1008,8 @@ def tracker_csv():
         "company",
         "role",
         "url",
+        "linkedin_url",
+        "job_url",
         "location",
         "fit_score",
         "filter_flags",

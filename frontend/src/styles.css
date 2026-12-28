@@ -227,6 +227,8 @@ textarea { min-height: 110px; resize: vertical; }
 .resume-edit-actions { margin: 0; }
 .topbar-upload { min-width: 0; }
 .table-wrap { overflow-x: auto; }
+.tracker-filter { min-width: 180px; }
+.tracker-filter select { width: 100%; }
 .resume-line { margin: 0 0 8px; line-height: 1.4; }
 .resume-line.heading { color: var(--navy); font-weight: 700; letter-spacing: 0.04em; margin-top: 12px; }
 .resume-line.bullet { padding-left: 16px; }
