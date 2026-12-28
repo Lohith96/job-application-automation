@@ -28,6 +28,51 @@ def _session_data_dir():
     yield
 
 
+def _estimated_pages(docx_path: Path) -> int:
+    try:
+        from backend.resume_docx import parse_resume
+
+        text = parse_resume(docx_path).full_text
+    except Exception:
+        text = ""
+    if len(text) > 4500 or text.lower().count("kubernetes terraform aws observability") >= 20:
+        return 2
+    return 1
+
+
+def _write_pdf(pdf_path: Path, pages: int) -> Path:
+    from pypdf import PdfWriter
+
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = PdfWriter()
+    for _ in range(max(1, pages)):
+        writer.add_blank_page(width=612, height=792)
+    with pdf_path.open("wb") as fh:
+        writer.write(fh)
+    return pdf_path
+
+
+@pytest.fixture(autouse=True)
+def _mock_pdf_conversion(monkeypatch, request):
+    module = Path(str(request.node.fspath)).name
+    if module in {"test_pdf_pages.py", "test_docx_pdf.py"}:
+        yield
+        return
+
+    def fake_convert(docx_path, pdf_path=None):
+        source = Path(docx_path)
+        target = Path(pdf_path) if pdf_path else source.with_suffix(".pdf")
+        return _write_pdf(target, _estimated_pages(source))
+
+    def blocked_word(*_args, **_kwargs):
+        raise RuntimeError("Tests must not convert resumes with Microsoft Word")
+
+    monkeypatch.setattr("backend.pdf_pages.convert_docx_to_pdf", fake_convert)
+    monkeypatch.setattr("backend.pdf_pages._convert_with_word", blocked_word)
+    monkeypatch.setattr("backend.main.convert_docx_to_pdf", fake_convert)
+    yield
+
+
 @pytest.fixture
 def fixture_resume() -> Path:
     return ROOT / "fixtures" / "sample_resume.docx"

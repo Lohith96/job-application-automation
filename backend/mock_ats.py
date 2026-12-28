@@ -33,11 +33,27 @@ SIGNUP_HTML = """
 </body></html>
 """
 
+HIDDEN_RECAPTCHA = """
+  <script>window.recaptchaSiteKey = "recaptcha-test-key";</script>
+  <iframe src="/recaptcha/anchor" title="reCAPTCHA" hidden></iframe>
+  <iframe src="/recaptcha/challenge" title="recaptcha challenge expires in two minutes" hidden></iframe>
+"""
+
+CAPTCHA_HTML = """
+<!doctype html>
+<html><head><title>CAPTCHA</title></head>
+<body>
+  <h1>Please complete the CAPTCHA to verify you are human</h1>
+  <iframe src="/recaptcha/challenge" title="recaptcha challenge" width="400" height="480"></iframe>
+</body></html>
+"""
+
 APPLY_HTML = """
 <!doctype html>
 <html><head><title>Apply</title></head>
 <body>
   <h1>Apply for Senior Cloud Engineer</h1>
+""" + HIDDEN_RECAPTCHA + """
   <form id="apply-form" method="post" action="/apply" enctype="multipart/form-data">
     <label>Full name <input name="full_name" id="full_name" /></label>
     <label>Email <input name="email" id="email" type="email" /></label>
@@ -93,6 +109,7 @@ COMPANY_APPLY_HTML = """
 <html><head><title>Company apply</title></head>
 <body>
   <h1>Apply for Senior Cloud Engineer</h1>
+""" + HIDDEN_RECAPTCHA + """
   <form id="apply-form" method="post" action="/company-apply" enctype="multipart/form-data">
     <label>Full name <input name="full_name" id="full_name" /></label>
     <label>Email <input name="email" id="email" type="email" /></label>
@@ -388,6 +405,14 @@ def create_mock_ats() -> FastAPI:
             name=full_name,
             email=email,
         )
+
+    @app.get("/captcha", response_class=HTMLResponse)
+    def captcha_page():
+        return CAPTCHA_HTML
+
+    @app.get("/recaptcha/{name}", response_class=HTMLResponse)
+    def recaptcha_frame(name: str):
+        return "<html><body>recaptcha</body></html>"
 
     @app.get("/apply", response_class=HTMLResponse)
     def apply_page(request: Request):

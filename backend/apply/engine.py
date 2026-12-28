@@ -398,6 +398,50 @@ class ApplyEngine:
         self._last_idle_capture = now
         self._capture_live(page)
 
+    def _choose_autocomplete_option(self, page: Page, el: Any, value: str) -> None:
+        wanted = str(value or "").strip()
+        if not wanted:
+            return
+        try:
+            role = (el.get_attribute("role") or "").lower()
+            placeholder = (el.get_attribute("placeholder") or "").lower()
+            klass = (el.get_attribute("class") or "").lower()
+        except Exception:
+            return
+        if role != "combobox" and "start typing" not in placeholder and "autocomplete" not in klass:
+            return
+        try:
+            page.wait_for_timeout(700)
+            options = page.locator("[role='option']")
+            best = None
+            best_score = -1
+            for i in range(min(options.count(), 12)):
+                option = options.nth(i)
+                try:
+                    if not option.is_visible():
+                        continue
+                    text = re.sub(r"\s+", " ", option.inner_text() or "").strip()
+                except Exception:
+                    continue
+                if not text:
+                    continue
+                lowered = text.lower()
+                score = 0
+                if lowered == wanted.lower():
+                    score = 3
+                elif wanted.lower() in lowered or lowered in wanted.lower():
+                    score = 2
+                elif any(part and part in lowered for part in wanted.lower().split(",")[:1]):
+                    score = 1
+                if score > best_score:
+                    best = option
+                    best_score = score
+            if best is not None and best_score > 0:
+                best.click(timeout=3000)
+                page.wait_for_timeout(250)
+        except Exception:
+            return
+
     def _write_value(self, el: Any, value: str) -> None:
         text = str(value)
         if self._headed:
@@ -475,6 +519,59 @@ class ApplyEngine:
                     return None
         return wall
 
+    def _visible_captcha_challenge(self, page: Page) -> bool:
+        body = ""
+        try:
+            body = (page.inner_text("body") or "").lower()
+        except Exception:
+            body = ""
+        if any(
+            token in body
+            for token in (
+                "i'm not a robot",
+                "i am not a robot",
+                "verify you are human",
+                "complete the captcha",
+                "please complete the captcha",
+            )
+        ):
+            return True
+        selectors = (
+            "iframe[src*='recaptcha']",
+            "iframe[src*='hcaptcha']",
+            "iframe[src*='captcha']",
+            "iframe[title*='captcha']",
+            "iframe[title*='recaptcha']",
+            "#captcha-internal",
+        )
+        for sel in selectors:
+            loc = page.locator(sel)
+            try:
+                count = loc.count()
+            except Exception:
+                continue
+            for i in range(count):
+                node = loc.nth(i)
+                try:
+                    if not node.is_visible():
+                        continue
+                    title = (node.get_attribute("title") or "").lower()
+                    src = (node.get_attribute("src") or "").lower()
+                    if "badge" in title:
+                        continue
+                    box = node.bounding_box() or {}
+                    width = float(box.get("width") or 0)
+                    height = float(box.get("height") or 0)
+                    if "challenge" in title and width >= 80 and height >= 80:
+                        return True
+                    if ("anchor" in src or "hcaptcha" in src) and width >= 280 and height >= 70:
+                        return True
+                    if (node.get_attribute("id") or "") == "captcha-internal" and width >= 80 and height >= 40:
+                        return True
+                except Exception:
+                    continue
+        return False
+
     def _page_text(self, page: Page) -> str:
         try:
             html = page.content()
@@ -494,10 +591,7 @@ class ApplyEngine:
                 if wall in {"signin", "signup"} and page.locator("input[type='password']").count() == 0:
                     wall = None
             if wall == "captcha":
-                challenge = page.locator(
-                    "iframe[src*='captcha'], iframe[src*='recaptcha'], iframe[title*='captcha'], #captcha-internal"
-                )
-                if challenge.count() == 0:
+                if not self._visible_captcha_challenge(page):
                     wall = "signin" if page.locator("input[type='password']").count() else None
             wall = self._linkedin_wall(page, wall)
             if not wall:
@@ -604,6 +698,7 @@ class ApplyEngine:
                             pass
                     else:
                         self._write_value(el, value)
+                        self._choose_autocomplete_option(page, el, value)
                     self._capture_live(page)
                     self._pace()
             except Exception:
@@ -693,14 +788,46 @@ class ApplyEngine:
 
     def _resume_file_input(self, scope: Any) -> Any | None:
         file_inputs = scope.locator("input[type='file']")
+        ranked: list[tuple[int, Any]] = []
         for i in range(file_inputs.count()):
             candidate = file_inputs.nth(i)
             try:
-                if candidate.evaluate("e => !e.disabled"):
-                    return candidate
+                if candidate.evaluate("e => !!e.disabled"):
+                    continue
             except Exception:
-                return candidate
-        return None
+                pass
+            nearby = ""
+            try:
+                nearby = str(
+                    candidate.evaluate(
+                        """e => {
+                          const bits = [
+                            e.getAttribute('id') || '',
+                            e.getAttribute('name') || '',
+                            e.getAttribute('aria-label') || '',
+                          ];
+                          let node = e;
+                          for (let i = 0; i < 5 && node; i++) {
+                            bits.push(node.innerText || '');
+                            node = node.parentElement;
+                          }
+                          return bits.join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
+                        }"""
+                    )
+                    or ""
+                )
+            except Exception:
+                nearby = ""
+            score = 0
+            if "autofill" in nearby:
+                score -= 5
+            if "resume" in nearby or "cv" in nearby:
+                score += 5
+            ranked.append((score, candidate))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        return ranked[0][1]
 
     def _select_approved_resume(self, page: Page, resume_path: str) -> None:
         wanted = Path(resume_path).name
@@ -719,14 +846,25 @@ class ApplyEngine:
         try:
             label = el.evaluate(
                 """e => {
+                  const clean = (text) => String(text || '').replace(/\\s+/g, ' ').replace(/\\*+$/g, '').trim();
+                  const generic = (text) => /^(type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
                   const id = e.id;
                   if (id) {
-                    const lab = document.querySelector(`label[for="${id}"]`);
-                    if (lab) return lab.innerText;
+                    const lab = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+                    if (lab && clean(lab.innerText) && !generic(lab.innerText)) return clean(lab.innerText);
                   }
                   const parent = e.closest('label');
-                  if (parent) return parent.innerText;
-                  return e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('name') || '';
+                  if (parent && clean(parent.innerText) && !generic(parent.innerText)) return clean(parent.innerText);
+                  const entry = e.closest('.ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"], fieldset, [role="group"], [role="radiogroup"]');
+                  if (entry) {
+                    const first = clean((entry.innerText || '').split('\\n')[0]);
+                    if (first && !generic(first) && first.length < 240) return first;
+                  }
+                  const aria = clean(e.getAttribute('aria-label') || '');
+                  if (aria && !generic(aria)) return aria;
+                  const placeholder = clean(e.getAttribute('placeholder') || '');
+                  if (placeholder && !generic(placeholder)) return placeholder;
+                  return clean(e.getAttribute('name') || '');
                 }"""
             )
         except Exception:
@@ -1332,6 +1470,7 @@ class ApplyEngine:
                           return rect.width > 0 && rect.height > 0;
                         });
                       };
+                      const genericPrompt = (text) => /^(type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
                       const labelFor = (el) => {
                         const labelledBy = el.getAttribute('aria-labelledby');
                         if (labelledBy) {
@@ -1339,30 +1478,33 @@ class ApplyEngine:
                             const node = document.getElementById(id);
                             return node ? node.innerText : '';
                           }).join(' ');
-                          if (clean(text) && !optionOnly(text)) return clean(text);
+                          if (clean(text) && !optionOnly(text) && !genericPrompt(text)) return clean(text);
                         }
-                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element');
+                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element, .ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"]');
                         if (group) {
                           const legend = group.querySelector('legend, [role="heading"], h3, h4, .fb-dash-form-element__label, label.fb-dash-form-element__label');
-                          if (legend && clean(legend.innerText) && !optionOnly(legend.innerText)) return clean(legend.innerText);
+                          if (legend && clean(legend.innerText) && !optionOnly(legend.innerText) && !genericPrompt(legend.innerText)) return clean(legend.innerText);
+                          const first = clean((group.innerText || '').split('\\n')[0]);
+                          if (first && !optionOnly(first) && !genericPrompt(first) && first.length < 240) return first;
                           const question = [...group.querySelectorAll('span, p, legend, label, h3, h4')]
                             .map((node) => clean(node.innerText))
-                            .find((text) => text && !optionOnly(text) && text.length > 8);
+                            .find((text) => text && !optionOnly(text) && !genericPrompt(text) && text.length > 2);
                           if (question) return question;
                         }
                         if (el.id) {
                           const lab = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-                          if (lab && clean(lab.innerText) && !optionOnly(lab.innerText)) return clean(lab.innerText);
+                          if (lab && clean(lab.innerText) && !optionOnly(lab.innerText) && !genericPrompt(lab.innerText)) return clean(lab.innerText);
                         }
                         const parent = el.closest('label');
-                        if (parent && clean(parent.innerText) && !optionOnly(parent.innerText)) return clean(parent.innerText);
+                        if (parent && clean(parent.innerText) && !optionOnly(parent.innerText) && !genericPrompt(parent.innerText)) return clean(parent.innerText);
                         let node = (group || el).previousElementSibling;
                         while (node) {
                           const text = clean(node.innerText);
-                          if (text && text.length > 8 && !optionOnly(text) && !/^(back|next|review)$/i.test(text)) return text;
+                          if (text && text.length > 2 && !optionOnly(text) && !genericPrompt(text) && !/^(back|next|review)$/i.test(text)) return text;
                           node = node.previousElementSibling;
                         }
-                        return clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '');
+                        const fallback = clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '');
+                        return genericPrompt(fallback) ? '' : fallback;
                       };
                       const nearbyText = (el) => {
                         let node = el;
@@ -1391,6 +1533,8 @@ class ApplyEngine:
                         if (['hidden', 'submit', 'button', 'file', 'password'].includes(typ)) continue;
                         if (!visibleEnough(el)) continue;
                         if (el.closest('header, nav, footer, [role="banner"]')) continue;
+                        const ident = `${el.getAttribute('name') || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+                        if (ident.includes('recaptcha') || ident.includes('captcha')) continue;
                         if (typ === 'radio') {
                           const name = el.getAttribute('name') || labelFor(el);
                           if (seenRadio.has(name)) continue;
@@ -1694,6 +1838,7 @@ class ApplyEngine:
                         pass
             else:
                 self._write_value(target, value)
+                self._choose_autocomplete_option(page, target, value)
             self._capture_live(page)
             self._pace()
             current = ""
@@ -2002,58 +2147,41 @@ class ApplyEngine:
         return fields
 
     def _answer_questions(self, page: Page) -> None:
+        self._complete_application_fields(page)
+
+    def _complete_application_fields(self, page: Page) -> None:
         profile = load_profile()
-        asked_model = False
-        while True:
-            pending: list[str] = []
-            pending_fields: list[dict[str, Any]] = []
-            for el in self._screening_fields(page):
-                try:
-                    current = el.input_value()
-                    if current.strip():
-                        continue
-                    label = self._question_label(el)
-                    answer = self._known_answer(label, profile)
-                    if answer:
-                        self._write_value(el, answer)
-                        self._capture_live(page)
-                        self._pace()
-                    elif label and label not in pending:
-                        pending.append(label)
-                        pending_fields.append({"label": label, "kind": "text", "options": []})
-                except Exception:
+        self._set(status="filling", message="Reading the application form")
+        self._capture_live(page)
+        pending_fields = self._unanswered_easy_apply_fields(page)
+        while not self._stop_event.is_set():
+            still_pending: list[dict[str, Any]] = []
+            for field in pending_fields:
+                known = self._known_easy_apply_answer(field, profile)
+                if known and self._fill_easy_apply_field(page, field, known):
                     continue
-            if pending_fields and not asked_model:
-                asked_model = True
-                self._set(status="filling", message="Asking the configured model about this application step")
-                modeled = self._ask_model_for_answers(pending_fields)
-                still_pending: list[str] = []
-                for label in pending:
-                    answer = modeled.get(label) or ""
-                    if not answer:
-                        for question, value in modeled.items():
-                            if normalize_question(question) == normalize_question(label):
-                                answer = value
-                                break
-                    if not answer:
-                        still_pending.append(label)
-                        continue
-                    for el in self._screening_fields(page):
-                        try:
-                            if self._question_label(el) == label and not el.input_value().strip():
-                                self._write_value(el, answer)
-                                self._capture_live(page)
-                                self._pace()
-                                break
-                        except Exception:
-                            continue
-                pending = still_pending
-            if not pending:
-                self._set(questions=[])
-                return
-            self._pause_for_questions(page, pending)
+                still_pending.append(field)
+            pending_fields = still_pending or self._unanswered_easy_apply_fields(page)
+            if not pending_fields:
+                break
+            labels = [str(field.get("label") or "question") for field in pending_fields]
+            self._pause_for_questions(page, labels, pending_fields)
             if self._stop_event.is_set():
                 return
+            current_fields = {
+                normalize_question(str(field.get("label") or "")): field
+                for field in self._read_easy_apply_fields(page)
+            }
+            refreshed: list[dict[str, Any]] = []
+            for field in pending_fields:
+                label = str(field.get("label") or "").strip()
+                refreshed.append(current_fields.get(normalize_question(label), field))
+            pending_fields = [
+                field
+                for field in refreshed
+                if not self._easy_apply_field_answered(field)
+            ]
+        self._set(questions=[], question_fields=[])
 
     def _profile_answer(self, question: str, profile: dict[str, Any]) -> str:
         q = (question or "").lower()
@@ -2085,24 +2213,34 @@ class ApplyEngine:
                     }
                 )
             return fields
-        loc = page.locator("input, textarea, select")
-        for i in range(loc.count()):
-            el = loc.nth(i)
-            try:
-                tag = el.evaluate("e => e.tagName.toLowerCase()")
-                typ = (el.get_attribute("type") or "").lower()
-                if typ in {"hidden", "submit", "button", "file", "checkbox", "radio", "password"}:
-                    continue
-                if self._non_application_field(el):
-                    continue
-                label = self._question_label(el)
-                if tag == "select":
-                    value = el.input_value()
-                else:
-                    value = el.input_value()
-                fields.append({"label": label or f"field {i + 1}", "value": value or ""})
-            except Exception:
+        for field in self._read_easy_apply_fields(page):
+            label = str(field.get("label") or "").strip()
+            if not label:
                 continue
+            fields.append({"label": label, "value": str(field.get("value") or "")})
+        resume_name = ""
+        try:
+            resume_name = str(
+                page.evaluate(
+                    """() => {
+                      const inputs = [...document.querySelectorAll('input[type="file"]')];
+                      const ranked = inputs.map((input) => {
+                        const host = input.closest('.ashby-application-form-field-entry, [class*="field-entry"], label, div') || input.parentElement;
+                        const nearby = String((host && host.innerText) || '').toLowerCase();
+                        const file = input.files && input.files[0] ? input.files[0].name : '';
+                        const score = (nearby.includes('autofill') ? -5 : 0) + ((nearby.includes('resume') || (input.id || '').includes('resume')) ? 5 : 0);
+                        return { file, score };
+                      }).filter((item) => item.file);
+                      ranked.sort((a, b) => b.score - a.score);
+                      return ranked.length ? ranked[0].file : '';
+                    }"""
+                )
+                or ""
+            )
+        except Exception:
+            resume_name = ""
+        if resume_name:
+            fields.append({"label": "Resume", "value": resume_name})
         return fields
 
     def _apply_review_edits(self, page: Page) -> None:
@@ -2291,7 +2429,7 @@ class ApplyEngine:
                 self._set(status="uploading", message="Uploading tailored resume")
                 self._upload_resume(page, self._resume_path)
                 self._set(status="filling", message="Checking application questions")
-                self._answer_questions(page)
+                self._complete_application_fields(page)
             self._capture_live(page)
             self._wait_if_wall(page)
             if self._stop_event.is_set():
