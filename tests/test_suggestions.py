@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from backend.db import init_db, upsert_job
 from tests.test_ats_gaps import CLICKHOUSE_JD
 from backend.main import app
-from backend.resume_docx import parse_resume
+from backend.resume_docx import compare_formatting, parse_resume
 from backend.settings_store import save_config
 
 
@@ -254,3 +254,90 @@ def test_drag_resume_points_update_preview_and_page_count(fixture_resume, tmp_pa
     )
     assert invented.status_code == 400
     assert "does not already support" in invented.json()["detail"]
+
+
+def test_preview_line_edit_updates_docx_preview_and_page_count(fixture_resume, tmp_path):
+    init_db()
+    save_config({"ai_provider": "mock", "output_dir": str(tmp_path / "jobs"), "save_pdf": True})
+    client = TestClient(app)
+    with fixture_resume.open("rb") as fh:
+        uploaded = client.post(
+            "/api/resume/upload",
+            files={
+                "file": (
+                    "sample_resume.docx",
+                    fh,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+    assert uploaded.status_code == 200, uploaded.text
+    upsert_job(
+        {
+            "job_id": "999204",
+            "company": "Early Warning",
+            "role": "Senior Cloud Engineer",
+            "url": "https://example.com/apply",
+            "jd_snapshot": CLICKHOUSE_JD,
+            "fit_score": 80,
+            "status": "new",
+        }
+    )
+    tailored = client.post("/api/jobs/999204/approve-jd")
+    assert tailored.status_code == 200, tailored.text
+    before = client.get("/api/jobs/999204").json()
+    bullet = next(
+        line for line in before["tailored_resume"]["paragraphs"]
+        if str(line.get("slot_id") or "").startswith("bullet_")
+    )
+    edited = f"{bullet['text'].rstrip('.')} Edited on the preview."
+    saved = client.post(
+        "/api/jobs/999204/resume-points",
+        json={"action": "edit_line", "text": edited, "target_id": bullet["slot_id"]},
+    )
+    assert saved.status_code == 200, saved.text
+    preview = " ".join(line["text"] for line in client.get("/api/jobs/999204").json()["tailored_resume"]["paragraphs"])
+    assert edited in preview
+    from backend.paths import DATA_DIR
+
+    tailored_path = DATA_DIR / "tailored" / "999204.docx"
+    parsed = parse_resume(tailored_path)
+    assert edited in parsed.full_text
+    report = compare_formatting(fixture_resume, tailored_path)
+    assert report["identical_formatting"], report["mismatches"]
+    header = next(
+        line for line in before["tailored_resume"]["paragraphs"]
+        if line.get("kind") == "other" and str(line.get("text") or "").strip()
+    )
+    header_edit = f"{header['text'].rstrip()} Preview header edit"
+    header_saved = client.post(
+        "/api/jobs/999204/resume-points",
+        json={"action": "edit_line", "text": header_edit, "target_id": f"para_{header['index']}"},
+    )
+    assert header_saved.status_code == 200, header_saved.text
+    after_header = " ".join(
+        line["text"] for line in client.get("/api/jobs/999204").json()["tailored_resume"]["paragraphs"]
+    )
+    assert header_edit in after_header
+    overflow = client.post(
+        "/api/jobs/999204/resume-points",
+        json={
+            "action": "edit_line",
+            "text": " ".join(["Kubernetes Terraform AWS observability platform engineering"] * 80),
+            "target_id": bullet["slot_id"],
+        },
+    )
+    assert overflow.status_code == 200, overflow.text
+    assert overflow.json()["result"]["pages"] > 1
+    assert overflow.json()["result"]["over_page"] is True
+    empty = client.post(
+        "/api/jobs/999204/resume-points",
+        json={"action": "edit_line", "text": "   ", "target_id": bullet["slot_id"]},
+    )
+    assert empty.status_code == 400
+    heading = next(line for line in before["tailored_resume"]["paragraphs"] if line.get("kind") == "heading")
+    blocked = client.post(
+        "/api/jobs/999204/resume-points",
+        json={"action": "edit_line", "text": "CHANGED HEADING", "target_id": f"para_{heading['index']}"},
+    )
+    assert blocked.status_code == 400
