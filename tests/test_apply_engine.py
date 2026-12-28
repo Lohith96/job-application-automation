@@ -11,6 +11,7 @@ import uvicorn
 from backend.apply.answers import answers_path, load_answers
 from backend.apply.easy_apply import choose_option, is_linkedin_easy_apply_url, national_phone, option_matches, profile_value_for_field
 from backend.apply.engine import ENGINE, detect_wall, linkedin_job_id, uses_shared_linkedin_browser
+from backend.profile_contact import usable_apply_profile
 from backend.linkedin_signed import SESSION, is_linkedin_url
 from backend.db import get_job, init_db, update_job, upsert_job
 from backend.paths import DATA_DIR
@@ -36,15 +37,31 @@ def test_easy_apply_url_and_contact_mapping():
     )
     assert not is_linkedin_easy_apply_url("https://www.linkedin.com/jobs/view/4505591886/")
     profile = {
+        "email": "casey.applicant@apply.test",
+        "phone": "+1 (415) 014-8821",
+        "location": "United States",
+        "full_name": "Casey Applicant",
+    }
+    assert national_phone(profile["phone"]) == "4150148821"
+    assert profile_value_for_field("Email address", profile) == "casey.applicant@apply.test"
+    assert profile_value_for_field("Phone country code", profile) == "United States (+1)"
+    assert profile_value_for_field("Mobile phone number", profile) == "4150148821"
+    sample = {
         "email": "alex.example@email.com",
         "phone": "+1 (555) 010-0100",
         "location": "United States",
         "full_name": "Alex Example",
+        "linkedin_url": "https://www.linkedin.com/in/example",
     }
-    assert national_phone(profile["phone"]) == "5550100100"
-    assert profile_value_for_field("Email address", profile) == "alex.example@email.com"
-    assert profile_value_for_field("Phone country code", profile) == "United States (+1)"
-    assert profile_value_for_field("Mobile phone number", profile) == "5550100100"
+    cleaned = usable_apply_profile(sample)
+    assert cleaned["full_name"] == ""
+    assert cleaned["email"] == ""
+    assert cleaned["phone"] == ""
+    assert cleaned["linkedin_url"] == ""
+    assert profile_value_for_field("Email address", sample) == ""
+    assert profile_value_for_field("Mobile phone number", sample) == ""
+    assert profile_value_for_field("Full name", sample) == ""
+    assert profile_value_for_field("LinkedIn", sample) == ""
     years_question = (
         "Do you have at least 6+ years of experience in software development, "
         "DevOps, cloud operations, systems administration, or a related technical role?"
@@ -166,9 +183,9 @@ def test_hidden_ashby_recaptcha_is_not_a_wall(fixture_resume, tmp_path):
         stored.unlink()
     save_profile(
         {
-            "full_name": "Alex Example",
-            "email": "alex.example@email.com",
-            "phone": "+1 (555) 010-0100",
+            "full_name": "Casey Applicant",
+            "email": "casey.applicant@apply.test",
+            "phone": "+1 (415) 014-8821",
             "location": "United States",
             "requires_sponsorship": False,
             "salary_expectation": "160000",
@@ -227,10 +244,10 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
         stored.unlink()
     save_profile(
         {
-            "full_name": "Alex Example",
-            "email": "alex.example@email.com",
-            "phone": "+1 (555) 010-0100",
-            "linkedin_url": "https://www.linkedin.com/in/example",
+            "full_name": "Casey Applicant",
+            "email": "casey.applicant@apply.test",
+            "phone": "+1 (415) 014-8821",
+            "linkedin_url": "https://www.linkedin.com/in/casey-applicant",
             "work_authorization": "Authorized to work in the United States",
             "salary_expectation": "160000",
         }
@@ -400,10 +417,10 @@ def test_offsite_apply_clicks_continue_and_opens_company_form(fixture_resume, tm
         stored.unlink()
     save_profile(
         {
-            "full_name": "Alex Example",
-            "email": "alex.example@email.com",
-            "phone": "+1 (555) 010-0100",
-            "linkedin_url": "https://www.linkedin.com/in/example",
+            "full_name": "Casey Applicant",
+            "email": "casey.applicant@apply.test",
+            "phone": "+1 (415) 014-8821",
+            "linkedin_url": "https://www.linkedin.com/in/casey-applicant",
             "work_authorization": "Authorized to work in the United States",
             "salary_expectation": "160000",
         }
@@ -499,10 +516,10 @@ def test_offsite_apply_ignores_similar_job_cards(fixture_resume, tmp_path):
         stored.unlink()
     save_profile(
         {
-            "full_name": "Alex Example",
-            "email": "alex.example@email.com",
-            "phone": "+1 (555) 010-0100",
-            "linkedin_url": "https://www.linkedin.com/in/example",
+            "full_name": "Casey Applicant",
+            "email": "casey.applicant@apply.test",
+            "phone": "+1 (415) 014-8821",
+            "linkedin_url": "https://www.linkedin.com/in/casey-applicant",
             "work_authorization": "Authorized to work in the United States",
             "salary_expectation": "160000",
         }
@@ -595,10 +612,10 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
     save_config({"ai_provider": "mock"})
     save_profile(
         {
-            "full_name": "Alex Example",
-            "email": "alex.example@email.com",
-            "phone": "+1 (555) 010-0100",
-            "linkedin_url": "https://www.linkedin.com/in/example",
+            "full_name": "Casey Applicant",
+            "email": "casey.applicant@apply.test",
+            "phone": "+1 (415) 014-8821",
+            "linkedin_url": "https://www.linkedin.com/in/casey-applicant",
             "location": "United States",
             "work_authorization": "Authorized to work in the United States",
             "requires_sponsorship": False,
