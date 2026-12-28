@@ -153,7 +153,13 @@ class AIAdapter:
         if payload.get("task") == "suggest_resume_changes":
             original = payload.get("original") if isinstance(payload.get("original"), dict) else None
             built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
-            return json.dumps({"changes": built["changes"], "extra_points": built["extra_points"]})
+            return json.dumps(
+                {
+                    "changes": built["changes"],
+                    "extra_points": built["extra_points"],
+                    "optional_points": built.get("optional_points") or [],
+                }
+            )
 
         def rewrite(text: str, *, allow_append: bool) -> str:
             base = text.strip()

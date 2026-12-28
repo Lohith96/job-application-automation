@@ -142,8 +142,8 @@ def _refresh_suggestions(job_id: str, slots: dict[str, Any], jd_text: str) -> di
         update_job(job_id, suggestions_json={})
         return {"mode": "paste", "prompt": suggestion_prompt(slots, jd_text, parsed.payload_slots())}
     except (AIError, ValueError, TailorError) as exc:
-        update_job(job_id, suggestions_json={"changes": [], "extra_points": []})
-        return {"mode": "error", "detail": str(exc), "changes": [], "extra_points": []}
+        update_job(job_id, suggestions_json={"changes": [], "extra_points": [], "optional_points": []})
+        return {"mode": "error", "detail": str(exc), "changes": [], "extra_points": [], "optional_points": []}
     update_job(job_id, suggestions_json=suggestions)
     return {"mode": "auto", **suggestions}
 
@@ -737,7 +737,7 @@ def paste_suggestions(job_id: str, body: PasteRequest) -> dict[str, Any]:
         allowed_ids=allowed,
         pasted_json=pasted,
     )
-    if not suggestions["changes"] and not suggestions["extra_points"]:
+    if not suggestions["changes"] and not suggestions["extra_points"] and not suggestions.get("optional_points"):
         raise HTTPException(400, "The pasted suggestions JSON did not include any usable changes or extra points.")
     job = update_job(job_id, suggestions_json=suggestions)
     return {"job": job, "suggestions": {"mode": "paste", **suggestions}}

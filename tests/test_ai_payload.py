@@ -49,6 +49,8 @@ def test_suggest_payload_is_driven_by_jd_ats_gaps(fixture_resume):
     assert "do_not_claim" in payload["ats_gaps"]
     assert "JOB DESCRIPTION" in prompt
     assert "ats_gaps" in prompt
+    assert "optional_points" in prompt
+    assert "full resume bullets" in prompt
 
 
 def test_validate_tailor_json_drops_unknown_slots():

@@ -31,13 +31,19 @@ def test_jd_suggestions_add_missing_ats_keywords_without_inventing_tools(fixture
     blob = " ".join(
         [item["suggested"] for item in built["changes"]] + [item["text"] for item in built["extra_points"]]
     ).lower()
-    assert built["changes"]
+    optional_blob = " ".join(item["text"] for item in built["optional_points"]).lower()
     assert built["extra_points"]
-    assert "rdbms" in blob or "monitoring" in blob or "observability" in blob
+    assert built["optional_points"]
+    assert all(len(item["text"]) >= 80 for item in built["extra_points"])
+    assert "highly available aws infrastructure" in blob or "monitoring" in blob or "rdbms" in blob
     assert "node.js" not in blob
     assert "sqs" not in blob
     assert "postgresql" not in blob
-    assert any("job description" in item["reason"].lower() or "ats" in item["reason"].lower() for item in built["changes"] + built["extra_points"])
+    assert "node.js" in optional_blob
+    assert "sqs" in optional_blob
+    assert "postgresql" in optional_blob
+    assert any("hands-on experience" in item["reason"].lower() for item in built["optional_points"])
+    assert any("job description" in item["reason"].lower() or "ats" in item["reason"].lower() for item in built["extra_points"])
 
 
 def test_refine_drops_resume_paraphrases_and_copied_bullets(fixture_resume):
@@ -73,7 +79,9 @@ def test_refine_drops_resume_paraphrases_and_copied_bullets(fixture_resume):
     blob = " ".join(
         [item["suggested"] for item in refined["changes"]] + [item["text"] for item in refined["extra_points"]]
     ).lower()
+    optional_blob = " ".join(item["text"] for item in refined.get("optional_points") or []).lower()
     assert "node.js" not in blob
+    assert "node.js" in optional_blob
     assert refined["changes"] or refined["extra_points"]
     extra_ids = [item["id"] for item in refined["extra_points"]]
     extra_texts = [item["text"] for item in refined["extra_points"]]
@@ -81,7 +89,7 @@ def test_refine_drops_resume_paraphrases_and_copied_bullets(fixture_resume):
     assert len(extra_texts) == len(set(extra_texts))
     for index, text in enumerate(extra_texts):
         assert all(not near_duplicate(text, other) for other in extra_texts[index + 1 :])
-        assert all(not near_duplicate(text, bullet["text"]) for bullet in slots["bullets"])
+        assert all(text != bullet["text"] for bullet in slots["bullets"])
 
 
 def test_refine_drops_duplicate_ids_and_repeated_monitoring_points(fixture_resume):

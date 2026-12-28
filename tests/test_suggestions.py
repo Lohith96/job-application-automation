@@ -40,19 +40,17 @@ def test_suggestions_keep_and_replace_update_the_docx(fixture_resume, tmp_path):
     assert tailored.status_code == 200, tailored.text
     suggestions = tailored.json()["suggestions"]
     assert suggestions["mode"] == "auto"
-    assert suggestions["changes"]
     assert suggestions["extra_points"]
-    change = suggestions["changes"][0]
     extra = suggestions["extra_points"][0]
     replace_id = extra["suggested_replace_id"]
     before = client.get("/api/jobs/999201").json()
-    original_change = next(
-        line["text"] for line in before["tailored_resume"]["paragraphs"] if line.get("slot_id") == change["id"]
+    original_extra_target = next(
+        line["text"] for line in before["tailored_resume"]["paragraphs"] if line.get("slot_id") == replace_id
     )
     kept_first = client.post(
         "/api/jobs/999201/apply-suggestions",
         json={
-            "changes": [{"id": change["id"], "action": "keep", "text": change["suggested"]}],
+            "changes": [],
             "extras": [{"id": extra["id"], "action": "skip", "replace_id": replace_id, "text": extra["text"]}],
         },
     )
@@ -60,12 +58,12 @@ def test_suggestions_keep_and_replace_update_the_docx(fixture_resume, tmp_path):
     after_keep_first = " ".join(
         line["text"] for line in client.get("/api/jobs/999201").json()["tailored_resume"]["paragraphs"]
     )
-    assert original_change in after_keep_first
+    assert original_extra_target in after_keep_first
     assert extra["text"] not in after_keep_first
     applied = client.post(
         "/api/jobs/999201/apply-suggestions",
         json={
-            "changes": [{"id": change["id"], "action": "replace", "text": change["suggested"]}],
+            "changes": [],
             "extras": [
                 {
                     "id": extra["id"],
@@ -80,12 +78,11 @@ def test_suggestions_keep_and_replace_update_the_docx(fixture_resume, tmp_path):
     assert applied.json()["result"]["pages"] == 1
     detail = client.get("/api/jobs/999201").json()
     preview = " ".join(line["text"] for line in detail["tailored_resume"]["paragraphs"])
-    assert change["suggested"] in preview
     assert extra["text"] in preview
     kept = client.post(
         "/api/jobs/999201/apply-suggestions",
         json={
-            "changes": [{"id": change["id"], "action": "keep", "text": change["suggested"]}],
+            "changes": [],
             "extras": [{"id": extra["id"], "action": "skip", "replace_id": replace_id, "text": extra["text"]}],
         },
     )
@@ -205,7 +202,13 @@ def test_drag_resume_points_update_preview_and_page_count(fixture_resume, tmp_pa
     tailored = client.post("/api/jobs/999203/approve-jd")
     assert tailored.status_code == 200, tailored.text
     extras = tailored.json()["suggestions"]["extra_points"]
+    optional = tailored.json()["suggestions"].get("optional_points") or []
     assert extras
+    assert optional
+    preview_before = " ".join(
+        line["text"] for line in client.get("/api/jobs/999203").json()["tailored_resume"]["paragraphs"]
+    )
+    assert "Node.js" not in preview_before
     point = extras[0]["text"]
     edited = f"{point.rstrip('.')} Edited for this role."
     added = client.post(
@@ -248,12 +251,16 @@ def test_drag_resume_points_update_preview_and_page_count(fixture_resume, tmp_pa
         json={"action": "remove", "text": bullets[0]["text"], "target_id": bullets[0]["slot_id"]},
     )
     assert restored.status_code == 200, restored.text
+    chosen = optional[0]["text"]
     invented = client.post(
         "/api/jobs/999203/resume-points",
-        json={"action": "add", "text": "Built Node.js services for production APIs.", "target_id": ""},
+        json={"action": "add", "text": chosen, "target_id": ""},
     )
-    assert invented.status_code == 400
-    assert "does not already support" in invented.json()["detail"]
+    assert invented.status_code == 200, invented.text
+    after_optional = " ".join(
+        line["text"] for line in client.get("/api/jobs/999203").json()["tailored_resume"]["paragraphs"]
+    )
+    assert chosen in after_optional
 
 
 def test_preview_line_edit_updates_docx_preview_and_page_count(fixture_resume, tmp_path):

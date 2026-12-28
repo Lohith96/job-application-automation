@@ -499,7 +499,7 @@ export default function App() {
       nextChanges[item.id] = { action: "keep", text: item.suggested || "" };
     }
     const nextExtras = {};
-    for (const item of suggestions.extra_points || []) {
+    for (const item of [...(suggestions.extra_points || []), ...(suggestions.optional_points || [])]) {
       nextExtras[item.id] = {
         action: "skip",
         text: item.text || "",
@@ -566,6 +566,78 @@ export default function App() {
     }
   }, [applyState?.status]);
 
+  function renderSuggestionCard(item) {
+    const placed = placedPoints[item.id];
+    const selected = Boolean(selectedPoints[item.id] || placed || pointOnResume(item.text));
+    const destination = plannedDestination(item, detail);
+    const landedLabel = placed
+      ? `On the resume at ${slotTitle(placed.slot_id)}.`
+      : destination.label;
+    return (
+      <div
+        className={`drag-card${selected ? " selected" : ""}`}
+        key={item.id}
+        draggable={!busy}
+        onDragStart={(event) =>
+          startDrag(event, {
+            source: "suggestion",
+            kind: item.kind,
+            id: item.id,
+            slot_id: item.slot_id,
+            text: item.text,
+          })
+        }
+        onDragEnd={() => setDragPayload(null)}
+      >
+        <label className="choice">
+          <input
+            type="checkbox"
+            checked={selected}
+            onMouseDown={(event) => event.stopPropagation()}
+            onChange={async (event) => {
+              const checked = event.target.checked;
+              setSelectedPoints((prev) => ({ ...prev, [item.id]: checked }));
+              if (checked && !placed && !pointOnResume(item.text)) {
+                setPlacementNote(destination.label);
+                await placeSuggestion(item);
+              }
+              if (!checked && (placed || pointOnResume(item.text))) {
+                const matchId = placed?.slot_id
+                  || resumeBullets.find((line) => String(line.text || "").trim() === item.text.trim())?.slot_id;
+                if (matchId && String(matchId).startsWith("bullet_")) {
+                  await applyResumePoint({ action: "remove", text: item.text, target_id: matchId });
+                  setPlacedPoints((prev) => {
+                    const next = { ...prev };
+                    delete next[item.id];
+                    return next;
+                  });
+                }
+              }
+            }}
+          />
+          Select this point
+        </label>
+        <div className="muted">{item.kind === "change" ? `${slotLabel(item.slot_id)} · ` : ""}{item.reason}</div>
+        {item.kind === "change" && (
+          <p className="current-line">Current: {currentSlotText(detail.job?.tailored_slots, item.slot_id)}</p>
+        )}
+        <p className="point-destination">{landedLabel}</p>
+        <label>
+          Edit this point before using it
+          <textarea
+            value={item.text}
+            draggable={false}
+            onMouseDown={(event) => event.stopPropagation()}
+            onDragStart={(event) => event.preventDefault()}
+            onFocus={() => setEditBaseline((prev) => ({ ...prev, [item.id]: item.text }))}
+            onChange={(event) => updatePointText(item, event.target.value)}
+            onBlur={() => commitEditedPoint(item)}
+          />
+        </label>
+      </div>
+    );
+  }
+
   async function run(label, fn) {
     setBusy(label);
     setError("");
@@ -602,6 +674,13 @@ export default function App() {
       reason: item.reason || "",
     })),
   ];
+  const optionalPoints = (detail?.job?.suggestions_json?.optional_points || []).map((item) => ({
+    id: item.id,
+    kind: "optional",
+    slot_id: "",
+    text: extraChoices[item.id]?.text ?? item.text ?? "",
+    reason: item.reason || "",
+  }));
 
   function pointOnResume(text) {
     const needle = String(text || "").trim();
@@ -1373,7 +1452,7 @@ export default function App() {
               <div className="card stack" ref={suggestionsRef}>
                 <h3>Suggested resume points</h3>
                 <p className="muted">
-                  These points come from the job description and only use experience already on your resume. Edit a point if you want to change the wording, then select it or drag it onto the resume. Each card says where the point goes, and the preview highlights that line. Selecting a point keeps you on this list. Duplicate and near-duplicate points are left out.
+                  These cards are full resume bullets taken from the job description. Edit a point if you want to change the wording, then select it or drag it onto the resume. Each card says where the point goes, and the preview highlights that line. Selecting a point keeps you on this list. JD tools that are not already on your resume stay in a separate group so you can add them only if you have hands-on experience.
                 </p>
                 <div className="banner placement-banner">
                   {placementNote || "Select or drag a point to place it. Each card says where that point goes, and this page stays on the suggestions."}
@@ -1397,80 +1476,19 @@ export default function App() {
                 >
                   Refresh suggestions
                 </button>
-                {suggestedPoints.length === 0 && (
+                {suggestedPoints.length === 0 && optionalPoints.length === 0 && (
                   <p className="muted">No distinct resume points suggested yet. Click Refresh suggestions.</p>
                 )}
-                {suggestedPoints.map((item) => {
-                  const placed = placedPoints[item.id];
-                  const selected = Boolean(selectedPoints[item.id] || placed || pointOnResume(item.text));
-                  const destination = plannedDestination(item, detail);
-                  const landedLabel = placed
-                    ? `On the resume at ${slotTitle(placed.slot_id)}.`
-                    : destination.label;
-                  return (
-                    <div
-                      className={`drag-card${selected ? " selected" : ""}`}
-                      key={item.id}
-                      draggable={!busy}
-                      onDragStart={(event) =>
-                        startDrag(event, {
-                          source: "suggestion",
-                          kind: item.kind,
-                          id: item.id,
-                          slot_id: item.slot_id,
-                          text: item.text,
-                        })
-                      }
-                      onDragEnd={() => setDragPayload(null)}
-                    >
-                      <label className="choice">
-                        <input
-                          type="checkbox"
-                          checked={selected}
-                          onMouseDown={(event) => event.stopPropagation()}
-                          onChange={async (event) => {
-                            const checked = event.target.checked;
-                            setSelectedPoints((prev) => ({ ...prev, [item.id]: checked }));
-                            if (checked && !placed && !pointOnResume(item.text)) {
-                              setPlacementNote(destination.label);
-                              await placeSuggestion(item);
-                            }
-                            if (!checked && (placed || pointOnResume(item.text))) {
-                              const matchId = placed?.slot_id
-                                || resumeBullets.find((line) => String(line.text || "").trim() === item.text.trim())?.slot_id;
-                              if (matchId && String(matchId).startsWith("bullet_")) {
-                                await applyResumePoint({ action: "remove", text: item.text, target_id: matchId });
-                                setPlacedPoints((prev) => {
-                                  const next = { ...prev };
-                                  delete next[item.id];
-                                  return next;
-                                });
-                              }
-                            }
-                          }}
-                        />
-                        Select this point
-                      </label>
-                      <div className="muted">{item.kind === "change" ? `${slotLabel(item.slot_id)} · ` : ""}{item.reason}</div>
-                      {item.kind === "change" && (
-                        <p className="current-line">Current: {currentSlotText(detail.job?.tailored_slots, item.slot_id)}</p>
-                      )}
-                      <p className="point-destination">{landedLabel}</p>
-                      <label>
-                        Edit this point before using it
-                        <textarea
-                          value={item.text}
-                          draggable={false}
-                          onMouseDown={(event) => event.stopPropagation()}
-                          onDragStart={(event) => event.preventDefault()}
-                          onFocus={() => setEditBaseline((prev) => ({ ...prev, [item.id]: item.text }))}
-                          onChange={(event) => updatePointText(item, event.target.value)}
-                          onBlur={() => commitEditedPoint(item)}
-                        />
-                      </label>
-                    </div>
-                  );
-                })}
+                {suggestedPoints.map((item) => renderSuggestionCard(item))}
+                {optionalPoints.length > 0 && (
+                  <div className="optional-points stack">
+                    <h4>Additional JD-specific points — include if you have hands-on experience</h4>
+                    <p className="muted">
+                      These bullets use job-description tools that are not already on your resume. They are not added unless you select or drag one.
+                    </p>
+                    {optionalPoints.map((item) => renderSuggestionCard(item))}
+                  </div>
+                )}
                 {suggestPrompt && (
                   <div className="stack">
                     <textarea readOnly value={suggestPrompt} />
