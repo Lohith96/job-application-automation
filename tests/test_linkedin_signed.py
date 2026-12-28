@@ -12,9 +12,17 @@ from backend.linkedin_signed import (
     job_ids_from_html,
     parse_semantic_card_text,
     parse_signed_in_cards,
+    profile_lock_pid,
     signed_in_search_url,
 )
 from backend.main import app
+
+
+def test_profile_lock_pid_reads_chromium_singleton(tmp_path):
+    lock = tmp_path / "SingletonLock"
+    lock.symlink_to("Mac-53572")
+    assert profile_lock_pid(tmp_path) == 53572
+    assert profile_lock_pid(tmp_path / "missing") is None
 
 
 def test_signed_in_search_url_uses_member_jobs_page():

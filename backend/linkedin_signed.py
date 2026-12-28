@@ -3,8 +3,11 @@ from __future__ import annotations
 import os
 import queue
 import re
+import signal
+import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlencode, urlparse
 
@@ -12,6 +15,80 @@ from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwrigh
 
 from .linkedin_client import TIME_FILTERS, JobCard, LinkedInError, parse_detail_html, parse_search_html
 from .paths import DATA_DIR
+
+PROFILE_IN_USE = (
+    "The LinkedIn browser is already open from another Studio process. "
+    "Close that leftover window, then click Resume again."
+)
+
+
+def profile_lock_pid(profile_dir: str | Path) -> int | None:
+    lock = Path(profile_dir) / "SingletonLock"
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return None
+    match = re.search(r"(\d+)$", str(target))
+    return int(match.group(1)) if match else None
+
+
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def pid_command(pid: int) -> str:
+    try:
+        return subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def pid_parent(pid: int) -> int | None:
+    try:
+        raw = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "ppid="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+def studio_pid_listening(port: int = 8787) -> set[int]:
+    try:
+        raw = subprocess.check_output(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return set()
+    return {int(line) for line in raw.splitlines() if line.strip().isdigit()}
+
+
+def owning_studio_pid(chromium_pid: int) -> int | None:
+    current = chromium_pid
+    for _ in range(6):
+        command = pid_command(current)
+        if "python" in command.lower() and "backend" in command.lower():
+            return current
+        parent = pid_parent(current)
+        if not parent or parent == current:
+            return None
+        current = parent
+    return None
+
 
 SIGNED_IN_SEARCH = "https://www.linkedin.com/jobs/search-results/"
 LOGIN_URL = "https://www.linkedin.com/login"
@@ -603,6 +680,54 @@ class LinkedInSession:
         path.mkdir(parents=True, exist_ok=True)
         return str(path)
 
+    def _profile_in_use_error(self, exc: Exception) -> bool:
+        text = str(exc).lower()
+        return "processsingleton" in text or "profile is already in use" in text or "singletonlock" in text
+
+    def _release_orphaned_profile(self) -> bool:
+        profile = self._profile_dir()
+        lock_pid = profile_lock_pid(profile)
+        if lock_pid is None:
+            return True
+        if not pid_is_alive(lock_pid):
+            self._clear_stale_profile_lock(profile)
+            return True
+        command = pid_command(lock_pid)
+        if profile not in command:
+            return False
+        owner = owning_studio_pid(lock_pid)
+        listeners = studio_pid_listening(int(os.environ.get("PORT", "8787")))
+        if owner == os.getpid():
+            return False
+        if owner and owner in listeners:
+            return False
+        try:
+            os.kill(lock_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.time() + 8
+        while time.time() < deadline and pid_is_alive(lock_pid):
+            time.sleep(0.2)
+        if pid_is_alive(lock_pid):
+            try:
+                os.kill(lock_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            time.sleep(0.3)
+        if pid_is_alive(lock_pid):
+            return False
+        self._clear_stale_profile_lock(profile)
+        return True
+
+    def _clear_stale_profile_lock(self, profile: str) -> None:
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            path = Path(profile) / name
+            try:
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+            except OSError:
+                pass
+
     def _page_is_open(self) -> bool:
         try:
             return bool(self._context and self._page and not self._page.is_closed())
@@ -643,12 +768,24 @@ class LinkedInSession:
         self._reset_browser()
         headed = os.environ.get("LINKEDIN_HEADLESS", "").lower() not in {"1", "true", "yes"}
         self._playwright = sync_playwright().start()
-        self._context = self._playwright.chromium.launch_persistent_context(
-            user_data_dir=self._profile_dir(),
-            headless=not headed,
-            viewport={"width": 1400, "height": 960},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        try:
+            self._context = self._playwright.chromium.launch_persistent_context(
+                user_data_dir=self._profile_dir(),
+                headless=not headed,
+                viewport={"width": 1400, "height": 960},
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+        except Exception as exc:
+            if not self._profile_in_use_error(exc):
+                raise
+            if not self._release_orphaned_profile():
+                raise LinkedInError(PROFILE_IN_USE) from exc
+            self._context = self._playwright.chromium.launch_persistent_context(
+                user_data_dir=self._profile_dir(),
+                headless=not headed,
+                viewport={"width": 1400, "height": 960},
+                args=["--disable-blink-features=AutomationControlled"],
+            )
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
         try:
             self._page.bring_to_front()

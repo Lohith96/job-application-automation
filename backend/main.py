@@ -9,6 +9,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -56,7 +58,21 @@ from .tailor import TailorError, preview_payload, tailor_resume
 ensure_data_dirs()
 init_db()
 
-app = FastAPI(title="Job Search Automation", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    try:
+        ENGINE.stop()
+    except Exception:
+        pass
+    try:
+        SESSION.close()
+    except Exception:
+        pass
+
+
+app = FastAPI(title="Job Search Automation", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -287,6 +303,8 @@ def linkedin_login() -> dict[str, Any]:
         return SESSION.start_login()
     except LinkedInError as exc:
         raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @app.post("/api/linkedin/resume")
@@ -294,6 +312,8 @@ def linkedin_resume() -> dict[str, Any]:
     try:
         return SESSION.confirm_login()
     except LinkedInError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:
         raise HTTPException(502, str(exc)) from exc
 
 
