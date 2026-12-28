@@ -21,6 +21,14 @@ from .answers import load_answers, normalize_question, remember_answers, remembe
 def uses_shared_linkedin_browser(url: str) -> bool:
     return is_linkedin_url(url)
 
+
+def linkedin_job_id(url: str) -> str:
+    match = re.search(r"/jobs/view/(\d+)", url or "")
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&]currentJobId=(\d+)", url or "")
+    return match.group(1) if match else ""
+
 WALL_PATTERNS = {
     "signin": [
         r"sign in",
@@ -38,7 +46,7 @@ WALL_PATTERNS = {
     ],
     "2fa": [
         r"two[- ]factor",
-        r"2fa",
+        r"\b2fa\b",
         r"verification code",
         r"one[- ]time (code|password)",
         r"authenticator",
@@ -273,15 +281,17 @@ class ApplyEngine:
             hi = lo
         time.sleep(random.uniform(lo, hi) / 1000.0)
 
-    def _follow_apply_page(self, page: Page) -> Page:
-        context = self._context or page.context
-        try:
-            pages = [item for item in context.pages if not item.is_closed()]
-        except Exception:
-            return page
+    def _follow_apply_page(self, page: Page, before: list[Page] | None = None) -> Page:
+        pages = self._open_pages(page)
         if not pages:
             return page
-        nxt = pages[-1]
+        nxt = page
+        if before is not None:
+            newcomers = [item for item in pages if item not in before]
+            if newcomers:
+                nxt = newcomers[-1]
+        elif page.is_closed():
+            nxt = pages[-1]
         if nxt is not page:
             try:
                 nxt.bring_to_front()
@@ -381,6 +391,8 @@ class ApplyEngine:
     def _linkedin_wall(self, page: Page, wall: str | None) -> str | None:
         if not wall or not self._shared_linkedin:
             return wall
+        if not is_linkedin_url(page.url or ""):
+            return wall
         url = (page.url or "").lower()
         signed_out_url = any(
             tok in url
@@ -398,6 +410,28 @@ class ApplyEngine:
                     "iframe[src*='captcha'], iframe[src*='recaptcha'], iframe[title*='captcha'], #captcha-internal"
                 )
                 if challenge.count() == 0:
+                    return None
+            if wall == "2fa":
+                challenge = page.locator(
+                    "input[name*='pin'], input[id*='verification'], input[autocomplete='one-time-code'], "
+                    "input[name*='otp'], #input__email_verification_pin"
+                )
+                visible_text = ""
+                try:
+                    visible_text = (page.inner_text("body") or "").lower()
+                except Exception:
+                    visible_text = ""
+                real_prompt = any(
+                    token in visible_text
+                    for token in (
+                        "two-factor",
+                        "two factor",
+                        "verification code",
+                        "enter the code",
+                        "authenticator",
+                    )
+                )
+                if challenge.count() == 0 and not real_prompt:
                     return None
         return wall
 
@@ -419,6 +453,12 @@ class ApplyEngine:
             if wall and page.locator("input[type='file'], form#apply-form, form[action*='apply']").count():
                 if wall in {"signin", "signup"} and page.locator("input[type='password']").count() == 0:
                     wall = None
+            if wall == "captcha":
+                challenge = page.locator(
+                    "iframe[src*='captcha'], iframe[src*='recaptcha'], iframe[title*='captcha'], #captcha-internal"
+                )
+                if challenge.count() == 0:
+                    wall = "signin" if page.locator("input[type='password']").count() else None
             wall = self._linkedin_wall(page, wall)
             if not wall:
                 return
@@ -478,7 +518,7 @@ class ApplyEngine:
                 typ = (el.get_attribute("type") or "").lower()
                 if typ in {"hidden", "submit", "button", "file", "checkbox", "radio"}:
                     continue
-                if self._linkedin_chrome_field(el):
+                if self._non_application_field(el):
                     continue
                 ident = " ".join(
                     filter(
@@ -573,25 +613,450 @@ class ApplyEngine:
         return self._profile_answer(question, profile)
 
     def _linkedin_chrome_field(self, el: Any) -> bool:
-        if not self._shared_linkedin:
+        try:
+            href = str(el.evaluate("e => e.ownerDocument.location.href") or "")
+        except Exception:
+            href = ""
+        if href and not is_linkedin_url(href):
+            return False
+        if not self._shared_linkedin and not is_linkedin_url(href):
             return False
         try:
             return bool(
                 el.evaluate(
                     """e => {
-                      if (e.closest('header, nav, [role="banner"], .global-nav, .msg-overlay-list-bubble')) return true;
+                      if (e.closest('header, nav, footer, [role="banner"], .global-nav, .msg-overlay-list-bubble')) return true;
                       const hay = [
                         e.getAttribute('placeholder') || '',
                         e.getAttribute('aria-label') || '',
                         e.getAttribute('name') || '',
                         e.getAttribute('id') || '',
                       ].join(' ').toLowerCase();
-                      return hay.includes('looking for') || hay.includes('search');
+                      return hay.includes('looking for') || hay.includes('search') || hay.includes('language');
                     }"""
                 )
             )
         except Exception:
             return False
+
+    def _non_application_field(self, el: Any) -> bool:
+        if self._linkedin_chrome_field(el):
+            return True
+        try:
+            return bool(
+                el.evaluate(
+                    """e => {
+                      const hay = [
+                        e.getAttribute('placeholder') || '',
+                        e.getAttribute('aria-label') || '',
+                        e.getAttribute('name') || '',
+                        e.getAttribute('id') || '',
+                        e.closest('label') ? e.closest('label').innerText : '',
+                      ].join(' ').toLowerCase();
+                      return /search|keyword|postal|job alert|cookie|chat|reply/.test(hay);
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _page_body(self, page: Page) -> str:
+        try:
+            return page.inner_text("body") or ""
+        except Exception:
+            return ""
+
+    def _easy_apply_open(self, page: Page) -> bool:
+        try:
+            return bool(
+                page.locator(
+                    ".jobs-easy-apply-modal, .jobs-easy-apply-content, [data-test-modal-id='easy-apply-modal']"
+                ).count()
+            )
+        except Exception:
+            return False
+
+    def _has_application_form(self, page: Page) -> bool:
+        try:
+            if page.locator("input[type='password']").count():
+                return False
+            if page.locator("form#apply-form, form[action*='apply']").count():
+                return True
+            files = page.locator("input[type='file']")
+            for i in range(files.count()):
+                try:
+                    if files.nth(i).evaluate("e => !!e.closest('form')"):
+                        return True
+                except Exception:
+                    continue
+            if self._easy_apply_open(page):
+                return True
+        except Exception:
+            return False
+        filled = 0
+        try:
+            loc = page.locator("input, textarea, select")
+            for i in range(min(loc.count(), 40)):
+                el = loc.nth(i)
+                try:
+                    typ = (el.get_attribute("type") or "text").lower()
+                    if typ in {"hidden", "submit", "button", "checkbox", "radio", "file"}:
+                        continue
+                    if self._non_application_field(el):
+                        continue
+                    hay = " ".join(
+                        filter(
+                            None,
+                            [
+                                el.get_attribute("name"),
+                                el.get_attribute("id"),
+                                el.get_attribute("placeholder"),
+                                el.get_attribute("aria-label"),
+                                el.get_attribute("type"),
+                            ],
+                        )
+                    ).lower()
+                    applicant = any(
+                        token in hay
+                        for token in ("email", "phone", "mobile", "name", "resume", "linkedin", "applicant")
+                    )
+                    if el.is_visible() and applicant:
+                        filled += 1
+                except Exception:
+                    continue
+        except Exception:
+            return False
+        return filled >= 1
+
+    def _share_profile_continue(self, page: Page) -> Any | None:
+        if self._easy_apply_open(page):
+            return None
+        body = self._page_body(page).lower()
+        on_linkedin = is_linkedin_url(page.url or "")
+        share_modal = "share your profile" in body
+        dialog_continue = False
+        try:
+            dialog_continue = bool(
+                page.locator(
+                    "[role='dialog'] button:has-text('Continue'), [role='dialog'] a:has-text('Continue'), "
+                    ".artdeco-modal button:has-text('Continue'), .artdeco-modal a:has-text('Continue')"
+                ).count()
+            )
+        except Exception:
+            dialog_continue = False
+        if not share_modal and not (on_linkedin and dialog_continue):
+            return None
+        selectors = [
+            "[role='dialog'] button:has-text('Continue')",
+            "[role='dialog'] a:has-text('Continue')",
+            ".artdeco-modal button:has-text('Continue')",
+            ".artdeco-modal a:has-text('Continue')",
+            "button:has-text('Continue')",
+            "a:has-text('Continue')",
+        ]
+        for sel in selectors:
+            loc = page.locator(sel)
+            try:
+                count = loc.count()
+            except Exception:
+                continue
+            for i in range(count):
+                btn = loc.nth(i)
+                try:
+                    if btn.is_visible():
+                        return btn
+                except Exception:
+                    continue
+        return None
+
+    def _visible_apply_button(self, page: Page) -> Any | None:
+        selectors = [
+            "[role='menuitem']:has-text('Apply Now')",
+            "[role='menu'] a:has-text('Apply Now')",
+            "[role='menu'] button:has-text('Apply Now')",
+            "button[aria-label*='Apply on company website']",
+            "button.jobs-apply-button",
+            "button:has-text('Easy Apply')",
+            "a:has-text('Easy Apply')",
+            "button:has-text('Apply now')",
+            "a:has-text('Apply now')",
+            "button:has-text('Apply')",
+            "a:has-text('Apply')",
+        ]
+        for sel in selectors:
+            loc = page.locator(sel)
+            try:
+                count = loc.count()
+            except Exception:
+                continue
+            for i in range(count):
+                btn = loc.nth(i)
+                try:
+                    label = (btn.inner_text() or "").strip().lower()
+                    aria = (btn.get_attribute("aria-label") or "").strip().lower()
+                    hay = f"{label} {aria}"
+                    if "save" in hay or "saved" in hay or "linkedin" in hay:
+                        continue
+                    if btn.is_visible():
+                        return btn
+                except Exception:
+                    continue
+        return None
+
+    def _open_pages(self, page: Page) -> list[Page]:
+        context = self._context or page.context
+        try:
+            return [item for item in context.pages if not item.is_closed()]
+        except Exception:
+            return [page]
+
+    def _wait_for_handoff_page(self, page: Page, before: list[Page], timeout_ms: int = 12000) -> Page:
+        deadline = time.time() + (timeout_ms / 1000.0)
+        while time.time() < deadline:
+            pages = self._open_pages(page)
+            newcomers = [item for item in pages if item not in before]
+            if newcomers:
+                nxt = newcomers[-1]
+                try:
+                    nxt.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                return self._follow_apply_page(nxt, before)
+            try:
+                if page.is_closed():
+                    return self._follow_apply_page(page, before)
+            except Exception:
+                return self._follow_apply_page(page, before)
+            current = page.url or ""
+            if current and not is_linkedin_url(current) and "offsite-job" not in current:
+                return page
+            page.wait_for_timeout(250)
+        return self._follow_apply_page(page, before)
+
+    def _click_continue_handoff(self, page: Page) -> Page:
+        btn = self._share_profile_continue(page)
+        if btn is None:
+            return page
+        self._set(status="opening", message="Clicking Continue to open the company job posting")
+        log_apply_event(self.state.job_id, "continue", page.url or "")
+        before = self._open_pages(page)
+        clicked = False
+        try:
+            with page.expect_popup(timeout=8000) as popup_info:
+                btn.click()
+                clicked = True
+            nxt = popup_info.value
+            try:
+                nxt.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
+            try:
+                nxt.bring_to_front()
+            except Exception:
+                pass
+            self._page = nxt
+            if self._shared_linkedin:
+                SESSION._page = nxt
+                SESSION._set(page_url=nxt.url)
+            log_apply_event(self.state.job_id, "company_posting", nxt.url or "")
+            return nxt
+        except Exception:
+            if not clicked:
+                try:
+                    btn.click()
+                except Exception:
+                    pass
+            self._pace()
+            nxt = self._wait_for_handoff_page(page, before)
+            log_apply_event(self.state.job_id, "company_posting", nxt.url or "")
+            return nxt
+
+    def _dismiss_cookie_banner(self, page: Page) -> None:
+        body = self._page_body(page).lower()
+        if "cookie" not in body:
+            return
+        for sel in (
+            "button:has-text('Accept')",
+            "button:has-text('Accept all')",
+            "button:has-text('I agree')",
+            "button:has-text('Allow all')",
+        ):
+            loc = page.locator(sel)
+            try:
+                if loc.count() and loc.first.is_visible():
+                    loc.first.click()
+                    page.wait_for_timeout(300)
+                    return
+            except Exception:
+                continue
+
+    def _click_apply_button(self, page: Page) -> Page:
+        if self._has_application_form(page):
+            return page
+        btn = self._visible_apply_button(page)
+        if btn is None:
+            return page
+        self._set(status="opening", message="Clicking Apply to start the application")
+        log_apply_event(self.state.job_id, "apply_click", page.url or "")
+        before = self._open_pages(page)
+        try:
+            btn.click()
+        except Exception:
+            return page
+        self._pace()
+        page.wait_for_timeout(600)
+        pages = self._open_pages(page)
+        newcomers = [item for item in pages if item not in before]
+        if newcomers:
+            return self._wait_for_handoff_page(page, before, timeout_ms=4000)
+        return page
+
+    def _click_apply_now_choice(self, page: Page) -> Page:
+        if self._has_application_form(page):
+            return page
+        target = None
+        for sel in (
+            "[role='menuitem']:has-text('Apply Now')",
+            "[role='menu'] a:has-text('Apply Now')",
+            "[role='menu'] button:has-text('Apply Now')",
+            "a:has-text('Apply Now')",
+        ):
+            loc = page.locator(sel)
+            try:
+                for i in range(loc.count()):
+                    item = loc.nth(i)
+                    label = ((item.inner_text() or "") + " " + (item.get_attribute("aria-label") or "")).lower()
+                    if "linkedin" in label:
+                        continue
+                    if item.is_visible():
+                        target = item
+                        break
+            except Exception:
+                continue
+            if target is not None:
+                break
+        if target is None:
+            toggle = page.locator("button:has-text('Apply Now')").last
+            toggle_box = None
+            try:
+                if toggle.count():
+                    toggle_box = toggle.bounding_box()
+            except Exception:
+                toggle_box = None
+            loc = page.get_by_text(re.compile(r"^\s*Apply Now\s*$", re.I))
+            try:
+                count = loc.count()
+            except Exception:
+                count = 0
+            for i in range(count):
+                item = loc.nth(i)
+                try:
+                    if not item.is_visible():
+                        continue
+                    box = item.bounding_box()
+                    if toggle_box and box and box["y"] < toggle_box["y"] - 4:
+                        target = item
+                        break
+                except Exception:
+                    continue
+        if target is None:
+            return page
+        before = self._open_pages(page)
+        start_url = page.url or ""
+        try:
+            target.click()
+        except Exception:
+            return page
+        log_apply_event(self.state.job_id, "apply_click", start_url)
+        self._pace()
+        deadline = time.time() + 20
+        nxt = page
+        while time.time() < deadline:
+            pages = self._open_pages(page)
+            newcomers = [item for item in pages if item not in before]
+            if newcomers:
+                nxt = self._follow_apply_page(newcomers[-1], before)
+                break
+            try:
+                if (page.url or "") != start_url or self._has_application_form(page):
+                    nxt = page
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(250)
+        try:
+            nxt.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        return nxt
+
+    def _still_on_linkedin_job(self, page: Page) -> bool:
+        url = page.url or ""
+        if not is_linkedin_url(url):
+            return False
+        if self._has_application_form(page) or self._easy_apply_open(page):
+            return False
+        if self._share_profile_continue(page) is not None:
+            return True
+        return "/jobs/" in url
+
+    def _open_application(self, page: Page) -> Page:
+        page = self._click_apply_button(page)
+        self._capture_live(page)
+        for _ in range(16):
+            if self._share_profile_continue(page) is not None:
+                break
+            if self._easy_apply_open(page):
+                break
+            if not is_linkedin_url(page.url or "") and self._has_application_form(page):
+                break
+            if not is_linkedin_url(page.url or "") and "offsite-job" not in (page.url or ""):
+                break
+            page.wait_for_timeout(300)
+        for _ in range(8):
+            if self._share_profile_continue(page) is None:
+                break
+            page = self._click_continue_handoff(page)
+            self._capture_live(page)
+            if not is_linkedin_url(page.url or "") or self._has_application_form(page):
+                break
+            page.wait_for_timeout(400)
+        if self._share_profile_continue(page) is not None:
+            page = self._click_continue_handoff(page)
+            self._capture_live(page)
+        self._dismiss_cookie_banner(page)
+        if not self._has_application_form(page):
+            page = self._click_apply_button(page)
+            self._capture_live(page)
+            self._dismiss_cookie_banner(page)
+            if self._share_profile_continue(page) is not None:
+                page = self._click_continue_handoff(page)
+                self._capture_live(page)
+            page = self._click_apply_now_choice(page)
+            self._capture_live(page)
+            for _ in range(30):
+                if self._has_application_form(page) or self._easy_apply_open(page):
+                    break
+                page.wait_for_timeout(300)
+            if (
+                not is_linkedin_url(page.url or "")
+                and not self._has_application_form(page)
+                and page.locator("input[type='password']").count() == 0
+            ):
+                raise RuntimeError(f"The company application form did not open. Current page: {page.url}")
+        started_id = linkedin_job_id(self._apply_url)
+        current_id = linkedin_job_id(page.url or "")
+        if started_id and current_id and started_id != current_id:
+            raise RuntimeError(
+                "Apply with AI left the original LinkedIn job. It needs to click Continue and open that company posting."
+            )
+        if self._still_on_linkedin_job(page):
+            raise RuntimeError(
+                "Still on the LinkedIn job page. Apply with AI needs to click Continue and open the company posting."
+            )
+        if not is_linkedin_url(page.url or ""):
+            log_apply_event(self.state.job_id, "company_posting", page.url or "")
+        return page
 
     def _screening_fields(self, page: Page) -> list[Any]:
         fields: list[Any] = []
@@ -604,7 +1069,7 @@ class ApplyEngine:
                         typ = (el.get_attribute("type") or "text").lower()
                         if typ not in {"text", "search", "url", "tel", "email", ""}:
                             continue
-                    if self._linkedin_chrome_field(el):
+                    if self._non_application_field(el):
                         continue
                     fields.append(el)
                 except Exception:
@@ -675,7 +1140,7 @@ class ApplyEngine:
                 typ = (el.get_attribute("type") or "").lower()
                 if typ in {"hidden", "submit", "button", "file", "checkbox", "radio", "password"}:
                     continue
-                if self._linkedin_chrome_field(el):
+                if self._non_application_field(el):
                     continue
                 label = self._question_label(el)
                 if tag == "select":
@@ -780,6 +1245,8 @@ class ApplyEngine:
             "button:has-text('Apply')",
             "button:has-text('Send application')",
         ]
+        if self._still_on_linkedin_job(page):
+            raise RuntimeError("Refusing to submit from the LinkedIn job page")
         for sel in candidates:
             loc = page.locator(sel)
             if loc.count():
@@ -837,20 +1304,19 @@ class ApplyEngine:
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
-            # Some boards land on a job page with an Apply button first.
-            apply_btn = page.locator("a:has-text('Apply'), button:has-text('Apply')")
-            if apply_btn.count() and page.locator("input[type='file']").count() == 0:
-                try:
-                    apply_btn.first.click()
-                    self._pace()
-                    page.wait_for_timeout(600)
-                    page = self._follow_apply_page(page)
-                    self._capture_live(page)
-                except Exception:
-                    pass
+            # LinkedIn offsite Apply opens Share your profile. Click Continue and
+            # follow the company posting instead of treating the job page as the form.
+            page = self._open_application(page)
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
+            if page.locator("input[type='password']").count():
+                raise RuntimeError("Sign-in is still required before the application form can be filled.")
+            if (
+                not self._has_application_form(page)
+                and not self._easy_apply_open(page)
+            ):
+                raise RuntimeError("The application form did not open.")
             self._set(status="filling", message="Filling profile fields in the visible browser")
             self._fill_profile(page)
             self._capture_live(page)
@@ -862,6 +1328,10 @@ class ApplyEngine:
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
+            if self._still_on_linkedin_job(page):
+                raise RuntimeError(
+                    "Still on the LinkedIn job page. Apply with AI needs to click Continue and open the company posting."
+                )
             self._wait_for_review(page)
             if self._stop_event.is_set():
                 return

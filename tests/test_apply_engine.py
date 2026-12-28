@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -8,12 +9,16 @@ from pathlib import Path
 import uvicorn
 
 from backend.apply.answers import answers_path, load_answers
-from backend.apply.engine import ENGINE, detect_wall, uses_shared_linkedin_browser
+from backend.apply.engine import ENGINE, detect_wall, linkedin_job_id, uses_shared_linkedin_browser
 from backend.linkedin_signed import SESSION, is_linkedin_url
-from backend.db import init_db, update_job, upsert_job
+from backend.db import get_job, init_db, update_job, upsert_job
 from backend.paths import DATA_DIR
 from backend.mock_ats import create_mock_ats
 from backend.settings_store import save_profile
+
+
+def json_load(raw: bytes) -> dict:
+    return json.loads(raw.decode("utf-8"))
 
 
 def _free_port() -> int:
@@ -27,6 +32,8 @@ def _free_port() -> int:
 def test_linkedin_apply_reuses_fetch_browser():
     assert is_linkedin_url("https://www.linkedin.com/jobs/view/4505529725")
     assert uses_shared_linkedin_browser("https://www.linkedin.com/jobs/view/4505529725")
+    assert linkedin_job_id("https://www.linkedin.com/jobs/view/4496149302/") == "4496149302"
+    assert linkedin_job_id("https://www.linkedin.com/jobs/search-results/?currentJobId=4500163856") == "4500163856"
     assert uses_shared_linkedin_browser("https://linkedin.com/checkpoint/challenge")
     assert not uses_shared_linkedin_browser("http://127.0.0.1:8765/apply")
     assert not uses_shared_linkedin_browser("https://boards.greenhouse.io/example/jobs/1")
@@ -71,6 +78,11 @@ def test_detect_wall_signals():
     assert detect_wall("Create account / Sign up <input type='password'>", "https://example.com/signup") == "signup"
     assert detect_wall("Enter the verification code for two-factor authentication", "https://example.com") == "2fa"
     assert detect_wall("Please complete the CAPTCHA to verify you are human", "https://example.com") == "captcha"
+    encoded_apply = (
+        "https://www.linkedin.com/safety/go/?url=https%3a%2f%2fjobs.example.com%2fjob%2f"
+        "any-city-senior-aws-cloud-solutions-engineer"
+    )
+    assert detect_wall(encoded_apply, "https://www.linkedin.com/jobs/view/4496149302") is None
 
 
 def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
@@ -244,3 +256,102 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
         pass
     server.should_exit = True
     assert reused["status"] == "applied", reused
+
+
+def test_offsite_apply_clicks_continue_and_opens_company_form(fixture_resume, tmp_path):
+    init_db()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
+    save_profile(
+        {
+            "full_name": "Alex Example",
+            "email": "alex.example@email.com",
+            "phone": "+1 (555) 010-0100",
+            "linkedin_url": "https://www.linkedin.com/in/example",
+            "work_authorization": "Authorized to work in the United States",
+            "salary_expectation": "160000",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    resume_copy = tmp_path / "Lohith_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    upsert_job(
+        {
+            "job_id": "apply-offsite",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/offsite-job",
+            "jd_snapshot": "Senior Cloud Engineer AWS Kubernetes",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+
+    ENGINE.start(
+        job_id="apply-offsite",
+        apply_url=f"http://127.0.0.1:{port}/offsite-job",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer AWS Kubernetes",
+        headless=True,
+    )
+
+    asked = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "questions":
+            asked = True
+            break
+        if state["status"] in {"review", "applied", "error"}:
+            break
+        time.sleep(0.2)
+    if asked:
+        question = ENGINE.snapshot()["questions"][0]
+        ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
+
+    reviewed = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "review":
+            reviewed = True
+            break
+        if state["status"] in {"applied", "error"}:
+            break
+        time.sleep(0.2)
+    assert reviewed, ENGINE.snapshot()
+    review = ENGINE.snapshot()["review"]
+    labels = [field["label"].lower() for field in review.get("fields") or []]
+    assert any("full name" in label or "name" in label for label in labels), review
+    assert not any("language" in label for label in labels), review
+
+    current_url = ENGINE.run_on_page(lambda page: page.url)
+    assert "/company-apply" in current_url, current_url
+
+    import urllib.request
+
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/state") as resp:
+        mock_state = json_load(resp.read())
+    assert mock_state["continue_clicked"] is True, mock_state
+    assert mock_state["company_opened"] is True, mock_state
+    assert mock_state["last_upload"] == ""
+    assert ENGINE.snapshot()["status"] == "review"
+
+    try:
+        ENGINE.stop()
+    except Exception:
+        pass
+    server.should_exit = True
+    job = get_job("apply-offsite")
+    assert job["status"] == "resume_approved"
