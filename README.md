@@ -131,6 +131,7 @@ If a consumer web UI changes, use Copy/Paste JSON mode.
 After **Approve Resume**, **Apply with AI** uses the same visible LinkedIn window that fetched the jobs:
 
 - Apply with AI reuses that signed-in LinkedIn browser and session. It does not open a second unsigned Join LinkedIn window.
+- If the job applies on the company website, Apply with AI clicks Apply, then Continue on Share your profile, and follows the posting to that site.
 - The LinkedIn window stays on screen, and Review & tailor shows a live view of that same window while fields are filled.
 - If that shared session is actually signed out, sign-in, sign-up, 2FA, and CAPTCHA still pause the workflow. Complete them in the visible LinkedIn window, then click **Resume after sign-in**.
 - The engine fills `profile.json` fields and uploads the tailored `.docx`. If a screening question is not already answered by the profile or a remembered reply, the app pauses and asks you. Saved answers are reused on later applications.

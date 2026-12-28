@@ -54,6 +54,61 @@ APPLY_HTML = """
 </body></html>
 """
 
+OFFSITE_JOB_HTML = """
+<!doctype html>
+<html><head><title>LinkedIn job</title></head>
+<body>
+  <h1>Senior Cloud Engineer</h1>
+  <p>This posting applies on the company website.</p>
+  <button id="apply" type="button">Apply</button>
+  <div id="share-modal" hidden role="dialog" aria-label="Share your profile?">
+    <h2>Share your profile?</h2>
+    <p>Share your full profile with the job poster when you click apply.</p>
+    <button id="continue" type="button">Continue</button>
+  </div>
+  <script>
+    document.getElementById('apply').onclick = () => {
+      document.getElementById('share-modal').hidden = false;
+    };
+    document.getElementById('continue').onclick = () => {
+      fetch('/offsite-continue', { method: 'POST' });
+      window.open('/company-posting', '_blank');
+    };
+  </script>
+</body></html>
+"""
+
+COMPANY_POSTING_HTML = """
+<!doctype html>
+<html><head><title>Company posting</title></head>
+<body>
+  <h1>Senior Cloud Engineer</h1>
+  <p>Apply on this company site.</p>
+  <a href="/company-apply">Apply now</a>
+</body></html>
+"""
+
+COMPANY_APPLY_HTML = """
+<!doctype html>
+<html><head><title>Company apply</title></head>
+<body>
+  <h1>Apply for Senior Cloud Engineer</h1>
+  <form id="apply-form" method="post" action="/company-apply" enctype="multipart/form-data">
+    <label>Full name <input name="full_name" id="full_name" /></label>
+    <label>Email <input name="email" id="email" type="email" /></label>
+    <label>Phone <input name="phone" id="phone" /></label>
+    <label>LinkedIn <input name="linkedin" id="linkedin" /></label>
+    <label>Work authorization <input name="work_authorization" id="work_authorization" /></label>
+    <label>Salary expectation <input name="salary" id="salary" /></label>
+    <label>Resume <input name="resume" id="resume" type="file" /></label>
+    <label>Why are you a fit for this cloud role?
+      <textarea name="why_fit" id="why_fit"></textarea>
+    </label>
+    <button type="submit">Submit application</button>
+  </form>
+</body></html>
+"""
+
 CONFIRM_HTML = """
 <!doctype html>
 <html><head><title>Application submitted</title></head>
@@ -68,7 +123,7 @@ CONFIRM_HTML = """
 
 def create_mock_ats() -> FastAPI:
     app = FastAPI(title="Mock ATS")
-    state = {"last_upload": "", "last_fields": {}}
+    state = {"last_upload": "", "last_fields": {}, "continue_clicked": False, "company_opened": False}
 
     def signed_in(request: Request) -> bool:
         return request.cookies.get(SESSION_COOKIE) == "ok"
@@ -94,6 +149,46 @@ def create_mock_ats() -> FastAPI:
         if email and password:
             response.set_cookie(SESSION_COOKIE, "ok")
         return response
+
+    @app.get("/offsite-job", response_class=HTMLResponse)
+    def offsite_job():
+        return OFFSITE_JOB_HTML
+
+    @app.post("/offsite-continue")
+    def offsite_continue():
+        state["continue_clicked"] = True
+        return {"ok": True}
+
+    @app.get("/company-posting", response_class=HTMLResponse)
+    def company_posting():
+        state["company_opened"] = True
+        return COMPANY_POSTING_HTML
+
+    @app.get("/company-apply", response_class=HTMLResponse)
+    def company_apply():
+        state["company_opened"] = True
+        return COMPANY_APPLY_HTML
+
+    @app.post("/company-apply", response_class=HTMLResponse)
+    async def company_apply_submit(
+        full_name: str = Form(""),
+        email: str = Form(""),
+        phone: str = Form(""),
+        resume: UploadFile = File(...),
+    ):
+        content = await resume.read()
+        state["last_upload"] = resume.filename or ""
+        state["last_fields"] = {
+            "full_name": full_name,
+            "email": email,
+            "phone": phone,
+            "bytes": len(content),
+        }
+        return CONFIRM_HTML.format(
+            filename=resume.filename or "resume.docx",
+            name=full_name,
+            email=email,
+        )
 
     @app.get("/apply", response_class=HTMLResponse)
     def apply_page(request: Request):
