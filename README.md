@@ -23,7 +23,7 @@ brew install python node
 ./start.sh
 ```
 
-The 1-page check uses Microsoft Word when it is installed at `/Applications/Microsoft Word.app`. The first conversion may ask macOS to allow control of Word; approve that prompt. LibreOffice also works:
+The 1-page check uses Microsoft Word when it is installed at `/Applications/Microsoft Word.app`. Studio copies each resume into Word's private folder before converting, so Word can open the file without a Grant File Access prompt. The first conversion may still ask macOS to allow control of Word; approve that prompt. LibreOffice also works:
 
 ```bash
 brew install libreoffice
