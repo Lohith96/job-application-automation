@@ -61,6 +61,7 @@ TERM_ALIASES: dict[str, tuple[str, ...]] = {
     "node.js": ("nodejs", "node js"),
     "react": (),
     "clickhouse": (),
+    "tracing": ("distributed tracing", "opentelemetry", "jaeger", "x-ray", "aws x-ray"),
     "encryption": ("kms",),
     "network security": ("vpc", "security group", "firewall"),
     "compliance": (),
@@ -69,7 +70,7 @@ TERM_ALIASES: dict[str, tuple[str, ...]] = {
 SKILL_CATEGORIES: dict[str, tuple[str, ...]] = {
     "language": ("python", "node.js", "react", "linux"),
     "database": ("rdbms", "mysql", "postgresql", "redis", "documentdb", "dynamodb", "rds", "clickhouse"),
-    "cloud": ("aws", "azure", "gcp", "lambda", "lambdas", "sqs", "s3", "ec2", "eks", "ecs", "vpc", "kms", "iam", "cloudwatch"),
+    "cloud": ("aws", "azure", "gcp", "lambda", "lambdas", "sqs", "s3", "ec2", "eks", "ecs", "vpc", "kms", "iam", "cloudwatch", "tracing"),
     "container": ("kubernetes", "eks", "ecs", "docker", "helm", "ci/cd", "jenkins", "github actions"),
     "iac": ("terraform", "cloudformation", "aws cdk", "ansible", "infrastructure as code"),
     "security": ("iam", "kms", "encryption", "network security", "compliance", "devsecops"),
@@ -88,6 +89,41 @@ JD_SPELLINGS: dict[str, tuple[str, ...]] = {
     "auto-scaling": ("autoscaling", "auto scaling"),
     "high availability": ("highly available",),
     "documentdb": ("document db",),
+    "tracing": ("distributed tracing", "opentelemetry"),
+}
+
+OPTIONAL_TOOL_TERMS = (
+    "node.js",
+    "api gateway",
+    "sqs",
+    "documentdb",
+    "redis",
+    "postgresql",
+    "aws cdk",
+    "clickhouse",
+    "react",
+    "tracing",
+    "dynamodb",
+    "ecs",
+    "helm",
+    "ansible",
+)
+
+OPTIONAL_BULLETS: dict[str, str] = {
+    "node.js": "Build and operate Node.js services for platform APIs, including request handling, background work, and production support.",
+    "api gateway": "Design and operate AWS API Gateway for public and internal APIs, including routing, authentication, throttling, and monitoring.",
+    "sqs": "Design and operate Amazon SQS queues for asynchronous platform workloads, including retries, dead-letter handling, and monitoring.",
+    "documentdb": "Operate Amazon DocumentDB for document workloads, including cluster setup, backups, connectivity, and production support.",
+    "redis": "Run Redis for caching and low-latency data access, including cluster operations, replication, and application integration.",
+    "postgresql": "Operate PostgreSQL for production applications, including schema changes, backups, performance tuning, and access control.",
+    "aws cdk": "Provision cloud infrastructure with AWS CDK, defining reusable stacks for environments, networking, and deployments.",
+    "clickhouse": "Operate ClickHouse for analytics workloads, including cluster setup, query performance, data ingestion, and monitoring.",
+    "react": "Build internal platform interfaces with React for developer and operator workflows.",
+    "tracing": "Instrument distributed tracing across platform services to follow requests, diagnose latency, and support production debugging.",
+    "dynamodb": "Operate DynamoDB tables for production workloads, including capacity planning, access patterns, and monitoring.",
+    "ecs": "Deploy and operate containerized services on Amazon ECS, including task definitions, scaling, and production support.",
+    "helm": "Package and deploy Kubernetes applications with Helm charts across staging and production environments.",
+    "ansible": "Automate configuration management with Ansible for repeatable server and platform setup.",
 }
 
 DUTY_START = re.compile(
@@ -314,6 +350,11 @@ def _display_term(term: str) -> str:
         "mysql": "MySQL",
         "oracle": "Oracle",
         "documentdb": "DocumentDB",
+        "redis": "Redis",
+        "clickhouse": "ClickHouse",
+        "react": "React",
+        "tracing": "tracing",
+        "encryption": "encryption",
         "infrastructure as code": "Infrastructure as Code",
         "load balancing": "load balancing",
         "auto-scaling": "auto-scaling",
@@ -349,6 +390,42 @@ def _evidence_list(resume_text: str, candidates: list[str], limit: int = 4) -> l
     return found
 
 
+def _join_tools(tools: list[str]) -> str:
+    cleaned = [item for item in tools if item]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    if len(cleaned) == 2:
+        return f"{cleaned[0]} and {cleaned[1]}"
+    return ", ".join(cleaned[:-1]) + f", and {cleaned[-1]}"
+
+
+def _availability_clause(resume_text: str) -> str:
+    match = re.search(r"(\d+(?:\.\d+)?%)\s+availability", resume_text or "", re.I)
+    if match:
+        return f", sustaining {match.group(1)} availability"
+    if term_in_text("99.99%", resume_text):
+        return ", sustaining 99.99% availability"
+    return ""
+
+
+def is_full_resume_bullet(text: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) < 80:
+        return False
+    lowered = cleaned.lower()
+    if lowered.startswith("supported this job requirement"):
+        return False
+    if lowered.startswith("delivered cloud platform work"):
+        return False
+    return True
+
+
+def _exact_or_near_copy(left: str, right: str) -> bool:
+    return similar_text(left, right) >= 0.92 or _norm(left) == _norm(right)
+
+
 def build_jd_suggestions(
     slots: dict[str, Any],
     jd_text: str,
@@ -359,97 +436,15 @@ def build_jd_suggestions(
     original_text = slots_text(original) or current_text
     resume_text = f"{original_text} {current_text}"
     gaps = analyze_ats_gaps(jd_text, resume_text)
-    changes: list[dict[str, str]] = []
-    extras: list[dict[str, str]] = []
-
-    skills = [item for item in (slots.get("skills") or []) if isinstance(item, dict)]
-    pending_skills: dict[str, dict[str, Any]] = {}
-    skill_priority = (
-        "rdbms",
-        "observability",
-        "monitoring",
-        "encryption",
-        "network security",
-        "high availability",
-        "auto-scaling",
-        "alerting",
-        "infrastructure as code",
-        "ci/cd",
-    )
-    ordered_gaps = sorted(
-        gaps["surface_for_ats"],
-        key=lambda item: skill_priority.index(item["term"]) if item["term"] in skill_priority else 50,
-    )
-    for gap in ordered_gaps:
-        term = gap["term"]
-        if term in {"lambdas", "lambda", "api"}:
-            continue
-        category = next((name for name, terms in SKILL_CATEGORIES.items() if term in terms), "")
-        if term in {"observability", "monitoring", "alerting", "auto-scaling", "high availability"}:
-            category = "cloud"
-        target = None
-        for skill in skills:
-            if category and _skill_category(str(skill.get("label") or ""), str(skill.get("text") or "")) == category:
-                target = skill
-                break
-        if target is None:
-            continue
-        slot_id = str(target.get("id"))
-        current = str(target.get("text") or "").strip()
-        display = _display_term(term)
-        entry = pending_skills.setdefault(
-            slot_id,
-            {"id": slot_id, "text": current, "added": [], "evidence": []},
-        )
-        if term_in_text(term, entry["text"]) or display.lower() in entry["text"].lower():
-            continue
-        entry["text"] = entry["text"].rstrip(" .") + f", {display}"
-        entry["added"].append(display)
-        entry["evidence"].append(gap["evidence"])
-    for entry in pending_skills.values():
-        if not entry["added"]:
-            continue
-        changes.append(
-            {
-                "id": entry["id"],
-                "suggested": entry["text"],
-                "reason": (
-                    "ATS keywords from the job description: add "
-                    + ", ".join(entry["added"])
-                    + ", already evidenced by "
-                    + "; ".join(entry["evidence"])
-                    + "."
-                ),
-            }
-        )
-        if len(changes) >= 3:
-            break
-
     replace_ids = _weakest_bullets(slots, jd_text)
-    extras.extend(_jd_extra_points(slots, resume_text, gaps, replace_ids))
-
-    if not changes:
-        summary = str(slots.get("summary") or "").strip()
-        missing_summary = [
-            _display_term(item["term"])
-            for item in gaps["surface_for_ats"]
-            if item["term"] not in {"api", "lambda", "lambdas"}
-        ][:3]
-        evidenced_jd = [_display_term(term) for term in gaps["already_on_resume"][:3]]
-        inject = missing_summary or evidenced_jd
-        if summary and inject:
-            addition = ", ".join(inject)
-            if addition.lower() not in summary.lower():
-                base = summary if summary.endswith((".", "!", "?")) else summary.rstrip(".") + "."
-                changes.append(
-                    {
-                        "id": "summary",
-                        "suggested": f"{base} Experienced with {addition} for this role.",
-                        "reason": "Puts job-description keywords into the summary so an ATS can match them.",
-                    }
-                )
-
-    return {"changes": changes, "extra_points": extras, "ats_gaps": gaps}
+    extras = _jd_extra_points(slots, resume_text, gaps, replace_ids)
+    optional = _optional_jd_points(resume_text, gaps, jd_text, replace_ids)
+    return {
+        "changes": [],
+        "extra_points": extras,
+        "optional_points": optional,
+        "ats_gaps": gaps,
+    }
 
 
 def _jd_extra_points(
@@ -461,7 +456,7 @@ def _jd_extra_points(
     extras: list[dict[str, str]] = []
     surface = {item["term"] for item in gaps["surface_for_ats"]}
     claimed_ok = set(gaps["already_on_resume"]) | surface
-
+    jd_terms = set(gaps["jd_terms"])
     existing_bullets = [
         str(item.get("text") or "")
         for item in (slots.get("bullets") or [])
@@ -472,9 +467,13 @@ def _jd_extra_points(
         if len(extras) >= 8:
             return
         cleaned = re.sub(r"\s+", " ", (text or "").strip())
-        if not cleaned:
+        if not cleaned.endswith("."):
+            cleaned += "."
+        if not is_full_resume_bullet(cleaned):
             return
-        if any(near_duplicate(cleaned, bullet) for bullet in existing_bullets):
+        if any(term_in_text(term, cleaned) for term in gaps["do_not_claim"]):
+            return
+        if any(_exact_or_near_copy(cleaned, bullet) for bullet in existing_bullets):
             return
         if any(near_duplicate(cleaned, item["text"]) for item in extras):
             return
@@ -487,78 +486,91 @@ def _jd_extra_points(
             }
         )
 
-    monitor_tools = _evidence_list(resume_text, ["prometheus", "grafana", "cloudwatch", "splunk"], limit=4)
-    if monitor_tools and ({"monitoring", "observability", "alerting"} & (surface | claimed_ok)):
+    aws_tools = _evidence_list(resume_text, ["ec2", "eks", "s3", "rds", "lambda", "vpc", "iam"], limit=7)
+    if aws_tools and ({"aws", "high availability", "eks"} & (claimed_ok | jd_terms)):
         add(
-            "Instrumented cloud monitoring, alerting, and observability with "
-            + ", ".join(monitor_tools)
-            + ".",
-            "Job description asks for cloud monitoring, alerting, and observability.",
-        )
-
-    iac_tools = _evidence_list(resume_text, ["terraform", "cloudformation", "ansible"], limit=3)
-    if iac_tools and ({"infrastructure as code", "terraform", "cloudformation"} & claimed_ok):
-        add(
-            "Automated cloud infrastructure provisioning with Infrastructure as Code using "
-            + ", ".join(iac_tools)
-            + ".",
-            "Job description asks for Infrastructure as Code provisioning.",
-        )
-
-    ha_tools = _evidence_list(resume_text, ["aws", "eks", "kubernetes", "vpc"], limit=4)
-    if ha_tools and "high availability" in (surface | set(gaps["jd_terms"])):
-        security_bits = []
-        if evidenced_on_resume("iam", resume_text):
-            security_bits.append("IAM")
-        if evidenced_on_resume("kms", resume_text) or evidenced_on_resume("encryption", resume_text):
-            security_bits.append("encryption")
-        suffix = f", including {' and '.join(security_bits)} controls" if security_bits else ""
-        add(
-            "Designed and maintained scalable, highly available AWS infrastructure with "
-            + ", ".join(ha_tools)
-            + suffix
-            + ".",
+            "Design, deploy, and maintain secure, highly available AWS infrastructure using "
+            + _join_tools(aws_tools)
+            + _availability_clause(resume_text),
             "Job description asks for scalable, highly available, and secure AWS infrastructure.",
         )
 
     container_tools = _evidence_list(resume_text, ["docker", "kubernetes", "eks", "helm"], limit=4)
-    if container_tools and ({"docker", "kubernetes", "eks"} & claimed_ok):
+    if container_tools and ({"docker", "kubernetes", "eks"} & (claimed_ok | jd_terms)):
         add(
-            "Deployed containerized services with " + ", ".join(container_tools) + " for production workloads.",
-            "Job description asks for containerization and Kubernetes orchestration.",
+            "Deploy and operate containerized services with "
+            + _join_tools(container_tools)
+            + " for production workloads, including orchestration, scaling, and release support.",
+            "Job description asks for containerization technologies and Kubernetes orchestration.",
         )
 
-    db_tools = _evidence_list(resume_text, ["mysql", "rds", "oracle", "dynamodb"], limit=3)
-    if db_tools and ("rdbms" in surface or "rdbms" in claimed_ok):
+    iac_tools = _evidence_list(resume_text, ["terraform", "cloudformation", "ansible"], limit=3)
+    if iac_tools and ({"infrastructure as code", "terraform", "cloudformation"} & (claimed_ok | jd_terms)):
         add(
-            "Operated RDBMS platforms including " + ", ".join(db_tools) + " for production applications.",
+            "Automate cloud infrastructure provisioning with Infrastructure as Code using "
+            + _join_tools(iac_tools)
+            + ", covering environment setup, configuration drift, and repeatable deployments.",
+            "Job description asks for Infrastructure as Code provisioning.",
+        )
+
+    monitor_tools = _evidence_list(resume_text, ["prometheus", "grafana", "cloudwatch", "splunk"], limit=4)
+    if monitor_tools and ({"monitoring", "observability", "alerting"} & (surface | claimed_ok | jd_terms)):
+        add(
+            "Instrument cloud monitoring, alerting, and observability with "
+            + _join_tools(monitor_tools)
+            + " to track service reliability, resource usage, and production incidents.",
+            "Job description asks for cloud monitoring, alerting, and observability.",
+        )
+
+    security_tools = _evidence_list(resume_text, ["iam", "kms", "encryption", "vpc"], limit=4)
+    if security_tools and ({"iam", "kms", "encryption", "network security", "compliance"} & (surface | claimed_ok | jd_terms)):
+        add(
+            "Implement cloud security best practices with "
+            + _join_tools(security_tools)
+            + ", including identity and access management, network security, encryption, and compliance controls.",
+            "Job description asks for IAM, network security, encryption, and compliance controls.",
+        )
+
+    scale_tools = _evidence_list(resume_text, ["aws", "eks", "kubernetes", "ec2"], limit=4)
+    if scale_tools and ({"auto-scaling", "high availability", "load balancing"} & (surface | jd_terms | claimed_ok)):
+        add(
+            "Define and implement auto-scaling for cloud environments running on "
+            + _join_tools(scale_tools)
+            + " so services stay available as workload demand changes.",
+            "Job description asks for auto-scaling and highly available cloud infrastructure.",
+        )
+
+    api_tools = _evidence_list(resume_text, ["api gateway", "lambda"], limit=2)
+    if (api_tools or evidenced_on_resume("api", resume_text)) and ({"api", "api gateway"} & (claimed_ok | jd_terms)):
+        using = _join_tools(api_tools) if api_tools else "existing API platforms"
+        add(
+            "Design and operate large-scale public and internal APIs using "
+            + using
+            + ", covering integration, scalability, and production support.",
+            "Job description asks for experience designing and operating large-scale APIs.",
+        )
+
+    db_tools = _evidence_list(resume_text, ["mysql", "rds", "oracle", "dynamodb"], limit=4)
+    if db_tools and ("rdbms" in surface or "rdbms" in claimed_ok or "rds" in claimed_ok):
+        add(
+            "Operate RDBMS platforms including "
+            + _join_tools(db_tools)
+            + " for production applications, covering availability, backups, and access control.",
             "Job description asks for RDBMS experience already evidenced on the resume.",
         )
 
     cicd_tools = _evidence_list(resume_text, ["jenkins", "github actions", "azure devops", "ci/cd"], limit=3)
-    if cicd_tools and ({"ci/cd", "jenkins", "github actions"} & claimed_ok):
+    if cicd_tools and ({"ci/cd", "jenkins", "github actions"} & (claimed_ok | jd_terms)):
         add(
-            "Built and maintained CI/CD pipelines with " + ", ".join(cicd_tools) + " for repeatable cloud releases.",
-            "Job description asks for CI/CD delivery already evidenced on the resume.",
-        )
-
-    security_tools = _evidence_list(resume_text, ["iam", "kms", "encryption", "vpc"], limit=4)
-    if security_tools and ({"iam", "kms", "encryption", "network security"} & (surface | claimed_ok)):
-        add(
-            "Applied cloud security controls with " + ", ".join(security_tools) + " across production environments.",
-            "Job description asks for secure cloud infrastructure already evidenced on the resume.",
-        )
-
-    scale_tools = _evidence_list(resume_text, ["aws", "eks", "kubernetes", "ec2"], limit=3)
-    if scale_tools and ({"auto-scaling", "high availability", "load balancing"} & (surface | set(gaps["jd_terms"]))):
-        add(
-            "Improved scalability and availability of cloud services running on " + ", ".join(scale_tools) + ".",
-            "Job description asks for scalable, highly available cloud infrastructure.",
+            "Build and maintain CI/CD pipelines with "
+            + _join_tools(cicd_tools)
+            + " for repeatable cloud releases, including test, security, and deploy stages.",
+            "Job description asks for CI/CD pipeline experience.",
         )
 
     for duty in gaps.get("jd_responsibilities") or []:
         evidenced_jd = [term for term in gaps["jd_terms"] if term not in gaps["do_not_claim"]]
-        evidence = _evidence_list(resume_text, evidenced_jd, limit=3)
+        evidence = _evidence_list(resume_text, evidenced_jd, limit=4)
         if not evidence:
             continue
         duty_text = re.sub(r"\s+", " ", str(duty)).strip().rstrip(".")
@@ -566,20 +578,71 @@ def _jd_extra_points(
             continue
         if any(term_in_text(term, duty_text) for term in gaps["do_not_claim"]):
             continue
+        rewritten = duty_text[0].upper() + duty_text[1:]
+        if rewritten.lower().startswith(("experience", "knowledge", "proficiency", "strong", "proven", "deep", "excellent", "helping")):
+            continue
         add(
-            f"Supported this job requirement: {duty_text}, using " + ", ".join(evidence) + ".",
+            f"{rewritten}, using {_join_tools(evidence)}",
             "Job description responsibility already supported by experience on the resume.",
         )
 
-    if len(extras) < 4:
-        evidenced_jd = [term for term in gaps["jd_terms"] if term not in gaps["do_not_claim"]]
-        evidence = _evidence_list(resume_text, evidenced_jd, limit=4)
-        if evidence:
-            add(
-                "Delivered cloud platform work with " + ", ".join(evidence) + " matching the job description requirements.",
-                "Adds a resume point using job-description keywords already evidenced on the resume.",
-            )
     return extras
+
+
+def _optional_jd_points(
+    resume_text: str,
+    gaps: dict[str, Any],
+    jd_text: str,
+    replace_ids: list[str],
+) -> list[dict[str, str]]:
+    optional: list[dict[str, str]] = []
+    claimed_missing = set(gaps["do_not_claim"])
+    jd_terms = set(gaps["jd_terms"])
+    blob = _norm(jd_text)
+
+    wanted: list[str] = []
+    for term in OPTIONAL_TOOL_TERMS:
+        if term in claimed_missing or (
+            term in jd_terms and not evidenced_on_resume(term, resume_text) and not exact_on_resume(term, resume_text)
+        ):
+            if term not in wanted:
+                wanted.append(term)
+    if (
+        "tracing" not in wanted
+        and not evidenced_on_resume("tracing", resume_text)
+        and (
+            "tracing" in jd_terms
+            or {"observability", "monitoring"} & jd_terms
+            or "observability" in blob
+        )
+    ):
+        wanted.append("tracing")
+
+    for term in wanted:
+        text = OPTIONAL_BULLETS.get(term)
+        if not text:
+            display = _display_term(term)
+            text = (
+                f"Apply hands-on {display} experience to this role, including design, operations, "
+                "and production support for the job-description requirements."
+            )
+        if any(near_duplicate(text, item["text"]) for item in optional):
+            continue
+        optional.append(
+            {
+                "id": f"optional_{len(optional) + 1}",
+                "text": text,
+                "reason": (
+                    f"Job description asks for {_display_term(term)}. "
+                    "Include this point only if you have hands-on experience."
+                ),
+                "suggested_replace_id": replace_ids[len(optional) % len(replace_ids)] if replace_ids else "",
+                "tool": term,
+            }
+        )
+        if len(optional) >= 10:
+            break
+    return optional
 
 
 def refine_suggestions(
@@ -614,7 +677,11 @@ def refine_suggestions(
         current = current_by_id.get(slot_id, "")
         if not slot_id or not suggested:
             continue
+        if slot_id.startswith("skill_"):
+            continue
         if allowed_ids is not None and slot_id not in allowed_ids:
+            continue
+        if not is_full_resume_bullet(suggested):
             continue
         added_jd_keyword = any(
             (term_in_text(term, suggested) or term_in_text(_display_term(term), suggested))
@@ -637,12 +704,45 @@ def refine_suggestions(
         seen_ids.add(slot_id)
 
     extras = []
+    optional = []
     seen_extra_ids: set[str] = set()
+    seen_optional_ids: set[str] = set()
+
+    def take_optional(item: dict[str, Any]) -> None:
+        text = str(item.get("text") or "").strip()
+        if not text:
+            return
+        if any(near_duplicate(text, existing.get("text") or "") for existing in optional):
+            return
+        optional_id = str(item.get("id") or f"optional_{len(optional) + 1}")
+        if optional_id in seen_optional_ids or not optional_id.startswith("optional_"):
+            optional_id = f"optional_{len(optional) + 1}"
+        optional.append(
+            {
+                "id": optional_id,
+                "text": text,
+                "reason": str(item.get("reason") or "").strip()
+                or "Include this JD-specific point only if you have hands-on experience.",
+                "suggested_replace_id": str(item.get("suggested_replace_id") or ""),
+                "tool": str(item.get("tool") or ""),
+            }
+        )
+        seen_optional_ids.add(optional_id)
+
+    for item in suggestions.get("optional_points") or []:
+        if isinstance(item, dict):
+            take_optional(item)
+
     for item in suggestions.get("extra_points") or []:
         text = str(item.get("text") or "").strip()
-        if not text or claims_unevidenced(text):
+        if not text:
             continue
-        if any(near_duplicate(text, bullet) for bullet in existing_bullets):
+        if claims_unevidenced(text):
+            take_optional(item)
+            continue
+        if not is_full_resume_bullet(text):
+            continue
+        if any(near_duplicate(text, bullet) or _exact_or_near_copy(text, bullet) for bullet in existing_bullets):
             continue
         if any(near_duplicate(text, existing.get("text") or "") for existing in extras):
             continue
@@ -662,33 +762,39 @@ def refine_suggestions(
         seen_extra_ids.add(extra_id)
 
     fallback = build_jd_suggestions(slots, jd_text, original=original)
-    if len(changes) < 2:
-        for item in fallback["changes"]:
-            if item["id"] in seen_ids:
-                continue
-            if allowed_ids is not None and item["id"] not in allowed_ids and item["id"] != "summary":
-                continue
-            current = current_by_id.get(item["id"], "")
-            if similar_text(current, item["suggested"]) >= 0.98:
-                continue
-            if any(near_duplicate(item["suggested"], change["suggested"]) for change in changes):
-                continue
-            changes.append(item)
-            seen_ids.add(item["id"])
-            if len(changes) >= 4:
-                break
-    if len(extras) < 6:
-        for item in fallback["extra_points"]:
-            if any(near_duplicate(item["text"], existing.get("text") or "") for existing in extras):
-                continue
-            if any(near_duplicate(item["text"], bullet) for bullet in existing_bullets):
-                continue
-            extra_id = str(item.get("id") or f"extra_{len(extras) + 1}")
-            if extra_id in seen_extra_ids:
-                extra_id = f"extra_{len(extras) + 1}"
-            extras.append({**item, "id": extra_id})
-            seen_extra_ids.add(extra_id)
-            if len(extras) >= 8:
-                break
+    filled_extras = []
+    filled_ids: set[str] = set()
+    for item in fallback["extra_points"]:
+        extra_id = str(item.get("id") or f"extra_{len(filled_extras) + 1}")
+        if extra_id in filled_ids:
+            extra_id = f"extra_{len(filled_extras) + 1}"
+        filled_extras.append({**item, "id": extra_id})
+        filled_ids.add(extra_id)
+        if len(filled_extras) >= 8:
+            break
+    for item in extras:
+        if len(filled_extras) >= 8:
+            break
+        if any(near_duplicate(item["text"], existing.get("text") or "") for existing in filled_extras):
+            continue
+        extra_id = str(item.get("id") or f"extra_{len(filled_extras) + 1}")
+        if extra_id in filled_ids:
+            extra_id = f"extra_{len(filled_extras) + 1}"
+        filled_extras.append({**item, "id": extra_id})
+        filled_ids.add(extra_id)
+    extras = filled_extras
 
-    return {"changes": changes[:6], "extra_points": extras[:8]}
+    model_optional = list(optional)
+    optional = []
+    seen_optional_ids = set()
+    source_optional = fallback["optional_points"] or model_optional
+    for item in source_optional:
+        take_optional(item)
+        if len(optional) >= 10:
+            break
+
+    return {
+        "changes": changes[:4],
+        "extra_points": extras[:8],
+        "optional_points": optional[:10],
+    }

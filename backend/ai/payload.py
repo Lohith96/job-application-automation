@@ -28,22 +28,23 @@ JSON shape:
 {"summary":"...","bullets":[{"id":"bullet_7","text":"..."}],"skills":[{"id":"skill_30","text":"..."}]}
 """
 
-SUGGEST_PROMPT = """You write ATS resume suggestions from the JOB DESCRIPTION, not by paraphrasing the current resume.
-Goal: help this one-page resume pass an ATS screen for this job.
+SUGGEST_PROMPT = """You write resume suggestions from the JOB DESCRIPTION as full resume bullets, not short skill-line rewrites.
+Goal: give the candidate several complete bullets they can add or use to replace a weaker line.
 Rules:
 - Return JSON only, no markdown.
-- Start from the job description: required skills, tools, and responsibilities an ATS would look for.
-- Use ats_gaps.surface_for_ats for JD terms the resume already supports under another name. Put those exact JD keywords into a skill line, summary, or bullet.
-- Use ats_gaps.jd_responsibilities to write extra resume points that cover missing JD duties, using only work already evidenced on the resume.
-- Do not invent employers, titles, metrics, tools, or duties. If a JD skill is in ats_gaps.do_not_claim, do not add it to the resume.
-- Do not return near-paraphrases of existing bullets or unchanged skill lines. If a line already covers the JD point, skip it.
+- Write extra_points as full resume bullets taken from the job description, in this style: "Design, deploy, and maintain secure, highly available AWS infrastructure using EC2, EKS, S3, RDS, Lambda, VPC, and IAM, sustaining 99.99% availability."
+- Each extra point must be a complete bullet: action, job-description duty, evidenced tools, and an outcome when the resume already has one.
+- Use only tools and duties already evidenced on the resume for extra_points. Reuse metrics already on the resume. Do not invent employers, titles, or new metrics.
+- Do not return short skill rewrites such as adding one keyword to a skills line.
 - Return 6 to 8 extra resume points. Each extra point must cover a different job-description duty or keyword cluster.
 - Extra points must not repeat each other, even with different wording. Do not reuse the same id.
-- Suggest changes only for existing slot ids.
-- Extra points can be added to the resume or used to replace a weaker bullet. Keep each point concise so the resume can stay one page.
+- Put JD tools or duties that are not evidenced on the resume in optional_points. Do not put those tools in extra_points or changes.
+- Write each optional point as a full resume bullet. In the reason, say to include it only if the candidate has hands-on experience.
+- changes may rewrite an existing experience bullet into a full JD-based bullet. Do not change skill lines.
+- Extra points and optional points can be added to the resume or used to replace a weaker bullet.
 - In each reason, name the job-description requirement the suggestion covers.
 JSON shape:
-{"changes":[{"id":"bullet_7","suggested":"...","reason":"..."}],"extra_points":[{"id":"extra_1","text":"...","reason":"...","suggested_replace_id":"bullet_12"}]}
+{"changes":[{"id":"bullet_7","suggested":"...","reason":"..."}],"extra_points":[{"id":"extra_1","text":"...","reason":"...","suggested_replace_id":"bullet_12"}],"optional_points":[{"id":"optional_1","text":"...","reason":"...","suggested_replace_id":"bullet_12","tool":"node.js"}]}
 """
 
 
@@ -188,4 +189,21 @@ def validate_suggestions_json(data: dict[str, Any], allowed_ids: set[str]) -> di
                 "suggested_replace_id": replace_id if replace_id in bullet_ids else "",
             }
         )
-    return {"changes": changes, "extra_points": extras}
+    optional = []
+    for index, item in enumerate(data.get("optional_points") or [], start=1):
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        replace_id = str(item.get("suggested_replace_id") or "")
+        optional.append(
+            {
+                "id": str(item.get("id") or f"optional_{index}"),
+                "text": text.strip(),
+                "reason": str(item.get("reason") or "").strip(),
+                "suggested_replace_id": replace_id if replace_id in bullet_ids else "",
+                "tool": str(item.get("tool") or "").strip(),
+            }
+        )
+    return {"changes": changes, "extra_points": extras, "optional_points": optional}

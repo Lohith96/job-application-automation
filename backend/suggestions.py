@@ -166,7 +166,7 @@ def _apply_resume_point_locked(
     if action in {"add", "replace", "apply_line"}:
         if not cleaned:
             raise TailorError("Each resume point needs text before it can be placed.")
-        if jd_text and claims_unevidenced_text(cleaned, jd_text, resume_text):
+        if action == "apply_line" and jd_text and claims_unevidenced_text(cleaned, jd_text, resume_text):
             raise TailorError("That point adds a tool or skill the resume does not already support.")
     if action == "edit_line" and not cleaned:
         raise TailorError("Each resume line needs text before it can be saved.")
