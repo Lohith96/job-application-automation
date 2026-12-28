@@ -93,13 +93,14 @@ python -m backend
 - Keywords and location are editable.
 - Jobs are pulled from your signed-in LinkedIn search in a persistent Playwright browser. The app opens a login window when needed; complete sign-in, 2FA, or CAPTCHA there, then click **Resume after login**.
 - The public guest endpoint is used only to download a job description after a signed-in search result is chosen. If that download fails, the signed-in LinkedIn window is used as a fallback.
+- Click a job role to open it. **Back** and **Forward** move between the screens you already used, including the job list and a job's review page.
 - Opening a job downloads the full description when Studio only has the title, company, and location. **Download description** retries that download.
 - SQLite deduplicates by LinkedIn `job_id`, so reviewed or reposted roles do not reappear. A later fetch still fills in a missing job description.
 - Each posting is scored against the resume. Staffing agencies, clearance/citizenship-only roles, and configurable dealbreakers are flagged.
 
 ### Review and tailor
 
-- Open a job, then **Approve JD** or **Skip**.
+- Click the job role, then **Approve JD** or **Skip**. Use **Back** to return to the job list.
 - With an API provider selected, **Approve JD** tailors the resume automatically and shows the formatted one-page PDF.
 - Tailoring sends only parsed bullet/skill slots and cleaned JD text to the selected AI provider.
 - The JD stays on the left and the updated resume preview on the right. Toggle **Diff view** to highlight changes.
