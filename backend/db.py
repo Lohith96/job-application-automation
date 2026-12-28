@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     company TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL DEFAULT '',
     url TEXT NOT NULL DEFAULT '',
+    linkedin_url TEXT NOT NULL DEFAULT '',
+    job_url TEXT NOT NULL DEFAULT '',
     location TEXT NOT NULL DEFAULT '',
     jd_snapshot TEXT NOT NULL DEFAULT '',
     fit_score REAL NOT NULL DEFAULT 0,
@@ -69,6 +71,16 @@ CREATE INDEX IF NOT EXISTS idx_jobs_filtered ON jobs(filtered_out);
 """
 
 
+def _linkedin_url_for(job: dict[str, Any]) -> str:
+    url = str(job.get("url") or "")
+    if "linkedin.com/" in url:
+        return url
+    job_id = str(job.get("job_id") or "")
+    if job_id.isdigit():
+        return f"https://www.linkedin.com/jobs/view/{job_id}"
+    return ""
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -103,6 +115,31 @@ def init_db(path: Path | None = None) -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN search_rank INTEGER NOT NULL DEFAULT 0")
         if "suggestions_json" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN suggestions_json TEXT NOT NULL DEFAULT '{}'")
+        if "linkedin_url" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN linkedin_url TEXT NOT NULL DEFAULT ''")
+        if "job_url" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN job_url TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            """
+            UPDATE jobs
+            SET linkedin_url = CASE
+                WHEN url LIKE '%linkedin.com/%' THEN url
+                WHEN job_id GLOB '[0-9]*' THEN 'https://www.linkedin.com/jobs/view/' || job_id
+                ELSE linkedin_url
+            END
+            WHERE linkedin_url = ''
+            """
+        )
+        conn.execute(
+            """
+            UPDATE jobs
+            SET job_url = CASE
+                WHEN url != '' THEN url
+                ELSE linkedin_url
+            END
+            WHERE job_url = ''
+            """
+        )
 
 
 def _row_to_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -145,6 +182,8 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
         "company": job.get("company") or "",
         "role": job.get("role") or "",
         "url": job.get("url") or "",
+        "linkedin_url": job.get("linkedin_url") or _linkedin_url_for(job),
+        "job_url": job.get("job_url") or job.get("url") or _linkedin_url_for(job),
         "location": job.get("location") or "",
         "jd_snapshot": job.get("jd_snapshot") or "",
         "fit_score": float(job.get("fit_score") or 0),
@@ -167,7 +206,7 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     }
     with connect(path) as conn:
         existing = conn.execute(
-            "SELECT created_at, status, search_rank, suggestions_json, tailored_slots, diff_json FROM jobs WHERE job_id = ?",
+            "SELECT created_at, status, search_rank, suggestions_json, tailored_slots, diff_json, linkedin_url, job_url FROM jobs WHERE job_id = ?",
             (payload["job_id"],),
         ).fetchone()
         if existing:
@@ -182,15 +221,19 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
                 payload["tailored_slots"] = existing["tailored_slots"] or "{}"
             if "diff_json" not in job:
                 payload["diff_json"] = existing["diff_json"] or "{}"
+            if not job.get("linkedin_url") and existing["linkedin_url"]:
+                payload["linkedin_url"] = existing["linkedin_url"]
+            if not job.get("job_url") and existing["job_url"]:
+                payload["job_url"] = existing["job_url"]
         conn.execute(
             """
             INSERT INTO jobs (
-                job_id, company, role, url, location, jd_snapshot, fit_score, fit_reasons,
+                job_id, company, role, url, linkedin_url, job_url, location, jd_snapshot, fit_score, fit_reasons,
                 filter_flags, filtered_out, saved_resume_path, saved_pdf_path, diff_json,
                 tailored_slots, suggestions_json, status, confirmation_notes, confirmation_screenshot,
                 time_filter, search_rank, created_at, updated_at, reviewed_at
             ) VALUES (
-                :job_id, :company, :role, :url, :location, :jd_snapshot, :fit_score, :fit_reasons,
+                :job_id, :company, :role, :url, :linkedin_url, :job_url, :location, :jd_snapshot, :fit_score, :fit_reasons,
                 :filter_flags, :filtered_out, :saved_resume_path, :saved_pdf_path, :diff_json,
                 :tailored_slots, :suggestions_json, :status, :confirmation_notes, :confirmation_screenshot,
                 :time_filter, :search_rank, :created_at, :updated_at, :reviewed_at
@@ -199,6 +242,8 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
                 company = excluded.company,
                 role = excluded.role,
                 url = excluded.url,
+                linkedin_url = excluded.linkedin_url,
+                job_url = excluded.job_url,
                 location = excluded.location,
                 jd_snapshot = excluded.jd_snapshot,
                 fit_score = excluded.fit_score,
@@ -331,6 +376,8 @@ def export_rows(path: Path | None = None) -> list[dict[str, Any]]:
                 "company": job["company"],
                 "role": job["role"],
                 "url": job["url"],
+                "linkedin_url": job.get("linkedin_url") or "",
+                "job_url": job.get("job_url") or "",
                 "location": job["location"],
                 "fit_score": job["fit_score"],
                 "filter_flags": "; ".join(job["filter_flags"]),
