@@ -23,15 +23,29 @@ MISSING_RENDERER = (
     "If Word is installed, allow Job Search Studio to control it when macOS asks."
 )
 
+# Word for Mac is sandboxed. Opening a path outside its container shows
+# "Grant File Access" for every new file, including each tailored docx.
+# Staging inside Word's own Documents folder lets Word open and save
+# without that prompt. Bind the document by staged filename so a failed
+# open cannot save or close whatever Word already had in front.
 WORD_APPLESCRIPT = """
 on run argv
   set inputPath to item 1 of argv
   set outputPath to item 2 of argv
+  set docName to item 3 of argv
+  set inputAlias to (POSIX file inputPath) as alias
   set outputHFS to (POSIX file outputPath) as string
   tell application "Microsoft Word"
-    open (POSIX file inputPath) read only true
-    delay 2
-    set theDoc to active document
+    open inputAlias read only true
+    set waited to 0
+    repeat until (exists document docName) or waited is greater than or equal to 40
+      delay 0.25
+      set waited to waited + 1
+    end repeat
+    if not (exists document docName) then
+      error "Microsoft Word did not open " & docName
+    end if
+    set theDoc to document docName
     save as theDoc file name outputHFS file format format PDF
     close theDoc saving no
   end tell
@@ -62,6 +76,14 @@ def find_soffice() -> str:
     if soffice:
         return soffice
     raise PdfRenderError(MISSING_RENDERER)
+
+
+def word_container_documents() -> Path:
+    return Path.home() / "Library" / "Containers" / "com.microsoft.Word" / "Data" / "Documents"
+
+
+def word_stage_dir() -> Path:
+    return word_container_documents() / "job-search-studio"
 
 
 def locate_msword() -> Path | None:
@@ -140,14 +162,46 @@ def _convert_with_libreoffice(source: Path, pdf_path: Path | str | None) -> Path
     return produced
 
 
+def _stage_for_word(source: Path) -> tuple[Path, Path, Path]:
+    stage_dir = word_stage_dir()
+    try:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PdfRenderError(
+            "Microsoft Word conversion needs a writable folder inside Word's sandbox. "
+            "Open Microsoft Word once, then try again."
+        ) from exc
+    token = uuid.uuid4().hex
+    staged_docx = stage_dir / f"{token}.docx"
+    staged_pdf = stage_dir / f"{token}.pdf"
+    shutil.copy2(source, staged_docx)
+    return staged_docx, staged_pdf, stage_dir
+
+
+def _cleanup_word_stage(staged_docx: Path, staged_pdf: Path, stage_dir: Path) -> None:
+    for path in (staged_docx, staged_pdf):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        next(stage_dir.iterdir())
+    except (OSError, StopIteration):
+        try:
+            stage_dir.rmdir()
+        except OSError:
+            pass
+
+
 def _convert_with_word(source: Path, pdf_path: Path | str | None) -> Path:
     target = Path(pdf_path).resolve() if pdf_path else Path(tempfile.mkdtemp(prefix="resume-pdf-")) / (source.stem + ".pdf")
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         target.unlink()
+    staged_docx, staged_pdf, stage_dir = _stage_for_word(source)
     try:
         proc = subprocess.run(
-            ["osascript", "-", str(source), str(target)],
+            ["osascript", "-", str(staged_docx), str(staged_pdf), staged_docx.name],
             input=WORD_APPLESCRIPT,
             check=False,
             capture_output=True,
@@ -156,6 +210,11 @@ def _convert_with_word(source: Path, pdf_path: Path | str | None) -> Path:
         )
     except subprocess.TimeoutExpired as exc:
         raise PdfRenderError("Microsoft Word conversion timed out") from exc
+    finally:
+        produced = staged_pdf.exists()
+        if produced:
+            shutil.copy2(staged_pdf, target)
+        _cleanup_word_stage(staged_docx, staged_pdf, stage_dir)
     if proc.returncode != 0 or not target.exists():
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         raise PdfRenderError(
