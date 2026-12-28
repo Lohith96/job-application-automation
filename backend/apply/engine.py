@@ -12,9 +12,14 @@ from typing import Any, Callable
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
 from ..db import daily_apply_count, get_job, increment_daily_apply, log_apply_event, update_job
+from ..linkedin_signed import SESSION, is_linkedin_url
 from ..paths import DATA_DIR
 from ..settings_store import load_config, load_profile
 from .answers import load_answers, normalize_question, remember_answers, remembered_answer
+
+
+def uses_shared_linkedin_browser(url: str) -> bool:
+    return is_linkedin_url(url)
 
 WALL_PATTERNS = {
     "signin": [
@@ -119,6 +124,10 @@ class ApplyEngine:
         self._review_edits: dict[str, str] = {}
         self._headed = True
         self._user_actions: queue.Queue = queue.Queue()
+        self._shared_linkedin = False
+        self._owns_browser = True
+        self._apply_done = threading.Event()
+        self._apply_done.set()
 
     def run_on_page(self, fn: Callable[[Page], Any], timeout: float = 30.0) -> Any:
         """Run a callback on the Playwright thread while a session is paused or active."""
@@ -170,7 +179,7 @@ class ApplyEngine:
         cap = int(cfg.get("apply_daily_cap") or 25)
         if daily_apply_count() >= cap:
             raise RuntimeError(f"Daily apply cap of {cap} reached")
-        if self._thread and self._thread.is_alive():
+        if self._apply_running():
             if self.state.status in {"applied", "error", "stopped", "idle"}:
                 self.stop()
             else:
@@ -185,18 +194,35 @@ class ApplyEngine:
         if headless is None:
             headed = bool(cfg.get("headed_browser", True))
         self._headed = headed
+        self._shared_linkedin = uses_shared_linkedin_browser(apply_url)
+        self._owns_browser = not self._shared_linkedin
+        launching = (
+            "Opening the application in the signed-in LinkedIn window"
+            if self._shared_linkedin
+            else "Opening the application browser in front of you"
+        )
         self.state = ApplyState(
             status="launching",
             job_id=job_id,
-            message="Opening the application browser in front of you",
+            message=launching,
         )
-        self._thread = threading.Thread(
-            target=self._run,
-            kwargs={"headless": not headed},
-            daemon=True,
-        )
-        self._thread.start()
+        self._apply_done.clear()
+        if self._shared_linkedin:
+            SESSION.enqueue(lambda: self._run_shared(headless=not headed))
+            self._thread = None
+        else:
+            self._thread = threading.Thread(
+                target=self._run_owned,
+                kwargs={"headless": not headed},
+                daemon=True,
+            )
+            self._thread.start()
         return self.snapshot()
+
+    def _apply_running(self) -> bool:
+        if self._thread and self._thread.is_alive():
+            return True
+        return self._shared_linkedin and not self._apply_done.is_set()
 
     def resume_after_user(self) -> dict[str, Any]:
         self._resume_event.set()
@@ -229,10 +255,13 @@ class ApplyEngine:
     def stop(self) -> dict[str, Any]:
         self._stop_event.set()
         self._resume_event.set()
-        self._cleanup()
+        if self._owns_browser:
+            self._cleanup()
         thread = self._thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=15)
+        elif self._shared_linkedin and not self._apply_done.is_set():
+            self._apply_done.wait(timeout=15)
         self._set(status="stopped", message="Apply session stopped")
         return self.snapshot()
 
@@ -243,6 +272,36 @@ class ApplyEngine:
         if hi < lo:
             hi = lo
         time.sleep(random.uniform(lo, hi) / 1000.0)
+
+    def _follow_apply_page(self, page: Page) -> Page:
+        context = self._context or page.context
+        try:
+            pages = [item for item in context.pages if not item.is_closed()]
+        except Exception:
+            return page
+        if not pages:
+            return page
+        nxt = pages[-1]
+        if nxt is not page:
+            try:
+                nxt.bring_to_front()
+            except Exception:
+                pass
+            self._page = nxt
+            if self._shared_linkedin:
+                SESSION._page = nxt
+                SESSION._set(page_url=nxt.url)
+        return nxt
+
+    def _attach_shared_linkedin(self) -> Page:
+        if not SESSION.on_browser_thread():
+            raise RuntimeError("LinkedIn apply must run on the signed-in browser thread")
+        page = SESSION.prepare_apply_page()
+        self._context = SESSION._context
+        self._playwright = None
+        self._page = page
+        self._owns_browser = False
+        return page
 
     def _launch(self, headless: bool) -> Page:
         profile = DATA_DIR / "browser" / "apply"
@@ -260,6 +319,7 @@ class ApplyEngine:
         self._context = self._playwright.chromium.launch_persistent_context(**launch_kwargs)
         page = self._context.pages[0] if self._context.pages else self._context.new_page()
         self._page = page
+        self._owns_browser = True
         if not headless:
             try:
                 page.bring_to_front()
@@ -298,6 +358,12 @@ class ApplyEngine:
             el.fill(text)
 
     def _cleanup(self) -> None:
+        if not self._owns_browser:
+            self._page = None
+            self._context = None
+            self._playwright = None
+            SESSION.release_apply()
+            return
         try:
             if self._context:
                 self._context.close()
@@ -311,6 +377,29 @@ class ApplyEngine:
         self._context = None
         self._playwright = None
         self._page = None
+
+    def _linkedin_wall(self, page: Page, wall: str | None) -> str | None:
+        if not wall or not self._shared_linkedin:
+            return wall
+        url = (page.url or "").lower()
+        signed_out_url = any(
+            tok in url
+            for tok in ("/login", "/checkpoint", "/signup", "/uas/login", "/authwall", "/sign-in")
+        )
+        try:
+            signed_in = SESSION._cookies_signed_in()
+        except Exception:
+            signed_in = False
+        if signed_in and not signed_out_url:
+            if wall in {"signin", "signup"}:
+                return None
+            if wall == "captcha":
+                challenge = page.locator(
+                    "iframe[src*='captcha'], iframe[src*='recaptcha'], iframe[title*='captcha'], #captcha-internal"
+                )
+                if challenge.count() == 0:
+                    return None
+        return wall
 
     def _page_text(self, page: Page) -> str:
         try:
@@ -330,6 +419,7 @@ class ApplyEngine:
             if wall and page.locator("input[type='file'], form#apply-form, form[action*='apply']").count():
                 if wall in {"signin", "signup"} and page.locator("input[type='password']").count() == 0:
                     wall = None
+            wall = self._linkedin_wall(page, wall)
             if not wall:
                 return
             shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_wall.png"
@@ -387,6 +477,8 @@ class ApplyEngine:
                 tag = el.evaluate("e => e.tagName.toLowerCase()")
                 typ = (el.get_attribute("type") or "").lower()
                 if typ in {"hidden", "submit", "button", "file", "checkbox", "radio"}:
+                    continue
+                if self._linkedin_chrome_field(el):
                     continue
                 ident = " ".join(
                     filter(
@@ -480,6 +572,27 @@ class ApplyEngine:
             return remembered
         return self._profile_answer(question, profile)
 
+    def _linkedin_chrome_field(self, el: Any) -> bool:
+        if not self._shared_linkedin:
+            return False
+        try:
+            return bool(
+                el.evaluate(
+                    """e => {
+                      if (e.closest('header, nav, [role="banner"], .global-nav, .msg-overlay-list-bubble')) return true;
+                      const hay = [
+                        e.getAttribute('placeholder') || '',
+                        e.getAttribute('aria-label') || '',
+                        e.getAttribute('name') || '',
+                        e.getAttribute('id') || '',
+                      ].join(' ').toLowerCase();
+                      return hay.includes('looking for') || hay.includes('search');
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
     def _screening_fields(self, page: Page) -> list[Any]:
         fields: list[Any] = []
         for selector in ("textarea", "input"):
@@ -491,6 +604,8 @@ class ApplyEngine:
                         typ = (el.get_attribute("type") or "text").lower()
                         if typ not in {"text", "search", "url", "tel", "email", ""}:
                             continue
+                    if self._linkedin_chrome_field(el):
+                        continue
                     fields.append(el)
                 except Exception:
                     continue
@@ -559,6 +674,8 @@ class ApplyEngine:
                 tag = el.evaluate("e => e.tagName.toLowerCase()")
                 typ = (el.get_attribute("type") or "").lower()
                 if typ in {"hidden", "submit", "button", "file", "checkbox", "radio", "password"}:
+                    continue
+                if self._linkedin_chrome_field(el):
                     continue
                 label = self._question_label(el)
                 if tag == "select":
@@ -680,13 +797,36 @@ class ApplyEngine:
             text = ""
         return text[:2000]
 
+    def _run_owned(self, headless: bool) -> None:
+        try:
+            self._run(headless=headless)
+        finally:
+            self._apply_done.set()
+
+    def _run_shared(self, headless: bool) -> None:
+        try:
+            self._run(headless=headless)
+        finally:
+            SESSION.release_apply()
+            self._apply_done.set()
+
     def _run(self, headless: bool) -> None:
         job_id = self.state.job_id
         try:
-            page = self._launch(headless=headless)
+            if self._shared_linkedin:
+                page = self._attach_shared_linkedin()
+            else:
+                page = self._launch(headless=headless)
             log_apply_event(job_id, "launch", self._apply_url)
-            self._set(status="opening", message="Opening the application in the visible browser")
+            opening = (
+                "Opening the application in the signed-in LinkedIn window"
+                if self._shared_linkedin
+                else "Opening the application in the visible browser"
+            )
+            self._set(status="opening", message=opening)
             page.goto(self._apply_url, wait_until="domcontentloaded", timeout=60000)
+            if self._shared_linkedin:
+                SESSION._set(page_url=page.url)
             self._capture_live(page)
             if self._headed:
                 try:
@@ -704,6 +844,7 @@ class ApplyEngine:
                     apply_btn.first.click()
                     self._pace()
                     page.wait_for_timeout(600)
+                    page = self._follow_apply_page(page)
                     self._capture_live(page)
                 except Exception:
                     pass
@@ -746,9 +887,14 @@ class ApplyEngine:
                 )
             except KeyError:
                 pass
+            stay_open = (
+                "Application submitted. The signed-in LinkedIn window stays open so you can see the confirmation."
+                if self._shared_linkedin
+                else "Application submitted. The browser stays open so you can see the confirmation."
+            )
             self._set(
                 status="applied",
-                message="Application submitted. The browser stays open so you can see the confirmation.",
+                message=stay_open,
                 confirmation=confirmation,
                 screenshot=str(shot),
                 wall=None,

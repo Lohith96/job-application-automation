@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import unquote, urlencode
+from urllib.parse import unquote, urlencode, urlparse
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
@@ -55,6 +55,11 @@ LOCATION_GEO_IDS = {
 
 class LinkedInLoginRequired(LinkedInError):
     pass
+
+
+def is_linkedin_url(url: str) -> bool:
+    host = (urlparse(url or "").hostname or "").lower()
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
 def normalize_job_type(job_type: str = "F") -> str:
@@ -518,6 +523,7 @@ class LinkedInSession:
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._apply_busy = False
         self.state = {
             "status": "idle",
             "signed_in": False,
@@ -550,6 +556,38 @@ class LinkedInSession:
         if "error" in box:
             raise box["error"]
         return box.get("value")
+
+    def enqueue(self, fn: Callable[[], Any]) -> None:
+        """Run work on the LinkedIn Playwright thread without waiting for it to finish."""
+        self._ensure_thread()
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        self._commands.put((fn, done, box))
+
+    def on_browser_thread(self) -> bool:
+        return bool(self._thread and threading.current_thread() is self._thread)
+
+    def prepare_apply_page(self) -> Page:
+        """Reuse the signed-in fetch window. Call only on the LinkedIn Playwright thread."""
+        self._apply_busy = True
+        page = self._launch()
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        signed_in = self._refresh_signed_in_flag(page)
+        self._set(
+            page_url=page.url,
+            message=(
+                "Apply with AI is using this signed-in LinkedIn window."
+                if signed_in
+                else "The LinkedIn window is open. Sign in there if LinkedIn asks, then Resume."
+            ),
+        )
+        return page
+
+    def release_apply(self) -> None:
+        self._apply_busy = False
 
     def _loop(self) -> None:
         while True:
