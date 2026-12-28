@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
 from .ai.adapter import AIAdapter, PasteRequired
 from .ai.payload import build_suggest_payload, build_suggest_prompt, validate_suggestions_json
-from .ats_gaps import refine_suggestions
-from .resume_docx import build_diff, parse_resume
-from .tailor import TailorError, _working_docx, enforce_one_page
+from .ats_gaps import claims_unevidenced_text, refine_suggestions
+from .pdf_pages import render_and_count
+from .resume_docx import (
+    apply_slot_replacements,
+    build_diff,
+    insert_bullet,
+    parse_resume,
+    remove_bullet,
+)
+from .tailor import TailorError, _working_docx, _working_pdf, enforce_one_page
+
+_RESUME_EDIT_LOCK = threading.Lock()
 
 
 def suggestion_prompt(slots: dict[str, Any], jd_text: str, original: dict[str, Any] | None = None) -> str:
@@ -24,13 +34,14 @@ def generate_suggestions(
     pasted_json: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if pasted_json is not None:
-        return validate_suggestions_json(pasted_json, allowed_ids)
-    prompt = suggestion_prompt(slots, jd_text, original=original)
-    try:
-        raw = adapter.complete_json(prompt)
-    except PasteRequired:
-        raise
-    validated = validate_suggestions_json(raw, allowed_ids)
+        validated = validate_suggestions_json(pasted_json, allowed_ids)
+    else:
+        prompt = suggestion_prompt(slots, jd_text, original=original)
+        try:
+            raw = adapter.complete_json(prompt)
+        except PasteRequired:
+            raise
+        validated = validate_suggestions_json(raw, allowed_ids)
     return refine_suggestions(
         validated,
         slots,
@@ -38,6 +49,21 @@ def generate_suggestions(
         original=original,
         allowed_ids=allowed_ids,
     )
+
+
+def _result_payload(base_docx: Path, tailored_path: Path, job_id: str, pages: int, pdf_path: str) -> dict[str, Any]:
+    base = parse_resume(base_docx)
+    parsed = parse_resume(tailored_path)
+    return {
+        "docx_path": str(tailored_path),
+        "pdf_path": pdf_path,
+        "pages": pages,
+        "slots": parsed.payload_slots(),
+        "preview": parsed.paragraphs,
+        "diff": build_diff(base, parsed),
+        "history": [{"iteration": 0, "pages": pages, "action": "preview"}],
+        "over_page": pages > 1,
+    }
 
 
 def apply_suggestion_choices(
@@ -78,4 +104,76 @@ def apply_suggestion_choices(
         "preview": parsed.paragraphs,
         "diff": build_diff(base, parsed),
         "history": tightened["history"],
+        "over_page": False,
     }
+
+
+def apply_resume_point(
+    *,
+    base_docx: Path,
+    job_id: str,
+    action: str,
+    text: str = "",
+    target_id: str = "",
+    jd_text: str = "",
+) -> dict[str, Any]:
+    tailored_path = _working_docx(job_id)
+    if not tailored_path.exists():
+        raise TailorError("Tailor the resume before editing resume points")
+    with _RESUME_EDIT_LOCK:
+        return _apply_resume_point_locked(
+            base_docx=base_docx,
+            job_id=job_id,
+            action=action,
+            text=text,
+            target_id=target_id,
+            jd_text=jd_text,
+            tailored_path=tailored_path,
+        )
+
+
+def _apply_resume_point_locked(
+    *,
+    base_docx: Path,
+    job_id: str,
+    action: str,
+    text: str,
+    target_id: str,
+    jd_text: str,
+    tailored_path: Path,
+) -> dict[str, Any]:
+    parsed = parse_resume(tailored_path)
+    original = parse_resume(base_docx)
+    resume_text = original.full_text + " " + parsed.full_text
+    cleaned = (text or "").strip()
+    action = (action or "").strip().lower()
+    target_id = (target_id or "").strip()
+
+    if action in {"add", "replace", "apply_line"}:
+        if not cleaned:
+            raise TailorError("Each resume point needs text before it can be placed.")
+        if jd_text and claims_unevidenced_text(cleaned, jd_text, resume_text):
+            raise TailorError("That point adds a tool or skill the resume does not already support.")
+
+    if action == "add":
+        insert_bullet(tailored_path, tailored_path, cleaned, after_slot_id=target_id)
+    elif action == "remove":
+        if not target_id.startswith("bullet_"):
+            raise TailorError("Drag a resume bullet off to remove it.")
+        bullets = [slot for slot in parsed.slots if slot.kind == "bullet"]
+        if len(bullets) <= 1:
+            raise TailorError("Keep at least one bullet on the resume.")
+        remove_bullet(tailored_path, tailored_path, target_id)
+    elif action in {"replace", "apply_line"}:
+        slot_map = parsed.slot_map()
+        slot = slot_map.get(target_id)
+        if slot is None:
+            raise TailorError("Drop the point onto a resume line.")
+        if action == "replace" and slot.kind != "bullet":
+            raise TailorError("Drop extra points onto a resume bullet.")
+        apply_slot_replacements(tailored_path, tailored_path, {target_id: cleaned})
+    else:
+        raise TailorError("Unknown resume point action.")
+
+    pdf, pages = render_and_count(tailored_path, _working_pdf(job_id))
+    return _result_payload(base_docx, tailored_path, job_id, pages, str(pdf))

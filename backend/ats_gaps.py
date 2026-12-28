@@ -142,6 +142,14 @@ def evidenced_on_resume(term: str, resume_text: str) -> bool:
     return any(term_in_text(alias, resume_text) for alias in _aliases(term))
 
 
+def claims_unevidenced_text(text: str, jd_text: str, resume_text: str) -> bool:
+    gaps = analyze_ats_gaps(jd_text, resume_text)
+    for term in gaps["do_not_claim"]:
+        if term_in_text(term, text) and not evidenced_on_resume(term, resume_text):
+            return True
+    return False
+
+
 def exact_on_resume(term: str, resume_text: str) -> bool:
     if term_in_text(term, resume_text):
         return True
@@ -202,6 +210,14 @@ def analyze_ats_gaps(jd_text: str, resume_text: str) -> dict[str, Any]:
     }
 
 
+STOP_TOKENS = {
+    "a", "an", "the", "and", "or", "of", "to", "for", "with", "in", "on", "by",
+    "from", "as", "at", "is", "are", "was", "were", "be", "been", "being",
+    "this", "that", "using", "used", "use", "into", "over", "after", "before",
+    "than", "then", "their", "them", "they", "it", "its", "via", "per", "already",
+}
+
+
 def similar_text(left: str, right: str) -> float:
     a = _norm(left)
     b = _norm(right)
@@ -210,6 +226,33 @@ def similar_text(left: str, right: str) -> float:
     if a == b:
         return 1.0
     return SequenceMatcher(None, a, b).ratio()
+
+
+def content_tokens(text: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", _norm(text))
+        if len(token) > 2 and token not in STOP_TOKENS
+    }
+
+
+def near_duplicate(left: str, right: str) -> bool:
+    if similar_text(left, right) >= 0.70:
+        return True
+    left_tokens = content_tokens(left)
+    right_tokens = content_tokens(right)
+    if not left_tokens or not right_tokens:
+        return False
+    shared = left_tokens & right_tokens
+    union = left_tokens | right_tokens
+    jaccard = len(shared) / len(union)
+    left_overlap = len(shared) / len(left_tokens)
+    right_overlap = len(shared) / len(right_tokens)
+    if jaccard >= 0.38 or left_overlap >= 0.55 or right_overlap >= 0.55:
+        return True
+    left_metrics = set(re.findall(r"\d+(?:\.\d+)?%", left or ""))
+    right_metrics = set(re.findall(r"\d+(?:\.\d+)?%", right or ""))
+    return bool(left_metrics & right_metrics and len(shared) >= 4)
 
 
 def _skill_category(label: str, text: str) -> str:
@@ -268,6 +311,8 @@ def _display_term(term: str) -> str:
         "cloudwatch": "CloudWatch",
         "dynamodb": "DynamoDB",
         "postgresql": "PostgreSQL",
+        "mysql": "MySQL",
+        "oracle": "Oracle",
         "documentdb": "DocumentDB",
         "infrastructure as code": "Infrastructure as Code",
         "load balancing": "load balancing",
@@ -417,13 +462,26 @@ def _jd_extra_points(
     surface = {item["term"] for item in gaps["surface_for_ats"]}
     claimed_ok = set(gaps["already_on_resume"]) | surface
 
+    existing_bullets = [
+        str(item.get("text") or "")
+        for item in (slots.get("bullets") or [])
+        if isinstance(item, dict)
+    ]
+
     def add(text: str, reason: str) -> None:
-        if len(extras) >= 3:
+        if len(extras) >= 8:
+            return
+        cleaned = re.sub(r"\s+", " ", (text or "").strip())
+        if not cleaned:
+            return
+        if any(near_duplicate(cleaned, bullet) for bullet in existing_bullets):
+            return
+        if any(near_duplicate(cleaned, item["text"]) for item in extras):
             return
         extras.append(
             {
                 "id": f"extra_{len(extras) + 1}",
-                "text": text,
+                "text": cleaned,
                 "reason": reason,
                 "suggested_replace_id": replace_ids[len(extras) % len(replace_ids)] if replace_ids else "",
             }
@@ -464,20 +522,56 @@ def _jd_extra_points(
         )
 
     container_tools = _evidence_list(resume_text, ["docker", "kubernetes", "eks", "helm"], limit=4)
-    if container_tools and ({"docker", "kubernetes", "eks"} & claimed_ok) and len(extras) < 3:
+    if container_tools and ({"docker", "kubernetes", "eks"} & claimed_ok):
         add(
-            "Deployed containerized services with Docker, Kubernetes, and orchestration tooling already used in production.",
+            "Deployed containerized services with " + ", ".join(container_tools) + " for production workloads.",
             "Job description asks for containerization and Kubernetes orchestration.",
         )
 
     db_tools = _evidence_list(resume_text, ["mysql", "rds", "oracle", "dynamodb"], limit=3)
-    if db_tools and "rdbms" in surface:
+    if db_tools and ("rdbms" in surface or "rdbms" in claimed_ok):
         add(
             "Operated RDBMS platforms including " + ", ".join(db_tools) + " for production applications.",
             "Job description asks for RDBMS experience already evidenced on the resume.",
         )
 
-    if not extras:
+    cicd_tools = _evidence_list(resume_text, ["jenkins", "github actions", "azure devops", "ci/cd"], limit=3)
+    if cicd_tools and ({"ci/cd", "jenkins", "github actions"} & claimed_ok):
+        add(
+            "Built and maintained CI/CD pipelines with " + ", ".join(cicd_tools) + " for repeatable cloud releases.",
+            "Job description asks for CI/CD delivery already evidenced on the resume.",
+        )
+
+    security_tools = _evidence_list(resume_text, ["iam", "kms", "encryption", "vpc"], limit=4)
+    if security_tools and ({"iam", "kms", "encryption", "network security"} & (surface | claimed_ok)):
+        add(
+            "Applied cloud security controls with " + ", ".join(security_tools) + " across production environments.",
+            "Job description asks for secure cloud infrastructure already evidenced on the resume.",
+        )
+
+    scale_tools = _evidence_list(resume_text, ["aws", "eks", "kubernetes", "ec2"], limit=3)
+    if scale_tools and ({"auto-scaling", "high availability", "load balancing"} & (surface | set(gaps["jd_terms"]))):
+        add(
+            "Improved scalability and availability of cloud services running on " + ", ".join(scale_tools) + ".",
+            "Job description asks for scalable, highly available cloud infrastructure.",
+        )
+
+    for duty in gaps.get("jd_responsibilities") or []:
+        evidenced_jd = [term for term in gaps["jd_terms"] if term not in gaps["do_not_claim"]]
+        evidence = _evidence_list(resume_text, evidenced_jd, limit=3)
+        if not evidence:
+            continue
+        duty_text = re.sub(r"\s+", " ", str(duty)).strip().rstrip(".")
+        if len(duty_text) < 28:
+            continue
+        if any(term_in_text(term, duty_text) for term in gaps["do_not_claim"]):
+            continue
+        add(
+            f"Supported this job requirement: {duty_text}, using " + ", ".join(evidence) + ".",
+            "Job description responsibility already supported by experience on the resume.",
+        )
+
+    if len(extras) < 4:
         evidenced_jd = [term for term in gaps["jd_terms"] if term not in gaps["do_not_claim"]]
         evidence = _evidence_list(resume_text, evidenced_jd, limit=4)
         if evidence:
@@ -527,9 +621,11 @@ def refine_suggestions(
             and not (term_in_text(term, current) or term_in_text(_display_term(term), current))
             for term in gaps["jd_terms"]
         )
-        if similar_text(current, suggested) >= 0.9 and not added_jd_keyword:
+        if (similar_text(current, suggested) >= 0.9 or near_duplicate(current, suggested)) and not added_jd_keyword:
             continue
         if claims_unevidenced(suggested):
+            continue
+        if any(near_duplicate(suggested, item["suggested"]) for item in changes):
             continue
         changes.append(
             {
@@ -541,20 +637,29 @@ def refine_suggestions(
         seen_ids.add(slot_id)
 
     extras = []
+    seen_extra_ids: set[str] = set()
     for item in suggestions.get("extra_points") or []:
         text = str(item.get("text") or "").strip()
         if not text or claims_unevidenced(text):
             continue
-        if any(similar_text(text, bullet) >= 0.88 for bullet in existing_bullets):
+        if any(near_duplicate(text, bullet) for bullet in existing_bullets):
             continue
+        if any(near_duplicate(text, existing.get("text") or "") for existing in extras):
+            continue
+        if any(near_duplicate(text, change.get("suggested") or "") for change in changes):
+            continue
+        extra_id = str(item.get("id") or f"extra_{len(extras) + 1}")
+        if extra_id in seen_extra_ids:
+            extra_id = f"extra_{len(extras) + 1}"
         extras.append(
             {
-                "id": str(item.get("id") or f"extra_{len(extras) + 1}"),
+                "id": extra_id,
                 "text": text,
                 "reason": str(item.get("reason") or "").strip(),
                 "suggested_replace_id": str(item.get("suggested_replace_id") or ""),
             }
         )
+        seen_extra_ids.add(extra_id)
 
     fallback = build_jd_suggestions(slots, jd_text, original=original)
     if len(changes) < 2:
@@ -566,18 +671,24 @@ def refine_suggestions(
             current = current_by_id.get(item["id"], "")
             if similar_text(current, item["suggested"]) >= 0.98:
                 continue
+            if any(near_duplicate(item["suggested"], change["suggested"]) for change in changes):
+                continue
             changes.append(item)
             seen_ids.add(item["id"])
-            if len(changes) >= 3:
+            if len(changes) >= 4:
                 break
-    if len(extras) < 2:
+    if len(extras) < 6:
         for item in fallback["extra_points"]:
-            if any(similar_text(item["text"], existing.get("text") or "") >= 0.88 for existing in extras):
+            if any(near_duplicate(item["text"], existing.get("text") or "") for existing in extras):
                 continue
-            if any(similar_text(item["text"], bullet) >= 0.88 for bullet in existing_bullets):
+            if any(near_duplicate(item["text"], bullet) for bullet in existing_bullets):
                 continue
-            extras.append(item)
-            if len(extras) >= 3:
+            extra_id = str(item.get("id") or f"extra_{len(extras) + 1}")
+            if extra_id in seen_extra_ids:
+                extra_id = f"extra_{len(extras) + 1}"
+            extras.append({**item, "id": extra_id})
+            seen_extra_ids.add(extra_id)
+            if len(extras) >= 8:
                 break
 
-    return {"changes": changes[:4], "extra_points": extras[:3]}
+    return {"changes": changes[:6], "extra_points": extras[:8]}
