@@ -9,7 +9,7 @@ from pathlib import Path
 import uvicorn
 
 from backend.apply.answers import answers_path, load_answers
-from backend.apply.easy_apply import is_linkedin_easy_apply_url, national_phone, profile_value_for_field
+from backend.apply.easy_apply import choose_option, is_linkedin_easy_apply_url, national_phone, profile_value_for_field
 from backend.apply.engine import ENGINE, detect_wall, linkedin_job_id, uses_shared_linkedin_browser
 from backend.linkedin_signed import SESSION, is_linkedin_url
 from backend.db import get_job, init_db, update_job, upsert_job
@@ -50,6 +50,19 @@ def test_easy_apply_url_and_contact_mapping():
         "DevOps, cloud operations, systems administration, or a related technical role?"
     )
     assert ENGINE._profile_answer(years_question, {"years_of_experience": "6"}) == ""
+    assert choose_option("yes", ["Yes", "No"]) == "Yes"
+    ENGINE._answers[years_question] = "yes"
+    mapped = ENGINE._known_easy_apply_answer(
+        {"label": years_question, "options": ["Yes", "No"]},
+        {},
+    )
+    assert mapped == "Yes"
+    kept = ENGINE._known_easy_apply_answer(
+        {"label": years_question, "options": ["urn:yes", "urn:no"]},
+        {},
+    )
+    assert kept == "yes"
+    ENGINE._answers.pop(years_question, None)
 
 
 def test_linkedin_apply_reuses_fetch_browser():
