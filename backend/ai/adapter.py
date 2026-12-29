@@ -13,7 +13,7 @@ import httpx
 from ..ats_gaps import build_jd_suggestions
 from ..paths import DATA_DIR
 from ..settings_store import load_config
-from .payload import APPLY_QUESTIONS_PROMPT, SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
+from .payload import APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
 
 CHATGPT_ATTACHMENT_INSTRUCTION = (
     "Follow the instructions in the attached text. Return only the JSON object, with no markdown."
@@ -152,6 +152,8 @@ class AIAdapter:
         current = payload.get("current") or {}
         if payload.get("task") == "answer_application_questions":
             return json.dumps(self._mock_apply_answers(payload))
+        if payload.get("task") == "decide_apply_error":
+            return json.dumps(self._mock_apply_error(payload))
         if payload.get("task") == "suggest_resume_changes":
             original = payload.get("original") if isinstance(payload.get("original"), dict) else None
             built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
@@ -247,7 +249,53 @@ class AIAdapter:
             answers.append({"question": question, "answer": answer, "unknown": not bool(answer)})
         return {"answers": answers}
 
+    def _mock_apply_error(self, payload: dict[str, Any]) -> dict[str, Any]:
+        page = str(payload.get("page") or "").lower()
+        profile = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
+        location = str(profile.get("location") or "").strip()
+        if "missing entry for required field: location" in page or "required field: location" in page:
+            if location:
+                return {
+                    "decision": "fix_field",
+                    "field": "Location",
+                    "value": location,
+                    "click": "",
+                    "reason": "The form rejected Location and the profile has a location.",
+                }
+            return {
+                "decision": "ask_user",
+                "field": "Location",
+                "value": "",
+                "click": "",
+                "reason": "The form needs a Location and the profile does not have one.",
+            }
+        if "did you finish applying" in page and ("needs corrections" in page or "missing entry" in page):
+            return {
+                "decision": "click",
+                "field": "",
+                "value": "",
+                "click": "No",
+                "reason": "The company form still shows an error, so the application was not finished.",
+            }
+        if "apply for this job" in page or "\napplication\n" in page:
+            return {
+                "decision": "click",
+                "field": "",
+                "value": "",
+                "click": "Apply for this Job" if "apply for this job" in page else "Application",
+                "reason": "The application form is not open yet.",
+            }
+        return {
+            "decision": "stop",
+            "field": "",
+            "value": "",
+            "click": "",
+            "reason": "The page error needs a person to review it.",
+        }
+
     def _system_prompt(self, prompt: str) -> str:
+        if "decide_apply_error" in prompt:
+            return APPLY_ERROR_PROMPT
         if "answer_application_questions" in prompt:
             return APPLY_QUESTIONS_PROMPT
         if "suggest_resume_changes" in prompt:

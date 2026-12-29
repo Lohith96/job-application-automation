@@ -40,6 +40,20 @@ JSON shape:
 {"answers":[{"question":"...","answer":"...","unknown":false}]}
 """
 
+APPLY_ERROR_PROMPT = """You decide the next Apply step after a job application page failed or returned an error.
+Rules:
+- Return JSON only, no markdown.
+- Use only the page text, profile, resume, and saved answers.
+- Do not invent a city, work authorization, sponsorship, or any other fact.
+- Do not choose submit. A failed submit must go back to review.
+- If a required field is missing and the materials contain a value for it, use fix_field.
+- If the page asks whether the application was finished and the form still shows an error, click No.
+- If the form is not open and the page shows Application or Apply for this Job, click that control.
+- If the materials do not support a fix, use ask_user or stop.
+JSON shape:
+{"decision":"fix_field","field":"Location","value":"","click":"","reason":""}
+"""
+
 SUGGEST_PROMPT = """You write resume suggestions from the JOB DESCRIPTION as full resume bullets, not short skill-line rewrites.
 Goal: give the candidate several complete bullets they can add or use to replace a weaker line.
 Rules:
