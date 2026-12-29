@@ -980,6 +980,8 @@ class ApplyEngine:
                 return False
             if page.locator("form#apply-form, form[action*='apply']").count():
                 return True
+            if page.locator("#_systemfield_name, #_systemfield_email, #_systemfield_resume, .ashby-application-form-field-entry").count():
+                return True
             files = page.locator("input[type='file']")
             for i in range(files.count()):
                 try:
@@ -1107,6 +1109,7 @@ class ApplyEngine:
                 name,
             )
             or re.search(r"\bapply on company website\b", name)
+            or re.fullmatch(r"apply for this (job|role|position)", name)
         )
 
     def _visible_apply_button(self, page: Page) -> Any | None:
@@ -1122,6 +1125,10 @@ class ApplyEngine:
             "a:has-text('Apply now')",
             "button:has-text('Apply')",
             "a:has-text('Apply')",
+            "button:has-text('Apply for this Job')",
+            "a:has-text('Apply for this Job')",
+            "[role='tab']:has-text('Application')",
+            "a[href$='/application']",
         ]
         for sel in selectors:
             loc = page.locator(sel)
@@ -1261,6 +1268,44 @@ class ApplyEngine:
             nxt = self._wait_for_handoff_page(page, before, timeout_ms=4000)
             return self._restore_original_linkedin_job(nxt)
         return self._restore_original_linkedin_job(page)
+
+    def _open_company_application_tab(self, page: Page) -> Page:
+        if self._has_application_form(page) or self._easy_apply_open(page):
+            return page
+        url = page.url or ""
+        if "ashbyhq.com" not in url or url.rstrip("/").endswith("/application"):
+            return page
+        target = None
+        for sel in (
+            "[role='tab']:has-text('Application')",
+            "a[href$='/application']",
+            "a:has-text('Apply for this Job')",
+            "button:has-text('Apply for this Job')",
+        ):
+            loc = page.locator(sel)
+            try:
+                for i in range(loc.count()):
+                    item = loc.nth(i)
+                    if item.is_visible():
+                        target = item
+                        break
+            except Exception:
+                continue
+            if target is not None:
+                break
+        if target is None:
+            return page
+        self._set(status="opening", message="Opening the company application form")
+        try:
+            target.click()
+        except Exception:
+            return page
+        self._pace()
+        for _ in range(20):
+            if self._has_application_form(page):
+                break
+            page.wait_for_timeout(250)
+        return page
 
     def _click_apply_now_choice(self, page: Page) -> Page:
         if self._has_application_form(page):
@@ -1403,6 +1448,8 @@ class ApplyEngine:
         if not self._has_application_form(page):
             page = self._click_apply_button(page)
             self._capture_live(page)
+            page = self._open_company_application_tab(page)
+            self._capture_live(page)
             self._dismiss_cookie_banner(page)
             if self._share_profile_continue(page) is not None:
                 page = self._click_continue_handoff(page)
@@ -1418,7 +1465,11 @@ class ApplyEngine:
                 and not self._has_application_form(page)
                 and page.locator("input[type='password']").count() == 0
             ):
-                raise RuntimeError(f"The company application form did not open. Current page: {page.url}")
+                raise RuntimeError(
+                    "The company application form did not open. "
+                    f"Current page: {page.url}. "
+                    "The posting still needs Application or Apply for this Job to be opened."
+                )
         started_id = linkedin_job_id(self._apply_url)
         current_id = linkedin_job_id(page.url or "")
         if started_id and current_id and started_id != current_id:
