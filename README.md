@@ -142,6 +142,41 @@ After **Approve Resume**, **Apply with AI** uses the same visible LinkedIn windo
 - After submit, the browser stays open on the confirmation page until you click **Close apply browser**.
 - Human-like delays and a daily apply cap are configurable in Settings.
 
+### How Apply uses the AI (decisions, verification, format repair)
+
+When Settings is not in Copy prompt / paste JSON mode, Apply asks the selected provider after each page:
+
+- **Decisions.** The model sees the page text, visible controls, and field details, then chooses click, fill, upload, ask_user, verify, wait, review, or stop. Submit, Send application, Finish, Confirm and apply, Complete application, Back, and Share are refused.
+- **Verification.** After fields are filled, the model checks each value against the profile, resume, and saved answers. A known correction is filled when it is safe. A doubtful flag on a field that already looks valid is ignored instead of pausing you. The same question is asked at most twice.
+- **Format repair.** If a control shows an error, is a date, or has a pattern, Apply can ask the model to reformat the **same** answer so the control accepts it. The model may not change the meaning or invent facts. Repair runs at most twice per field. Paste mode skips these AI calls and still fills known answers.
+
+The fill loop stops after 6 rounds on one page so a stuck form cannot spin forever.
+
+### Workday
+
+If the company posting is a Workday page (`myworkdayjobs`, `myworkdaysite`, `wdN.myworkday`, or `workday.com`), Apply opens the Workday application, prefers **Autofill with Resume**, and falls back to **Apply Manually**. It reads Workday dropdowns, multi-select chips, and split date inputs, fills each step, and clicks **Save and Continue** / Next. It never clicks Submit on its own. After the review step, the same approval screen is used as every other application. If Workday stays stuck, Apply pauses and the button reads **Resume**.
+
+### Quick start
+
+1. Run `./start.sh` (Windows: `start.bat`) and open [http://127.0.0.1:8787](http://127.0.0.1:8787).
+2. Upload your one-page `.docx` resume and fill Settings, including contact details you want Apply to use.
+3. Fetch jobs, open a role, approve the JD, and approve the tailored resume.
+4. Click **Apply with AI**. Complete any sign-in wall in the visible browser, then resume.
+5. Review every filled field, then click **Approve and submit**. Apply never submits before that approval.
+
+### Troubleshooting
+
+| Problem | What to try |
+| --- | --- |
+| Apply pauses for sign-in, 2FA, or CAPTCHA | Finish that step in the visible browser, then click **Resume after sign-in**. |
+| Workday stays on the same step | Read the pause message, fix the field in the browser, then click **Resume**. |
+| A screening question pauses Apply | Type the answer. Studio remembers it for later applications. It will not invent one. |
+| Paste mode does not tailor or decide Apply steps | Copy the prompt, run it in a chat UI, and paste the JSON back. Or switch to an API, CLI, or web provider in Settings. |
+| PDF conversion or the 1-page check fails | Install LibreOffice, or on a Mac allow Word when prompted. Tests mock conversion and do not open Word. |
+| The UI looks unstyled after a code change | From `frontend/`, run `npm ci && npm run build`, then restart the app. |
+
+Architecture notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ### Tracker
 
 The tracker stores job id, company, role, URL, full JD snapshot, fit score, filter flags, saved resume path, diff JSON, status, confirmation notes, and timestamps. Export CSV from the Tracker view.
