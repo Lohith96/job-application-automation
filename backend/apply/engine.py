@@ -911,11 +911,16 @@ class ApplyEngine:
             return
         scope = self._easy_apply_scope(page) if easy else page
         target = self._resume_file_input(scope) or (self._resume_file_input(page) if easy else None)
-        if target is None and easy:
+        attach = page.get_by_text(re.compile(r"attach resume|upload resume", re.I))
+        hidden_upload = False
+        try:
+            hidden_upload = target is None or not target.is_visible()
+        except Exception:
+            hidden_upload = target is None
+        if hidden_upload:
             try:
-                upload = page.get_by_text(re.compile(r"upload resume", re.I))
-                if upload.count():
-                    upload.first.click(timeout=3000)
+                if attach.count():
+                    attach.first.click(timeout=3000)
                     page.wait_for_timeout(400)
             except Exception:
                 pass
@@ -1742,9 +1747,9 @@ class ApplyEngine:
                           }).join(' ');
                           if (clean(text) && !optionOnly(text) && !genericPrompt(text)) return clean(text);
                         }
-                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element, .ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"]');
+                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element, .ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"], .resumator-field-wrapper');
                         if (group) {
-                          const legend = group.querySelector('legend, [role="heading"], h3, h4, .fb-dash-form-element__label, label.fb-dash-form-element__label');
+                          const legend = group.querySelector('legend, [role="heading"], h3, h4, .fb-dash-form-element__label, label.fb-dash-form-element__label, .resumator-label');
                           if (legend && clean(legend.innerText) && !optionOnly(legend.innerText) && !genericPrompt(legend.innerText)) return clean(legend.innerText);
                           const first = clean((group.innerText || '').split('\\n')[0]);
                           if (first && !optionOnly(first) && !genericPrompt(first) && first.length < 240) return first;
@@ -1798,8 +1803,10 @@ class ApplyEngine:
                       };
                       const yesNoGroupFor = (el) => el && el.closest('.ashby-application-form-input-yesno, [class*="input-yesno"]');
                       const blankValue = (value) => {
-                        const text = String(value || '').trim();
-                        return !text || /^select\\b/i.test(text);
+                        const text = String(value || '').replace(/\\s+/g, ' ').trim();
+                        if (!text || /^select\\b/i.test(text)) return true;
+                        if (/^resumator_no_selection$/i.test(text)) return true;
+                        return /^-*\\s*no answer\\s*-*$/i.test(text);
                       };
                       for (const el of root.querySelectorAll('input, textarea, select')) {
                         const typ = (el.getAttribute('type') || el.tagName.toLowerCase()).toLowerCase();
@@ -1840,6 +1847,11 @@ class ApplyEngine:
                             const sibling = item.nextElementSibling;
                             const next = own(sibling) || short(sibling && sibling.innerText);
                             if (next) return next;
+                            const follower = item.nextSibling;
+                            if (follower && follower.nodeType === 3) {
+                              const text = short(follower.textContent);
+                              if (text) return text;
+                            }
                             let node = item.parentElement;
                             for (let depth = 0; depth < 5 && node; depth += 1) {
                               const lines = String(node.innerText || '').split('\\n').map(clean).filter(Boolean);
@@ -1889,14 +1901,16 @@ class ApplyEngine:
                         }
                         const tag = el.tagName.toLowerCase();
                         const options = tag === 'select' ? [...el.options].map(opt => (opt.label || opt.text || opt.value || '').trim()).filter(Boolean) : [];
+                        const selected = tag === 'select' ? el.selectedOptions[0] : null;
                         const value = tag === 'select'
-                          ? ((el.selectedOptions[0] && (el.selectedOptions[0].label || el.selectedOptions[0].text)) || el.value || '')
+                          ? ((selected && (selected.label || selected.text)) || el.value || '')
                           : (el.value || '');
+                        const rawValue = tag === 'select' ? String((selected && selected.value) || el.value || '') : '';
                         fields.push({
                           kind: tag === 'select' ? 'select' : (tag === 'textarea' ? 'textarea' : 'text'),
                           name: el.getAttribute('name') || '',
                           label: labelFor(el),
-                          value: blankValue(value) ? '' : String(value || '').trim(),
+                          value: (blankValue(value) || (tag === 'select' && blankValue(rawValue))) ? '' : String(value || '').trim(),
                           options,
                           required: isRequired(el),
                         });
@@ -2355,9 +2369,49 @@ class ApplyEngine:
                 continue
             question = str(item.get("question") or "").strip()
             answer = str(item.get("answer") or "").strip()
-            if question and answer:
+            if question and answer and not self._placeholder_answer(answer):
                 answered[question] = answer
         return answered
+
+    def _model_answer_for(self, field: dict[str, Any], answers: dict[str, str]) -> str:
+        label = str(field.get("label") or "").strip()
+        if not label or not answers:
+            return ""
+        if label in answers:
+            return answers[label]
+        wanted = normalize_question(label)
+        for question, answer in answers.items():
+            if normalize_question(question) == wanted:
+                return answer
+        return ""
+
+    def _fill_pending_with_model(self, page: Page, pending_fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        askable = []
+        held: list[dict[str, Any]] = []
+        for field in pending_fields:
+            label = str(field.get("label") or "")
+            saved = remembered_answer(label) or str(self._answers.get(label) or "").strip()
+            if self._demographic_field(field) and not saved:
+                held.append(field)
+                continue
+            askable.append(field)
+        if not askable:
+            return held
+        self._set(status="filling", message="Asking the AI to answer the remaining application questions")
+        modeled = self._ask_model_for_answers(askable)
+        still_pending = list(held)
+        for field in askable:
+            answer = self._model_answer_for(field, modeled)
+            if self._demographic_field(field) and self._decline_answer(answer):
+                still_pending.append(field)
+                continue
+            if answer and self._fill_easy_apply_field(page, field, answer):
+                label = str(field.get("label") or "")
+                self._answers[label] = answer
+                remember_answers({label: answer})
+                continue
+            still_pending.append(field)
+        return still_pending
 
     def _pause_for_questions(self, page: Page, pending: list[str], fields: list[dict[str, Any]] | None = None) -> None:
         by_label = {
@@ -2399,9 +2453,42 @@ class ApplyEngine:
             return
         self._set(status="filling", message="Filling your saved answers", questions=[])
 
+    def _placeholder_answer(self, value: str) -> bool:
+        text = re.sub(r"\s+", " ", (value or "").strip().lower())
+        if not text or text.startswith("select "):
+            return True
+        if text in {"resumator_no_selection", "select", "select one", "select an option"}:
+            return True
+        return bool(re.fullmatch(r"-*\s*no answer\s*-*", text))
+
+    def _decline_answer(self, value: str) -> bool:
+        text = re.sub(r"\s+", " ", (value or "").strip().lower()).replace("’", "'")
+        return text in {
+            "decline to answer",
+            "i don't wish to answer",
+            "i do not want to answer",
+            "prefer not to answer",
+            "prefer not to say",
+        }
+
+    def _demographic_field(self, field: dict[str, Any]) -> bool:
+        hay = f"{field.get('label') or ''} {field.get('name') or ''}".lower()
+        return any(token in hay for token in ("gender", "race", "ethnicity", "veteran", "disability", "eeo"))
+
     def _easy_apply_field_answered(self, field: dict[str, Any]) -> bool:
         current = str(field.get("value") or "").strip()
-        return bool(current) and not current.lower().startswith("select ")
+        if self._placeholder_answer(current):
+            return False
+        if self._demographic_field(field) and self._decline_answer(current):
+            label = str(field.get("label") or "")
+            saved = remembered_answer(label) or str(self._answers.get(label) or "").strip()
+            if not saved:
+                for key, value in self._answers.items():
+                    if normalize_question(key) == normalize_question(label) and str(value).strip():
+                        saved = str(value).strip()
+                        break
+            return bool(saved) and self._decline_answer(saved)
+        return True
 
     def _known_easy_apply_answer(self, field: dict[str, Any], profile: dict[str, Any]) -> str:
         label = str(field.get("label") or "").strip()
@@ -2415,6 +2502,9 @@ class ApplyEngine:
             mapped = choose_option(known, options)
             if mapped:
                 known = mapped
+            elif "year" in label.lower() and "experience" in label.lower() and re.search(r"\d", known):
+                from .easy_apply import years_option
+                known = years_option(known, options)
             elif not all(":" in option or option.lower().startswith("urn") for option in options):
                 return ""
         return known
@@ -2507,6 +2597,11 @@ class ApplyEngine:
             pending_fields = still_pending or self._unanswered_easy_apply_fields(page)
             if not pending_fields:
                 break
+            pending_fields = self._fill_pending_with_model(page, pending_fields)
+            if not pending_fields:
+                pending_fields = self._unanswered_easy_apply_fields(page)
+                if not pending_fields:
+                    break
             labels = [str(field.get("label") or "question") for field in pending_fields]
             self._pause_for_questions(page, labels, pending_fields)
             if self._stop_event.is_set():
@@ -2614,6 +2709,11 @@ class ApplyEngine:
             pending_fields = still_pending or self._unanswered_easy_apply_fields(page)
             if not pending_fields:
                 break
+            pending_fields = self._fill_pending_with_model(page, pending_fields)
+            if not pending_fields:
+                pending_fields = self._unanswered_easy_apply_fields(page)
+                if not pending_fields:
+                    break
             labels = [str(field.get("label") or "question") for field in pending_fields]
             self._pause_for_questions(page, labels, pending_fields)
             if self._stop_event.is_set():

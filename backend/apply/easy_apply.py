@@ -103,7 +103,10 @@ def choose_option(answer: str, options: list[str]) -> str:
     usable = [
         option
         for option in cleaned
-        if ":" not in option.lower() and not option.lower().startswith("urn")
+        if ":" not in option.lower()
+        and not option.lower().startswith("urn")
+        and not re.fullmatch(r"-*\s*no answer\s*-*", option.lower())
+        and option.lower() not in {"decline to answer", "select", "select one"}
     ]
     prefix = [option for option in usable if _choice_starts_with(option, wanted)]
     if len(prefix) == 1:
@@ -127,4 +130,21 @@ def choose_option(answer: str, options: list[str]) -> str:
     if no_no:
         matches = [option for option in usable if option.lower() in {"no", "n", "false"} or _choice_starts_with(option, "no")]
         return matches[0] if len(matches) == 1 else ""
-    return ""
+    return years_option(answer, usable)
+
+
+def years_option(answer: str, options: list[str]) -> str:
+    match = re.search(r"(\d+(?:\.\d+)?)", answer or "")
+    if not match:
+        return ""
+    years = float(match.group(1))
+    ranged: list[str] = []
+    for option in options:
+        text = option.lower()
+        plus = re.search(r"(\d+(?:\.\d+)?)\s*\+", text)
+        span = re.search(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)", text)
+        if plus and years >= float(plus.group(1)):
+            ranged.append(option)
+        elif span and float(span.group(1)) <= years <= float(span.group(2)):
+            ranged.append(option)
+    return ranged[0] if len(ranged) == 1 else ""
