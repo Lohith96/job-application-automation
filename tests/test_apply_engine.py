@@ -172,6 +172,41 @@ def test_easy_apply_url_and_contact_mapping():
     ENGINE._answers.pop(citizen_question, None)
 
 
+def test_live_preview_screenshot_keeps_the_viewport():
+    from PIL import Image
+    from playwright.sync_api import sync_playwright
+
+    previous_job = ENGINE.state.job_id
+    previous_stamp = ENGINE.state.live_stamp
+    previous_digest = getattr(ENGINE, "_live_digest", "")
+    ENGINE.state.job_id = "live-preview-viewport"
+    ENGINE.state.live_stamp = 0
+    ENGINE._live_digest = ""
+    html = """
+    <html><body>
+      <form style="min-height: 1800px">
+        <h1>Application form</h1>
+        <button type="button">Submit Application</button>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_content(html)
+        ENGINE._capture_live(page)
+        browser.close()
+    shot = DATA_DIR / "screenshots" / "live-preview-viewport_live.png"
+    try:
+        assert shot.exists()
+        with Image.open(shot) as image:
+            assert image.size == (1280, 900)
+    finally:
+        ENGINE.state.job_id = previous_job
+        ENGINE.state.live_stamp = previous_stamp
+        ENGINE._live_digest = previous_digest
+
+
 def test_linkedin_apply_reuses_fetch_browser():
     assert is_linkedin_url("https://www.linkedin.com/jobs/view/4505529725")
     assert uses_shared_linkedin_browser("https://www.linkedin.com/jobs/view/4505529725")
