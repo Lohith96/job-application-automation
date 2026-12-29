@@ -14,7 +14,7 @@ from typing import Any, Callable
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
 from ..ai.adapter import AIAdapter, AIError, PasteRequired
-from ..ai.payload import APPLY_QUESTIONS_PROMPT, clean_jd_text, extract_json_object
+from ..ai.payload import APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, clean_jd_text, extract_json_object
 from ..db import daily_apply_count, get_job, increment_daily_apply, log_apply_event, update_job
 from ..linkedin_signed import SESSION, is_linkedin_url
 from ..paths import DATA_DIR, headed_context_options
@@ -413,8 +413,11 @@ class ApplyEngine:
         if role != "combobox" and "start typing" not in placeholder and "autocomplete" not in klass:
             return
         try:
-            page.wait_for_timeout(700)
             options = page.locator("[role='option']")
+            for _ in range(8):
+                if options.count():
+                    break
+                page.wait_for_timeout(250)
             best = None
             best_score = -1
             for i in range(min(options.count(), 12)):
@@ -446,7 +449,12 @@ class ApplyEngine:
 
     def _write_value(self, el: Any, value: str) -> None:
         text = str(value)
-        if self._headed:
+        role = ""
+        try:
+            role = (el.get_attribute("role") or "").lower()
+        except Exception:
+            role = ""
+        if self._headed or role == "combobox":
             el.click()
             el.fill("")
             el.press_sequentially(text, delay=18)
@@ -2677,6 +2685,128 @@ class ApplyEngine:
             text = ""
         return text[:2000]
 
+    def _application_succeeded(self, page: Page) -> bool:
+        text = self._page_body(page).lower()
+        if "needs corrections" in text or "missing entry for required field" in text:
+            return False
+        return any(
+            phrase in text
+            for phrase in (
+                "application submitted",
+                "thank you",
+                "application was received",
+                "thanks for applying",
+                "application received",
+            )
+        )
+
+    def _page_problem(self, page: Page) -> str:
+        text = self._page_body(page)
+        lowered = text.lower()
+        if "needs corrections" in lowered or "missing entry for required field" in lowered:
+            return text[:1500]
+        if "did you finish applying" in lowered:
+            return text[:1500]
+        return ""
+
+    def _ask_model_for_error(self, page: Page, problem: str) -> dict[str, Any]:
+        cfg = load_config()
+        provider = str(cfg.get("ai_provider") or "paste")
+        if provider == "paste":
+            return {}
+        profile = load_apply_profile(self._resume_path)
+        payload = {
+            "task": "decide_apply_error",
+            "problem": problem[:1500],
+            "page": self._page_body(page)[:4000],
+            "url": page.url or "",
+            "profile": {
+                key: profile.get(key)
+                for key in (
+                    "full_name",
+                    "email",
+                    "phone",
+                    "linkedin_url",
+                    "location",
+                    "work_authorization",
+                    "requires_sponsorship",
+                )
+            },
+            "resume": self._resume_text(),
+            "saved_answers": load_answers(),
+        }
+        prompt = APPLY_ERROR_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
+        try:
+            raw = AIAdapter(provider).complete(prompt)
+            data = extract_json_object(raw)
+        except (PasteRequired, AIError, ValueError, Exception):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _safe_fix_value(self, field: str, proposed: str) -> str:
+        profile = load_apply_profile(self._resume_path)
+        label = (field or "").lower()
+        known = ""
+        if "location" in label or "city" in label:
+            known = str(profile.get("location") or "")
+        elif "email" in label:
+            known = str(profile.get("email") or "")
+        elif "phone" in label:
+            known = str(profile.get("phone") or "")
+        elif "linkedin" in label:
+            known = str(profile.get("linkedin_url") or "")
+        elif "name" in label:
+            known = str(profile.get("full_name") or "")
+        proposed = str(proposed or "").strip()
+        if known and (not proposed or proposed.lower() == known.lower()):
+            return known
+        return ""
+
+    def _click_named_control(self, page: Page, label: str) -> bool:
+        wanted = str(label or "").strip()
+        if not wanted or wanted.lower() in {"submit", "submit application", "send application"}:
+            return False
+        loc = page.get_by_text(re.compile(rf"^\s*{re.escape(wanted)}\s*$", re.I))
+        try:
+            for i in range(loc.count()):
+                item = loc.nth(i)
+                if item.is_visible():
+                    item.click()
+                    self._pace()
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _handle_apply_problem(self, page: Page, problem: str) -> bool:
+        self._set(status="filling", message="The application page returned an error. Asking the AI what to do.")
+        decision = self._ask_model_for_error(page, problem)
+        action = str(decision.get("decision") or "").strip().lower()
+        log_apply_event(self.state.job_id, "ai_decision", json.dumps(decision)[:500])
+        if action == "fix_field":
+            field = str(decision.get("field") or "")
+            value = self._safe_fix_value(field, str(decision.get("value") or ""))
+            if not value:
+                return False
+            if "location" in field.lower() or "city" in field.lower():
+                box = page.locator("[role='combobox']").first
+                try:
+                    if box.count():
+                        self._write_value(box, value)
+                        self._choose_autocomplete_option(page, box, value)
+                        return True
+                except Exception:
+                    return False
+            self._fill_profile(page)
+            return True
+        if action == "click":
+            return self._click_named_control(page, str(decision.get("click") or ""))
+        if action == "ask_user":
+            field = str(decision.get("field") or "question")
+            self._pause_for_questions(page, [field], [{"label": field, "required": True}])
+            return not self._stop_event.is_set()
+        return False
+
     def _run_owned(self, headless: bool) -> None:
         try:
             self._run(headless=headless)
@@ -2770,6 +2900,19 @@ class ApplyEngine:
             self._set(status="submitting", message="Submitting application in the visible browser")
             self._submit(page)
             page.wait_for_timeout(1000)
+            if not self._application_succeeded(page):
+                problem = self._page_problem(page) or self._confirmation(page) or "The application was not confirmed."
+                log_apply_event(job_id, "form_error", problem[:500])
+                if self._handle_apply_problem(page, problem):
+                    self._wait_for_review(page)
+                    if self._stop_event.is_set():
+                        return
+                    self._set(status="submitting", message="Submitting application in the visible browser")
+                    self._submit(page)
+                    page.wait_for_timeout(1000)
+                if not self._application_succeeded(page):
+                    problem = self._page_problem(page) or "The application form still shows an error."
+                    raise RuntimeError(problem[:500])
             confirmation = self._confirmation(page)
             shot = DATA_DIR / "screenshots" / f"{job_id}_confirmation.png"
             shot.parent.mkdir(parents=True, exist_ok=True)
@@ -2800,8 +2943,17 @@ class ApplyEngine:
                 wall=None,
             )
         except Exception as exc:
-            log_apply_event(job_id, "error", str(exc))
-            self._set(status="error", message=str(exc))
+            page = self._page
+            problem = str(exc)
+            if page is not None:
+                try:
+                    problem = self._page_problem(page) or problem
+                    self._handle_apply_problem(page, problem)
+                    problem = self._page_problem(page) or problem
+                except Exception:
+                    problem = str(exc)
+            log_apply_event(job_id, "error", problem[:500])
+            self._set(status="error", message=problem[:500])
         finally:
             # Keep the browser open after submit so the confirmation stays visible.
             if self.state.status == "applied":

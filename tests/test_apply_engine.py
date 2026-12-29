@@ -215,6 +215,38 @@ def test_ashby_apply_for_this_job_control_is_recognized():
         browser.close()
 
 
+def test_form_correction_is_not_treated_as_submitted():
+    from playwright.sync_api import sync_playwright
+    from backend.ai.adapter import AIAdapter
+    from backend.settings_store import save_config, save_profile
+
+    save_config({"ai_provider": "mock"})
+    save_profile({"location": "United States"})
+    html = """
+    <html><body>
+      <h1>Your form needs corrections</h1>
+      <p>Missing entry for required field: Location</p>
+      <button type="submit">Submit Application</button>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        assert not ENGINE._application_succeeded(page)
+        problem = ENGINE._page_problem(page)
+        assert "Missing entry for required field: Location" in problem
+        decision = ENGINE._ask_model_for_error(page, problem)
+        assert decision["decision"] == "fix_field"
+        assert decision["field"] == "Location"
+        assert decision["value"] == "United States"
+        browser.close()
+    mock = AIAdapter("mock").complete(
+        'INPUT:\n{"task":"decide_apply_error","page":"Did you finish applying? Your form needs corrections.","profile":{"location":"United States"}}'
+    )
+    assert '"click": "No"' in mock
+
+
 def test_headed_mac_browser_uses_retina_scale():
     from backend.paths import headed_context_options
 
