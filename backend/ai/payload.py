@@ -35,6 +35,8 @@ Rules:
 - Do not invent employers, titles, years, tools, degrees, metrics, or work authorization.
 - If a saved answer matches the question, reuse it.
 - For yes/no or multiple-choice questions, answer with one of the given options.
+- Do not choose Decline to answer, -- No answer --, or a similar placeholder unless a saved answer already says that.
+- Do not guess gender, race, ethnicity, veteran status, disability, or a citizenship category such as US Citizen, Green Card, or EAD.
 - If the materials do not support an answer, set unknown to true and leave answer empty.
 JSON shape:
 {"answers":[{"question":"...","answer":"...","unknown":false}]}

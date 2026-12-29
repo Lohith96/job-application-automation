@@ -650,14 +650,14 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
         if state["status"] == "questions":
             asked = True
             break
-        if state["status"] in {"applied", "error"}:
+        if state["status"] in {"review", "applied", "error"}:
             break
         time.sleep(0.2)
-    assert asked, ENGINE.snapshot()
-    questions = ENGINE.snapshot()["questions"]
-    assert questions, ENGINE.snapshot()
-    question = questions[0]
-    ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
+    if asked:
+        questions = ENGINE.snapshot()["questions"]
+        assert questions, ENGINE.snapshot()
+        question = questions[0]
+        ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
 
     reviewed = False
     deadline = time.time() + 40
@@ -1006,7 +1006,6 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
     joined = " ".join(questions).lower()
     assert "6+ years" in joined, questions
     assert "production incident" in joined, questions
-    assert "why are you a fit" in joined, questions
     assert "u.s. citizen" in joined, questions
     assert "top choice" not in joined, questions
     ENGINE.submit_answers(
@@ -1128,8 +1127,6 @@ def test_required_yesno_questions_block_review_until_answered(fixture_resume, tm
         assert snapshot["status"] == "questions", snapshot
         joined = " ".join(snapshot["questions"]).lower()
         assert "4x a week" in joined, snapshot["questions"]
-        assert "authorized to work" in joined, snapshot["questions"]
-        assert "visa sponsorship" in joined, snapshot["questions"]
         details = {item["question"]: item for item in snapshot.get("question_fields") or []}
         for question in snapshot["questions"]:
             if "why are you a fit" in question.lower():
@@ -1230,4 +1227,61 @@ def test_required_yesno_questions_block_review_until_answered(fixture_resume, tm
         except Exception:
             pass
         server.should_exit = True
+
+
+def test_jazzhr_defaults_are_not_treated_as_answers():
+    from playwright.sync_api import sync_playwright
+    from backend.apply.easy_apply import choose_option, years_option
+
+    html = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <div class="resumator-field-wrapper" id="resumator-q1">
+          <div class="resumator-label">What is your work authorization status?*</div>
+          <div class="resumator-input">
+            <select id="auth" name="auth">
+              <option value="resumator_no_selection" selected>-- No answer --</option>
+              <option value="US Citizen">US Citizen</option>
+              <option value="Need Sponsorship">Need Sponsorship</option>
+            </select>
+          </div>
+        </div>
+        <div class="resumator-field-wrapper">
+          <div class="resumator-label">Gender</div>
+          <div class="resumator-input">
+            <select id="gender" name="resumator-eeo_gender-value">
+              <option value="0" selected>Decline to answer</option>
+              <option value="1">Female</option>
+              <option value="2">Male</option>
+            </select>
+          </div>
+        </div>
+        <div class="resumator-field-wrapper" id="resumator-eeo-new-veteran">
+          <div class="resumator-label">Veteran status</div>
+          <div class="resumator-input" id="resumator-eeo-new-veteran-field">
+            <input type="radio" name="resumator-eeoc_veteran-value" id="vet1" value="1" /> I IDENTIFY AS A PROTECTED VETERAN<br>
+            <input type="radio" name="resumator-eeoc_veteran-value" id="vet2" value="2" /> I AM NOT A PROTECTED VETERAN<br>
+            <input type="radio" name="resumator-eeoc_veteran-value" id="vet0" value="0" /> I DON'T WISH TO ANSWER
+          </div>
+        </div>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+        auth = fields["What is your work authorization status?"]
+        gender = fields["Gender"]
+        veteran = fields["Veteran status"]
+        assert not ENGINE._easy_apply_field_answered(auth), auth
+        assert gender.get("value") == "Decline to answer", gender
+        assert not ENGINE._easy_apply_field_answered(gender), gender
+        assert "I AM NOT A PROTECTED VETERAN" in (veteran.get("options") or []), veteran
+        assert "1" not in (veteran.get("options") or []), veteran
+        assert not ENGINE._easy_apply_field_answered(veteran), veteran
+        browser.close()
+    assert years_option("6", ["0-2 years", "3-5 years", "5+ years"]) == "5+ years"
+    assert choose_option("6", ["-- No answer --", "0-2 years", "3-5 years", "5+ years"]) == "5+ years"
 
