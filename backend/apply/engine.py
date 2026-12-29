@@ -17,7 +17,7 @@ from ..ai.adapter import AIAdapter, AIError, PasteRequired
 from ..ai.payload import APPLY_QUESTIONS_PROMPT, clean_jd_text, extract_json_object
 from ..db import daily_apply_count, get_job, increment_daily_apply, log_apply_event, update_job
 from ..linkedin_signed import SESSION, is_linkedin_url
-from ..paths import DATA_DIR
+from ..paths import DATA_DIR, headed_context_options
 from ..resume_docx import parse_resume
 from ..settings_store import load_config, load_profile
 from .answers import load_answers, normalize_question, remember_answers, remembered_answer
@@ -354,6 +354,7 @@ class ApplyEngine:
             "headless": headless,
             "viewport": {"width": 1280, "height": 900},
             "accept_downloads": True,
+            **headed_context_options(not headless),
         }
         if not headless:
             launch_kwargs["slow_mo"] = 180
@@ -377,7 +378,7 @@ class ApplyEngine:
         try:
             # Viewport capture only. Element screenshots of a tall form resize the
             # headed Chromium page and make the visible window flicker.
-            page.screenshot(path=str(shot), full_page=False)
+            page.screenshot(path=str(shot), full_page=False, animations="disabled")
         except Exception:
             return
         try:
@@ -600,7 +601,7 @@ class ApplyEngine:
             shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_wall.png"
             shot.parent.mkdir(parents=True, exist_ok=True)
             try:
-                page.screenshot(path=str(shot), full_page=True)
+                page.screenshot(path=str(shot), full_page=not self._headed)
             except Exception:
                 pass
             self._capture_live(page)
@@ -2589,17 +2590,20 @@ class ApplyEngine:
         shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_review.png"
         shot.parent.mkdir(parents=True, exist_ok=True)
         try:
-            root = self._easy_apply_root(page)
-            form = page.locator("form").first
-            if root is not None:
-                root.screenshot(path=str(shot))
-            elif form.count():
-                form.screenshot(path=str(shot))
+            if self._headed:
+                page.screenshot(path=str(shot), full_page=False)
             else:
-                page.screenshot(path=str(shot), full_page=True)
+                root = self._easy_apply_root(page)
+                form = page.locator("form").first
+                if root is not None:
+                    root.screenshot(path=str(shot))
+                elif form.count():
+                    form.screenshot(path=str(shot))
+                else:
+                    page.screenshot(path=str(shot), full_page=True)
         except Exception:
             try:
-                page.screenshot(path=str(shot), full_page=True)
+                page.screenshot(path=str(shot), full_page=not self._headed)
             except Exception:
                 pass
         review = {
@@ -2769,7 +2773,7 @@ class ApplyEngine:
             confirmation = self._confirmation(page)
             shot = DATA_DIR / "screenshots" / f"{job_id}_confirmation.png"
             shot.parent.mkdir(parents=True, exist_ok=True)
-            page.screenshot(path=str(shot), full_page=True)
+            page.screenshot(path=str(shot), full_page=not self._headed)
             self._capture_live(page)
             increment_daily_apply()
             log_apply_event(job_id, "submitted", confirmation[:500])
