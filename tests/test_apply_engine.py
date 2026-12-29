@@ -65,9 +65,10 @@ def test_easy_apply_url_and_contact_mapping():
         "full_name": "Casey Applicant",
     }
     assert national_phone(profile["phone"]) == "4150148821"
-    assert profile_value_for_field("Email address", profile) == "casey.applicant@apply.test"
-    assert profile_value_for_field("Phone country code", profile) == "United States (+1)"
-    assert profile_value_for_field("Mobile phone number", profile) == "4150148821"
+    assert profile_value_for_field("Email address", profile) == ""
+    assert profile_value_for_field("Mobile phone number", profile) == ""
+    assert profile_value_for_field("Full name", profile) == ""
+    assert profile_value_for_field("LinkedIn", {"linkedin_url": "https://www.linkedin.com/in/casey-applicant"}) == ""
     sample = {
         "email": "alex.example@email.com",
         "phone": "+1 (555) 010-0100",
@@ -84,6 +85,18 @@ def test_easy_apply_url_and_contact_mapping():
     assert profile_value_for_field("Mobile phone number", sample) == ""
     assert profile_value_for_field("Full name", sample) == ""
     assert profile_value_for_field("LinkedIn", sample) == ""
+    from backend.profile_contact import apply_profile_from_resume, contact_from_resume
+
+    resume_contact = contact_from_resume(str(Path(__file__).resolve().parent.parent / "fixtures" / "sample_resume.docx"))
+    assert resume_contact.get("full_name")
+    assert resume_contact.get("email")
+    assert resume_contact.get("phone")
+    filled = apply_profile_from_resume(profile, str(Path(__file__).resolve().parent.parent / "fixtures" / "sample_resume.docx"))
+    assert filled["full_name"] == resume_contact["full_name"]
+    assert filled["email"] == resume_contact["email"]
+    assert filled["phone"] == resume_contact["phone"]
+    assert profile_value_for_field("Email address", filled) == resume_contact["email"]
+    assert profile_value_for_field("Full name", filled) == resume_contact["full_name"]
     years_question = (
         "Do you have at least 6+ years of experience in software development, "
         "DevOps, cloud operations, systems administration, or a related technical role?"

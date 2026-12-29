@@ -149,7 +149,7 @@ def build() -> Path:
     contact = doc.add_paragraph()
     contact.alignment = WD_ALIGN_PARAGRAPH.CENTER
     compact(contact, after=60)
-    run = contact.add_run("+1 (555) 010-0100  •  alex.example@email.com  •  LinkedIn")
+    run = contact.add_run("+1 (555) 010-0100  •  alex.example@email.com  •  https://www.linkedin.com/in/example")
     set_run_font(run, size=10, color="404040")
 
     add_heading(doc, "PROFESSIONAL SUMMARY")

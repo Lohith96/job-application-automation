@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -135,7 +136,9 @@ def load_profile() -> dict[str, Any]:
 
 
 def save_profile(update: dict[str, Any]) -> dict[str, Any]:
-    if os.environ.get("PYTEST_CURRENT_TEST") and _writing_live_profile():
+    if _writing_live_profile() and (
+        os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules
+    ):
         raise RuntimeError("Tests must not write the live profile.json")
     current = load_profile()
     incoming = dict(update or {})
@@ -143,9 +146,7 @@ def save_profile(update: dict[str, Any]) -> dict[str, Any]:
         for field in ("full_name", "email", "phone", "linkedin_url"):
             if field not in incoming:
                 continue
-            if is_sample_contact_value(field, incoming.get(field)) and not is_sample_contact_value(
-                field, current.get(field)
-            ):
+            if is_sample_contact_value(field, incoming.get(field)):
                 incoming.pop(field)
     current.update(incoming)
     _write_json(profile_path(), current)
