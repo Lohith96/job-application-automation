@@ -1602,7 +1602,7 @@ class ApplyEngine:
                           const optionText = (item) => {
                             const short = (text) => {
                               const value = clean(text);
-                              if (!value || value.length > 40) return '';
+                              if (!value || value.length > 180) return '';
                               const question = clean(labelFor(item));
                               if (question && value === question) return '';
                               return value;
@@ -1627,7 +1627,7 @@ class ApplyEngine:
                             let node = item.parentElement;
                             for (let depth = 0; depth < 5 && node; depth += 1) {
                               const lines = String(node.innerText || '').split('\\n').map(clean).filter(Boolean);
-                              const shortLines = lines.filter((line) => line.length <= 40 && line !== clean(labelFor(item)));
+                              const shortLines = lines.filter((line) => line.length <= 180 && line !== clean(labelFor(item)));
                               if (shortLines.length === 1) return shortLines[0];
                               node = node.parentElement;
                             }
@@ -1722,7 +1722,8 @@ class ApplyEngine:
                       const matches = (label) => {
                         if (!label || !wanted) return false;
                         if (label === wanted) return true;
-                        if (label.length > 40) return false;
+                        if (label.length > 180) return false;
+                        if (label === wanted || label.startsWith(wanted + ',') || label.startsWith(wanted + ' ')) return true;
                         return (' ' + label + ' ').includes(' ' + wanted + ' ');
                       };
                       return radios.some((radio) => {
@@ -1981,7 +1982,7 @@ class ApplyEngine:
                 str(option).strip()
                 for option in (field.get("options") or [])
                 if str(option).strip()
-                and len(str(option).strip()) <= 40
+                and len(str(option).strip()) <= 180
                 and str(option).strip().lower() != "on"
                 and normalize_question(str(option)) != normalize_question(question)
             ]
@@ -2020,10 +2021,13 @@ class ApplyEngine:
             or profile_value_for_field(label, profile)
             or self._profile_answer(label, profile)
         )
-        if known and field.get("options"):
-            mapped = choose_option(known, list(field.get("options") or []))
+        options = [str(option).strip() for option in (field.get("options") or []) if str(option).strip()]
+        if known and options:
+            mapped = choose_option(known, options)
             if mapped:
                 known = mapped
+            elif not all(":" in option or option.lower().startswith("urn") for option in options):
+                return ""
         return known
 
     def _resume_choice_field(self, field: dict[str, Any]) -> bool:

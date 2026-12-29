@@ -68,6 +68,17 @@ def test_easy_apply_url_and_contact_mapping():
     )
     assert ENGINE._profile_answer(years_question, {"years_of_experience": "6"}) == ""
     assert choose_option("yes", ["Yes", "No"]) == "Yes"
+    radar_relocation = [
+        "Yes, I currently live within commuting distance of New York City.",
+        "Yes, I am planning to relocate to New York.",
+        "No, I am not willing to relocate to New York.",
+    ]
+    assert choose_option("Yes", radar_relocation) == ""
+    assert choose_option("No", radar_relocation) == "No, I am not willing to relocate to New York."
+    assert choose_option("Yes, I am planning to relocate to New York.", radar_relocation) == (
+        "Yes, I am planning to relocate to New York."
+    )
+    assert option_matches("Yes, I am planning to relocate to New York.", "Yes, I am planning to relocate to New York.")
     citizen_question = "This role is not open for C2C or Visa Transfer. Are you a U.S. Citizen or Green Card Holder?"
     assert not option_matches(citizen_question, "No")
     assert option_matches("No", "no")
