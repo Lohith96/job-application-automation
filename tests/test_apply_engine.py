@@ -23,6 +23,28 @@ def json_load(raw: bytes) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
+def answer_open_questions(default_text: str) -> None:
+    snapshot = ENGINE.snapshot()
+    details = {
+        str(item.get("question") or ""): item
+        for item in (snapshot.get("question_fields") or [])
+    }
+    answers = {}
+    for question in snapshot.get("questions") or []:
+        options = [str(option) for option in (details.get(question) or {}).get("options") or [] if str(option).strip()]
+        lowered = question.lower()
+        if options:
+            if "sponsor" in lowered and "No" in options:
+                answers[question] = "No"
+            elif "Yes" in options:
+                answers[question] = "Yes"
+            else:
+                answers[question] = options[0]
+        else:
+            answers[question] = default_text
+    ENGINE.submit_answers(answers)
+
+
 def _free_port() -> int:
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
@@ -86,6 +108,30 @@ def test_easy_apply_url_and_contact_mapping():
         "How many years of work experience do you have with Amazon Web Services (AWS)?",
         {"years_of_experience": "8"},
     ) == ""
+    example_profile = {
+        "work_authorization": "Authorized to work in the United States",
+        "requires_sponsorship": False,
+        "location": "United States",
+    }
+    assert ENGINE._profile_answer(
+        "Are you authorized to work in the United States for any employer?",
+        example_profile,
+    ) == ""
+    assert ENGINE._profile_answer(
+        "Will you now or in the future require visa sponsorship?",
+        example_profile,
+    ) == ""
+    assert ENGINE._profile_answer(
+        "Are you able to work from Radar's New York HQ 4x a week (Mon-Thurs)?",
+        example_profile,
+    ) == ""
+    auth_question = "Are you authorized to work in the United States for any employer?"
+    ENGINE._answers[auth_question] = "Yes"
+    assert ENGINE._known_easy_apply_answer(
+        {"label": auth_question, "options": ["Yes", "No"], "yesno": True},
+        example_profile,
+    ) == "Yes"
+    ENGINE._answers.pop(auth_question, None)
     ENGINE._answers[years_question] = "yes"
     mapped = ENGINE._known_easy_apply_answer(
         {"label": years_question, "options": ["Yes", "No"]},
@@ -480,8 +526,7 @@ def test_offsite_apply_clicks_continue_and_opens_company_form(fixture_resume, tm
             break
         time.sleep(0.2)
     if asked:
-        question = ENGINE.snapshot()["questions"][0]
-        ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
+        answer_open_questions("I have led AWS and Kubernetes platforms and can support this cloud role.")
 
     reviewed = False
     deadline = time.time() + 70
@@ -579,8 +624,7 @@ def test_offsite_apply_ignores_similar_job_cards(fixture_resume, tmp_path):
             break
         time.sleep(0.2)
     if asked:
-        question = ENGINE.snapshot()["questions"][0]
-        ENGINE.submit_answers({question: "I have led AWS and Kubernetes platforms and can support this cloud role."})
+        answer_open_questions("I have led AWS and Kubernetes platforms and can support this cloud role.")
 
     reviewed = False
     deadline = time.time() + 70
@@ -690,7 +734,7 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
         {
             question: (
                 "Yes"
-                if "6+ years" in question.lower()
+                if "6+ years" in question.lower() or "authorized to work" in question.lower()
                 else "No"
                 if "u.s. citizen" in question.lower()
                 else "0"
@@ -739,3 +783,172 @@ def test_easy_apply_reads_contact_step_asks_model_and_stops_at_review(fixture_re
     save_config({"ai_provider": "paste"})
     job = get_job("apply-easy")
     assert job["status"] == "resume_approved"
+
+
+def test_required_yesno_questions_block_review_until_answered(fixture_resume, tmp_path):
+    init_db()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
+    save_profile(
+        {
+            "full_name": "Casey Applicant",
+            "email": "casey.applicant@apply.test",
+            "phone": "+1 (415) 014-8821",
+            "linkedin_url": "https://www.linkedin.com/in/casey-applicant",
+            "work_authorization": "Authorized to work in the United States",
+            "requires_sponsorship": False,
+            "salary_expectation": "160000",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    resume_copy = tmp_path / "Casey_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    upsert_job(
+        {
+            "job_id": "apply-yesno",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/company-apply",
+            "jd_snapshot": "Senior Cloud Engineer AWS Kubernetes",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+    ENGINE.start(
+        job_id="apply-yesno",
+        apply_url=f"http://127.0.0.1:{port}/company-apply",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer AWS Kubernetes",
+        headless=True,
+    )
+
+    asked = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "questions":
+            asked = True
+            break
+        if state["status"] in {"review", "applied", "error"}:
+            break
+        time.sleep(0.2)
+    try:
+        assert asked, ENGINE.snapshot()
+        snapshot = ENGINE.snapshot()
+        assert snapshot["status"] == "questions", snapshot
+        joined = " ".join(snapshot["questions"]).lower()
+        assert "4x a week" in joined, snapshot["questions"]
+        assert "authorized to work" in joined, snapshot["questions"]
+        assert "visa sponsorship" in joined, snapshot["questions"]
+        details = {item["question"]: item for item in snapshot.get("question_fields") or []}
+        for question in snapshot["questions"]:
+            if "why are you a fit" in question.lower():
+                continue
+            assert details[question]["options"] == ["Yes", "No"], details[question]
+        try:
+            ENGINE.approve_review({})
+            raise AssertionError("approval should stay blocked while required questions are empty")
+        except RuntimeError as exc:
+            assert "review" in str(exc).lower() or "required" in str(exc).lower()
+        answer_open_questions("I have led AWS and Kubernetes platforms and can support this cloud role.")
+        reviewed = False
+        deadline = time.time() + 70
+        while time.time() < deadline:
+            state = ENGINE.snapshot()
+            if state["status"] == "review":
+                reviewed = True
+                break
+            if state["status"] in {"applied", "error"}:
+                break
+            time.sleep(0.2)
+        assert reviewed, ENGINE.snapshot()
+        review_fields = {
+            field["label"]: field["value"]
+            for field in (ENGINE.snapshot().get("review") or {}).get("fields") or []
+        }
+        assert review_fields.get("Are you able to work from the New York HQ 4x a week (Mon-Thurs)?") == "Yes"
+        assert review_fields.get("Are you authorized to work in the United States for any employer?") == "Yes"
+        assert review_fields.get("Will you now or in the future require visa sponsorship?") == "No"
+        accepted = ENGINE.run_on_page(
+            lambda page: page.evaluate(
+                """() => [...document.querySelectorAll('.ashby-application-form-input-yesno')].map((group) => {
+                  const pressed = [...group.querySelectorAll('button')].find((btn) => btn.getAttribute('aria-pressed') === 'true');
+                  return pressed ? pressed.innerText.trim() : '';
+                })"""
+            )
+        )
+        assert accepted == ["Yes", "Yes", "No"], accepted
+        assert ENGINE.snapshot()["status"] == "review"
+    finally:
+        try:
+            ENGINE.stop()
+        except Exception:
+            pass
+        server.should_exit = True
+
+    from backend.apply.answers import remember_answers
+
+    remember_answers(
+        {
+            "Are you able to work from the New York HQ 4x a week (Mon-Thurs)?": "Yes",
+            "Are you authorized to work in the United States for any employer?": "Yes",
+            "Will you now or in the future require visa sponsorship?": "No",
+            "Why are you a fit for this cloud role?": "I have led AWS and Kubernetes platforms and can support this cloud role.",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+    ENGINE.start(
+        job_id="apply-yesno",
+        apply_url=f"http://127.0.0.1:{port}/company-apply",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer AWS Kubernetes",
+        headless=True,
+    )
+    reviewed = False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] == "review":
+            reviewed = True
+            break
+        if state["status"] in {"questions", "applied", "error"}:
+            break
+        time.sleep(0.2)
+    try:
+        assert reviewed, ENGINE.snapshot()
+        accepted = ENGINE.run_on_page(
+            lambda page: page.evaluate(
+                """() => [...document.querySelectorAll('.ashby-application-form-input-yesno')].map((group) => {
+                  const pressed = [...group.querySelectorAll('button')].find((btn) => btn.getAttribute('aria-pressed') === 'true');
+                  return pressed ? pressed.innerText.trim() : '';
+                })"""
+            )
+        )
+        assert accepted == ["Yes", "Yes", "No"], accepted
+    finally:
+        try:
+            ENGINE.stop()
+        except Exception:
+            pass
+        server.should_exit = True
+

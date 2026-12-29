@@ -276,6 +276,10 @@ class ApplyEngine:
     def approve_review(self, fields: dict[str, str] | None = None) -> dict[str, Any]:
         if self.state.status != "review":
             raise RuntimeError("There is no application review waiting for approval")
+        unanswered = self.run_on_page(self._unanswered_required_fields)
+        if unanswered:
+            labels = ", ".join(str(field.get("label") or "question") for field in unanswered)
+            raise RuntimeError(f"Answer the required questions before approving: {labels}")
         cleaned = {
             str(label): str(value).strip()
             for label, value in (fields or {}).items()
@@ -1574,13 +1578,24 @@ class ApplyEngine:
                         return clean((group && group.innerText) || labelFor(el) || '');
                       };
                       const isOptional = (el) => /\\boptional\\b/i.test(nearbyText(el));
+                      const requiredMark = (el) => {
+                        const group = el.closest('.ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"], fieldset, [role="radiogroup"], [role="group"]') || el.parentElement;
+                        const title = group && group.querySelector('.ashby-application-form-question-title, label, legend');
+                        if (!title) return false;
+                        if (/required/i.test(title.className || '')) return true;
+                        if (title.getAttribute('aria-required') === 'true') return true;
+                        const after = String((window.getComputedStyle(title, '::after') || {}).content || '');
+                        return after.includes('*');
+                      };
                       const isRequired = (el) => {
                         const hay = nearbyText(el);
                         if (/this field is required/i.test(hay)) return true;
                         if (isOptional(el)) return false;
                         if (el.required || el.getAttribute('aria-required') === 'true') return true;
+                        if (requiredMark(el)) return true;
                         return /\\*/.test(hay);
                       };
+                      const yesNoGroupFor = (el) => el && el.closest('.ashby-application-form-input-yesno, [class*="input-yesno"]');
                       const blankValue = (value) => {
                         const text = String(value || '').trim();
                         return !text || /^select\\b/i.test(text);
@@ -1659,6 +1674,7 @@ class ApplyEngine:
                           continue;
                         }
                         if (typ === 'checkbox') {
+                          if (yesNoGroupFor(el)) continue;
                           fields.push({
                             kind: 'checkbox',
                             name: el.getAttribute('name') || '',
@@ -1684,6 +1700,34 @@ class ApplyEngine:
                           required: isRequired(el),
                         });
                       }
+                      const seenYesNo = new Set();
+                      const yesNoGroups = [
+                        ...root.querySelectorAll('.ashby-application-form-input-yesno, [class*="input-yesno"]'),
+                        ...root.querySelectorAll('[role="group"]'),
+                      ];
+                      for (const group of yesNoGroups) {
+                        if (seenYesNo.has(group)) continue;
+                        const buttons = [...group.querySelectorAll('button, [role="button"]')].filter((btn) => /^(yes|no)$/i.test(clean(btn.innerText || btn.getAttribute('data-option') || '')));
+                        if (buttons.length < 2) continue;
+                        seenYesNo.add(group);
+                        const entry = group.closest('.ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"], fieldset') || group.parentElement || group;
+                        const title = entry.querySelector('.ashby-application-form-question-title, label, legend');
+                        const label = clean((title && title.innerText) || (entry.innerText || '').split('\\n')[0] || '');
+                        if (!label || /^(yes|no)$/i.test(label)) continue;
+                        const pressed = buttons.find((btn) => btn.getAttribute('aria-pressed') === 'true' || btn.getAttribute('aria-checked') === 'true');
+                        const options = buttons.map((btn) => clean(btn.innerText) || (/^yes$/i.test(btn.getAttribute('data-option') || '') ? 'Yes' : 'No')).filter(Boolean);
+                        const box = group.querySelector('input[type="checkbox"]');
+                        fields.push({
+                          kind: 'radio',
+                          yesno: true,
+                          name: (box && box.getAttribute('name')) || group.getAttribute('data-field-path') || '',
+                          label,
+                          value: pressed ? (clean(pressed.innerText) || (/^yes$/i.test(pressed.getAttribute('data-option') || '') ? 'Yes' : 'No')) : '',
+                          options: options.length >= 2 ? options : ['Yes', 'No'],
+                          required: isRequired(title || box || group),
+                          optional: isOptional(title || box || group),
+                        });
+                      }
                       return fields;
                     }"""
                 )
@@ -1691,6 +1735,148 @@ class ApplyEngine:
             )
         except Exception:
             return []
+
+    def _must_ask_choice(self, question: str) -> bool:
+        q = (question or "").lower()
+        if "4x a week" in q or "4 times a week" in q:
+            return True
+        if "work from" in q and ("hq" in q or "office" in q or "new york" in q):
+            return True
+        return False
+
+    def _yesno_field(self, page: Page, field: dict[str, Any]) -> bool:
+        if field.get("yesno"):
+            return True
+        options = [str(option).strip().lower() for option in (field.get("options") or []) if str(option).strip()]
+        if options[:2] != ["yes", "no"] and set(options) != {"yes", "no"}:
+            return False
+        label = str(field.get("label") or "").strip()
+        if not label:
+            return False
+        root = self._easy_apply_scope(page)
+        try:
+            return bool(
+                root.evaluate(
+                    """(root, question) => {
+                      const norm = (text) => String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                      const wanted = norm(question).slice(0, 48);
+                      const groups = [...root.querySelectorAll('.ashby-application-form-input-yesno, [class*="input-yesno"], [role="group"]')];
+                      return groups.some((group) => {
+                        const entry = group.closest('.ashby-application-form-field-entry, fieldset') || group.parentElement || group;
+                        const hay = norm((entry && entry.innerText) || group.innerText || '');
+                        const buttons = [...group.querySelectorAll('button, [role="button"]')].filter((btn) => /^(yes|no)$/i.test(norm(btn.innerText || btn.getAttribute('data-option') || '')));
+                        return buttons.length >= 2 && hay.includes(wanted);
+                      });
+                    }""",
+                    label,
+                )
+            )
+        except Exception:
+            return False
+
+    def _fill_yesno_field(self, page: Page, field: dict[str, Any], value: str) -> bool:
+        option = choose_option(value, list(field.get("options") or []) or ["Yes", "No"])
+        if not option:
+            return False
+        label = str(field.get("label") or "")
+        root = self._easy_apply_scope(page)
+        clicked = False
+        try:
+            entries = root.locator(".ashby-application-form-field-entry, fieldset")
+            target = None
+            for i in range(entries.count()):
+                entry = entries.nth(i)
+                try:
+                    hay = (entry.inner_text() or "").lower()
+                except Exception:
+                    continue
+                if label.lower()[:48] in hay and entry.locator("button, [role='button']").count() >= 2:
+                    target = entry
+                    break
+            if target is not None:
+                buttons = target.locator("button, [role='button']")
+                for i in range(buttons.count()):
+                    button = buttons.nth(i)
+                    if option_matches(button.inner_text() or "", option) or option_matches(button.get_attribute("data-option") or "", option):
+                        button.click(timeout=3000)
+                        clicked = True
+                        break
+        except Exception:
+            clicked = False
+        if not clicked:
+            try:
+                clicked = bool(
+                    root.evaluate(
+                        """(root, args) => {
+                          const [question, option] = args;
+                          const norm = (text) => String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                          const wantedQuestion = norm(question).slice(0, 48);
+                          const wanted = norm(option);
+                          const groups = [...root.querySelectorAll('.ashby-application-form-input-yesno, [class*="input-yesno"], [role="group"]')];
+                          const group = groups.find((node) => {
+                            const entry = node.closest('.ashby-application-form-field-entry, fieldset') || node.parentElement || node;
+                            const hay = norm((entry && entry.innerText) || node.innerText || '');
+                            const buttons = [...node.querySelectorAll('button, [role="button"]')].filter((btn) => /^(yes|no)$/i.test(norm(btn.innerText || btn.getAttribute('data-option') || '')));
+                            return buttons.length >= 2 && hay.includes(wantedQuestion);
+                          });
+                          if (!group) return false;
+                          const button = [...group.querySelectorAll('button, [role="button"]')].find((btn) => {
+                            const text = norm(btn.innerText || '');
+                            const data = norm(btn.getAttribute('data-option') || '');
+                            return text === wanted || data === wanted;
+                          });
+                          if (!button) return false;
+                          button.click();
+                          return true;
+                        }""",
+                        [label, option],
+                    )
+                )
+            except Exception:
+                clicked = False
+        if not clicked:
+            return False
+        page.wait_for_timeout(250)
+        self._capture_live(page)
+        self._pace()
+        return self._yesno_accepted(page, field, option)
+
+    def _yesno_accepted(self, page: Page, field: dict[str, Any], option: str) -> bool:
+        for live in self._read_easy_apply_fields(page):
+            if normalize_question(str(live.get("label") or "")) != normalize_question(str(field.get("label") or "")):
+                continue
+            current = str(live.get("value") or "").strip()
+            if option_matches(current, option):
+                return True
+        return False
+
+    def _field_must_be_answered(self, field: dict[str, Any]) -> bool:
+        if field.get("optional"):
+            return False
+        if field.get("yesno"):
+            return True
+        return bool(field.get("required"))
+
+    def _unanswered_required_fields(self, page: Page) -> list[dict[str, Any]]:
+        pending: list[dict[str, Any]] = []
+        for field in self._read_easy_apply_fields(page):
+            label = str(field.get("label") or "").strip()
+            if not label or not self._field_must_be_answered(field):
+                continue
+            if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
+                continue
+            pending.append(field)
+        return pending
+
+    def _pause_for_unanswered_required(self, page: Page) -> None:
+        pending = self._unanswered_required_fields(page) or self._unanswered_easy_apply_fields(page)
+        if not pending:
+            return
+        self._complete_application_fields(page)
+        leftover = self._unanswered_required_fields(page)
+        if leftover and not self._stop_event.is_set():
+            labels = [str(field.get("label") or "question") for field in leftover]
+            self._pause_for_questions(page, labels, leftover)
 
     def _radio_accepted(self, radio: Any) -> bool:
         try:
@@ -1756,6 +1942,8 @@ class ApplyEngine:
         kind = str(field.get("kind") or "text")
         name = str(field.get("name") or "")
         try:
+            if field.get("yesno") or self._yesno_field(page, field):
+                return self._fill_yesno_field(page, field, value)
             if kind == "radio":
                 option = choose_option(value, list(field.get("options") or [])) or value
                 radios = root.locator("input[type='radio']")
@@ -2076,7 +2264,7 @@ class ApplyEngine:
         return not (option_matches(current, mapped) or option_matches(current, known) or current.lower() == known.lower())
 
     def _optional_choice_can_stay(self, field: dict[str, Any]) -> bool:
-        if str(field.get("kind") or "") != "checkbox":
+        if field.get("yesno") or str(field.get("kind") or "") != "checkbox":
             return False
         label = str(field.get("label") or "")
         optional = bool(field.get("optional")) or "optional" in label.lower() or not field.get("required")
@@ -2242,14 +2430,21 @@ class ApplyEngine:
                 for field in refreshed
                 if not self._easy_apply_field_answered(field)
             ]
+            if not pending_fields:
+                pending_fields = self._unanswered_easy_apply_fields(page)
         self._set(questions=[], question_fields=[])
 
     def _profile_answer(self, question: str, profile: dict[str, Any]) -> str:
         q = (question or "").lower()
+        if self._must_ask_choice(q):
+            return ""
         if "sponsor" in q:
-            return "No" if not profile.get("requires_sponsorship") else "Yes"
+            return ""
         if "authoriz" in q or "eligible" in q:
-            return str(profile.get("work_authorization") or "")
+            auth = str(profile.get("work_authorization") or "").strip()
+            if not auth or auth.lower() == "authorized to work in the united states":
+                return ""
+            return auth
         if "relocat" in q:
             return str(profile.get("relocation_preferences") or "")
         if "salary" in q or "compensation" in q:
@@ -2341,6 +2536,12 @@ class ApplyEngine:
         self._review_edits = {}
 
     def _wait_for_review(self, page: Page) -> None:
+        if self._unanswered_required_fields(page):
+            self._pause_for_unanswered_required(page)
+            if self._stop_event.is_set():
+                return
+            if self._unanswered_required_fields(page):
+                raise RuntimeError("Required application questions are still unanswered.")
         job = get_job(self.state.job_id) or {}
         shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_review.png"
         shot.parent.mkdir(parents=True, exist_ok=True)
@@ -2394,6 +2595,8 @@ class ApplyEngine:
         self._set(status="filling", message="Applying the approved review", review={})
 
     def _submit(self, page: Page) -> None:
+        if self._unanswered_required_fields(page):
+            raise RuntimeError("Required application questions are still unanswered.")
         if self._still_on_linkedin_job(page):
             raise RuntimeError("Refusing to submit from the LinkedIn job page")
         if self._easy_apply_open(page):
@@ -2499,12 +2702,24 @@ class ApplyEngine:
                 raise RuntimeError(
                     "Still on the LinkedIn job page. Apply with AI needs to click Continue and open the company posting."
                 )
+            self._pause_for_unanswered_required(page)
+            if self._stop_event.is_set():
+                return
             self._wait_for_review(page)
             if self._stop_event.is_set():
                 return
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
+            if self._unanswered_required_fields(page):
+                self._pause_for_unanswered_required(page)
+                if self._stop_event.is_set():
+                    return
+                self._wait_for_review(page)
+                if self._stop_event.is_set():
+                    return
+            if self._unanswered_required_fields(page):
+                raise RuntimeError("Required application questions are still unanswered.")
             self._set(status="submitting", message="Submitting application in the visible browser")
             self._submit(page)
             page.wait_for_timeout(1000)

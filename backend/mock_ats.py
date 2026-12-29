@@ -136,6 +136,26 @@ COMPANY_POSTING_HTML = """
 </body></html>
 """
 
+YESNO_SCRIPT = """
+  <style>
+    .ashby-application-form-question-title._required::after { content: "*"; }
+    .ashby-application-form-input-yesno input[type="checkbox"] { display: none; }
+  </style>
+  <script>
+    document.querySelectorAll('.ashby-application-form-input-yesno').forEach((group) => {
+      group.querySelectorAll('button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          group.querySelectorAll('button').forEach((other) => {
+            other.setAttribute('aria-pressed', other === btn ? 'true' : 'false');
+          });
+          const box = group.querySelector('input[type="checkbox"]');
+          if (box) box.checked = btn.getAttribute('data-option') === 'yes';
+        });
+      });
+    });
+  </script>
+"""
+
 COMPANY_APPLY_HTML = """
 <!doctype html>
 <html><head><title>Company apply</title></head>
@@ -150,11 +170,36 @@ COMPANY_APPLY_HTML = """
     <label>Work authorization <input name="work_authorization" id="work_authorization" /></label>
     <label>Salary expectation <input name="salary" id="salary" /></label>
     <label>Resume <input name="resume" id="resume" type="file" /></label>
+    <div class="ashby-application-form-field-entry">
+      <label class="ashby-application-form-question-title _required">Are you able to work from the New York HQ 4x a week (Mon-Thurs)?</label>
+      <div role="group" class="ashby-application-form-input-yesno">
+        <button type="button" aria-pressed="false" data-option="yes">Yes</button>
+        <button type="button" aria-pressed="false" data-option="no">No</button>
+        <input type="checkbox" tabindex="-1" name="hq_attendance" />
+      </div>
+    </div>
+    <div class="ashby-application-form-field-entry">
+      <label class="ashby-application-form-question-title _required">Are you authorized to work in the United States for any employer?</label>
+      <div role="group" class="ashby-application-form-input-yesno">
+        <button type="button" aria-pressed="false" data-option="yes">Yes</button>
+        <button type="button" aria-pressed="false" data-option="no">No</button>
+        <input type="checkbox" tabindex="-1" name="authorized" />
+      </div>
+    </div>
+    <div class="ashby-application-form-field-entry">
+      <label class="ashby-application-form-question-title _required">Will you now or in the future require visa sponsorship?</label>
+      <div role="group" class="ashby-application-form-input-yesno">
+        <button type="button" aria-pressed="false" data-option="yes">Yes</button>
+        <button type="button" aria-pressed="false" data-option="no">No</button>
+        <input type="checkbox" tabindex="-1" name="sponsorship" />
+      </div>
+    </div>
     <label>Why are you a fit for this cloud role?
       <textarea name="why_fit" id="why_fit"></textarea>
     </label>
     <button type="submit">Submit application</button>
   </form>
+""" + YESNO_SCRIPT + """
 </body></html>
 """
 
