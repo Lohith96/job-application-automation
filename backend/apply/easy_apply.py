@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 from ..profile_contact import national_phone, usable_apply_profile
@@ -189,3 +190,106 @@ def years_option(answer: str, options: list[str]) -> str:
         elif span and float(span.group(1)) <= years <= float(span.group(2)):
             ranged.append(option)
     return ranged[0] if len(ranged) == 1 else ""
+
+
+_DATE_INPUT_TYPES = {"date", "datetime-local", "month", "week"}
+_DATE_FORMAT_HINTS = (
+    ("yyyy-mm-dd", "YYYY-MM-DD"),
+    ("mm/dd/yyyy", "MM/DD/YYYY"),
+    ("dd/mm/yyyy", "DD/MM/YYYY"),
+    ("mm-dd-yyyy", "MM-DD-YYYY"),
+    ("dd-mm-yyyy", "DD-MM-YYYY"),
+    ("mm/yyyy", "MM/YYYY"),
+    ("yyyy-mm", "YYYY-MM"),
+)
+
+
+def date_format_for_control(
+    *,
+    input_type: str = "",
+    placeholder: str = "",
+    pattern: str = "",
+    label: str = "",
+) -> str:
+    typ = (input_type or "").strip().lower()
+    if typ == "datetime-local":
+        return "YYYY-MM-DDTHH:MM"
+    if typ == "month":
+        return "YYYY-MM"
+    if typ == "week":
+        return "YYYY-Www"
+    if typ == "date":
+        return "YYYY-MM-DD"
+    hay = f"{placeholder} {pattern} {label}".lower()
+    for needle, fmt in _DATE_FORMAT_HINTS:
+        if needle in hay:
+            return fmt
+    if re.search(r"\b(mm/dd/yyyy|m/d/yyyy)\b", hay):
+        return "MM/DD/YYYY"
+    if re.search(r"\bdate\b", hay) or "calendar" in hay:
+        return "MM/DD/YYYY"
+    return ""
+
+
+def is_date_control(
+    *,
+    input_type: str = "",
+    placeholder: str = "",
+    pattern: str = "",
+    label: str = "",
+    kind: str = "",
+) -> bool:
+    if (kind or "").lower() == "date":
+        return True
+    if (input_type or "").strip().lower() in _DATE_INPUT_TYPES:
+        return True
+    return bool(date_format_for_control(input_type=input_type, placeholder=placeholder, pattern=pattern, label=label))
+
+
+def parse_date_value(value: str) -> datetime | None:
+    text = re.sub(r"\s+", " ", (value or "").strip())
+    if not text:
+        return None
+    candidates = (
+        "%Y-%m-%d",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%m/%d/%Y",
+        "%m/%d/%y",
+        "%d/%m/%Y",
+        "%m-%d-%Y",
+        "%d-%m-%Y",
+        "%Y/%m/%d",
+        "%m/%Y",
+        "%Y-%m",
+        "%B %d, %Y",
+        "%b %d, %Y",
+        "%d %B %Y",
+        "%d %b %Y",
+    )
+    for fmt in candidates:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def format_date_value(value: str, fmt: str) -> str:
+    parsed = parse_date_value(value)
+    if parsed is None:
+        return ""
+    wanted = (fmt or "YYYY-MM-DD").strip()
+    mapping = {
+        "YYYY-MM-DD": "%Y-%m-%d",
+        "YYYY-MM-DDTHH:MM": "%Y-%m-%dT%H:%M",
+        "MM/DD/YYYY": "%m/%d/%Y",
+        "DD/MM/YYYY": "%d/%m/%Y",
+        "MM-DD-YYYY": "%m-%d-%Y",
+        "DD-MM-YYYY": "%d-%m-%Y",
+        "MM/YYYY": "%m/%Y",
+        "YYYY-MM": "%Y-%m",
+        "YYYY-Www": "%G-W%V",
+    }
+    pattern = mapping.get(wanted, "%Y-%m-%d")
+    return parsed.strftime(pattern)
