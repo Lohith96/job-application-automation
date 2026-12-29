@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,3 +39,11 @@ def profile_path() -> Path:
 
 def config_path() -> Path:
     return Path(os.environ.get("JOBSEARCH_CONFIG", ROOT / "config.json")).expanduser()
+
+
+def headed_context_options(headed: bool) -> dict[str, int]:
+    # Playwright defaults headed Chromium to scale 1. On a Mac Retina display that
+    # makes every screenshot zoom the visible page and then snap it back.
+    if headed and sys.platform == "darwin":
+        return {"device_scale_factor": 2}
+    return {}

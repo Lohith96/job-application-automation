@@ -215,6 +215,16 @@ def test_ashby_apply_for_this_job_control_is_recognized():
         browser.close()
 
 
+def test_headed_mac_browser_uses_retina_scale():
+    from backend.paths import headed_context_options
+
+    assert headed_context_options(False) == {}
+    if __import__("sys").platform == "darwin":
+        assert headed_context_options(True) == {"device_scale_factor": 2}
+    else:
+        assert headed_context_options(True) == {}
+
+
 def test_live_preview_screenshot_keeps_the_viewport():
     from PIL import Image
     from playwright.sync_api import sync_playwright

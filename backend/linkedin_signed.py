@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlencode, urlparse
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
 from .linkedin_client import TIME_FILTERS, JobCard, LinkedInError, parse_detail_html, parse_search_html
-from .paths import DATA_DIR
+from .paths import DATA_DIR, headed_context_options
 
 PROFILE_IN_USE = (
     "The LinkedIn browser is already open from another Studio process. "
@@ -774,6 +774,7 @@ class LinkedInSession:
                 headless=not headed,
                 viewport={"width": 1400, "height": 960},
                 args=["--disable-blink-features=AutomationControlled"],
+                **headed_context_options(headed),
             )
         except Exception as exc:
             if not self._profile_in_use_error(exc):
@@ -785,6 +786,7 @@ class LinkedInSession:
                 headless=not headed,
                 viewport={"width": 1400, "height": 960},
                 args=["--disable-blink-features=AutomationControlled"],
+                **headed_context_options(headed),
             )
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
         try:
