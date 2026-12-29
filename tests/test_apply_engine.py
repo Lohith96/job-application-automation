@@ -1286,6 +1286,49 @@ def test_jazzhr_defaults_are_not_treated_as_answers():
     assert choose_option("6", ["-- No answer --", "0-2 years", "3-5 years", "5+ years"]) == "5+ years"
 
 
+def test_jazzhr_saved_veteran_and_disability_answers_are_selected():
+    from playwright.sync_api import sync_playwright
+
+    html = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <div class="resumator-field-wrapper" id="resumator-eeo-new-veteran">
+          <div class="resumator-label">Veteran status</div>
+          <div class="resumator-input">
+            <input type="radio" name="resumator-eeoc_veteran-value" id="vet1" value="1" /> I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERAN LISTED ABOVE<br>
+            <input type="radio" name="resumator-eeoc_veteran-value" id="vet2" value="2" /> I AM NOT A PROTECTED VETERAN<br>
+            <input type="radio" name="resumator-eeoc_veteran-value" id="vet0" value="0" /> I DON'T WISH TO ANSWER
+          </div>
+        </div>
+        <div class="resumator-field-wrapper">
+          <div class="resumator-label">Voluntary Self-Identification of Disability</div>
+          <div class="resumator-input">
+            <input type="radio" name="resumator-eeoc_disability-value" id="dis1" value="1" /> YES, I HAVE A DISABILITY, OR HAVE HAD ONE IN THE PAST<br>
+            <input type="radio" name="resumator-eeoc_disability-value" id="dis2" value="2" /> NO, I DO NOT HAVE A DISABILITY AND HAVE NOT HAD ONE IN THE PAST<br>
+            <input type="radio" name="resumator-eeoc_disability-value" id="dis0" value="0" /> I DO NOT WANT TO ANSWER
+          </div>
+        </div>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+        veteran = fields["Veteran status"]
+        disability = fields["Voluntary Self-Identification of Disability"]
+        assert "I AM NOT A PROTECTED VETERAN" in (veteran.get("options") or [])
+        assert "NO, I DO NOT HAVE A DISABILITY AND HAVE NOT HAD ONE IN THE PAST" in (disability.get("options") or [])
+        assert ENGINE._fill_easy_apply_field(page, veteran, "I AM NOT A PROTECTED VETERAN")
+        assert ENGINE._fill_easy_apply_field(page, disability, "NO, I DO NOT HAVE A DISABILITY AND HAVE NOT HAD ONE IN THE PAST")
+        assert page.locator("#vet2").is_checked()
+        assert page.locator("#dis2").is_checked()
+        assert not page.locator("#vet1").is_checked()
+        assert not page.locator("#dis1").is_checked()
+        browser.close()
+
+
 def test_jazzhr_name_and_location_fields_are_not_copied_blindly():
     from playwright.sync_api import sync_playwright
     from backend.apply.easy_apply import profile_value_for_field, split_person_name
