@@ -772,17 +772,13 @@ class ApplyEngine:
     def _fill_profile(self, page: Page) -> None:
         profile = load_apply_profile(self._resume_path)
         mapping = [
-            (["name", "full_name", "fullname", "applicant"], profile.get("full_name")),
+            (["full_name", "fullname", "applicant"], profile.get("full_name")),
             (["email", "e-mail"], profile.get("email")),
             (["phone", "mobile", "tel"], profile.get("phone")),
             (["linkedin"], profile.get("linkedin_url")),
-            (["location", "city"], profile.get("location")),
             (["salary", "compensation"], profile.get("salary_expectation")),
-            (["authorization", "work auth", "eligible"], profile.get("work_authorization")),
-            (["relocat"], profile.get("relocation_preferences")),
             (["notice"], profile.get("notice_period")),
             (["website", "portfolio"], profile.get("website")),
-            (["years", "experience"], profile.get("years_of_experience")),
         ]
         inputs = page.locator("input, textarea, select")
         count = inputs.count()
@@ -806,6 +802,7 @@ class ApplyEngine:
                             el.get_attribute("placeholder"),
                             el.get_attribute("aria-label"),
                             el.get_attribute("autocomplete"),
+                            el.get_attribute("placeholder"),
                         ],
                     )
                 ).lower()
@@ -1748,6 +1745,12 @@ class ApplyEngine:
                           if (clean(text) && !optionOnly(text) && !genericPrompt(text)) return clean(text);
                         }
                         const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element, .ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"], .resumator-field-wrapper');
+                        const placeholder = clean(el.getAttribute('placeholder') || '');
+                        const groupedInputs = group ? group.querySelectorAll('input:not([type="hidden"]), textarea, select') : [];
+                        if (placeholder && groupedInputs.length > 1) return placeholder;
+                        const identName = `${el.getAttribute('name') || ''} ${el.id || ''}`.toLowerCase();
+                        if (identName.includes('disability_signature')) return 'Disability signature';
+                        if (identName.includes('disability_date')) return 'Disability date';
                         if (group) {
                           const legend = group.querySelector('legend, [role="heading"], h3, h4, .fb-dash-form-element__label, label.fb-dash-form-element__label, .resumator-label');
                           if (legend && clean(legend.innerText) && !optionOnly(legend.innerText) && !genericPrompt(legend.innerText)) return clean(legend.innerText);
@@ -1910,6 +1913,7 @@ class ApplyEngine:
                           kind: tag === 'select' ? 'select' : (tag === 'textarea' ? 'textarea' : 'text'),
                           name: el.getAttribute('name') || '',
                           label: labelFor(el),
+                          placeholder: clean(el.getAttribute('placeholder') || ''),
                           value: (blankValue(value) || (tag === 'select' && blankValue(rawValue))) ? '' : String(value || '').trim(),
                           options,
                           required: isRequired(el),
@@ -2330,6 +2334,8 @@ class ApplyEngine:
             "questions": [
                 {
                     "question": item.get("label") or item.get("question") or "",
+                    "field": item.get("name") or "",
+                    "placeholder": item.get("placeholder") or "",
                     "kind": item.get("kind") or "text",
                     "options": item.get("options") or [],
                 }
@@ -2391,7 +2397,7 @@ class ApplyEngine:
         for field in pending_fields:
             label = str(field.get("label") or "")
             saved = remembered_answer(label) or str(self._answers.get(label) or "").strip()
-            if self._demographic_field(field) and not saved:
+            if (self._demographic_field(field) or self._willingness_field(field) or self._citizenship_choice_field(field)) and not saved:
                 held.append(field)
                 continue
             askable.append(field)
@@ -2402,7 +2408,7 @@ class ApplyEngine:
         still_pending = list(held)
         for field in askable:
             answer = self._model_answer_for(field, modeled)
-            if self._demographic_field(field) and self._decline_answer(answer):
+            if self._unsupported_model_answer(field, answer):
                 still_pending.append(field)
                 continue
             if answer and self._fill_easy_apply_field(page, field, answer):
@@ -2475,6 +2481,37 @@ class ApplyEngine:
         hay = f"{field.get('label') or ''} {field.get('name') or ''}".lower()
         return any(token in hay for token in ("gender", "race", "ethnicity", "veteran", "disability", "eeo"))
 
+    def _willingness_field(self, field: dict[str, Any] | str) -> bool:
+        hay = field if isinstance(field, str) else f"{field.get('label') or ''} {field.get('name') or ''}"
+        hay = hay.lower()
+        return any(token in hay for token in ("hybrid", "in-office", "in office", "onsite", "on-site", "on site"))
+
+    def _citizenship_choice_field(self, field: dict[str, Any]) -> bool:
+        options = " ".join(str(option).lower() for option in (field.get("options") or []))
+        return "us citizen" in options or "green card" in options or "need sponsorship" in options
+
+    def _location_part_field(self, field: dict[str, Any] | str) -> bool:
+        hay = field if isinstance(field, str) else " ".join(
+            str(field.get(key) or "") for key in ("label", "name", "placeholder")
+        )
+        hay = hay.lower()
+        return any(token in hay for token in ("address", "street", "city", "state", "postal", "zip"))
+
+    def _unsupported_model_answer(self, field: dict[str, Any], answer: str) -> bool:
+        text = str(answer or "").strip()
+        if not text:
+            return True
+        if self._demographic_field(field) or self._willingness_field(field) or self._citizenship_choice_field(field):
+            return True
+        if self._location_part_field(field) and text.lower() in {
+            "united states",
+            "united states of america",
+            "usa",
+            "us",
+        }:
+            return True
+        return False
+
     def _easy_apply_field_answered(self, field: dict[str, Any]) -> bool:
         current = str(field.get("value") or "").strip()
         if self._placeholder_answer(current):
@@ -2492,11 +2529,24 @@ class ApplyEngine:
 
     def _known_easy_apply_answer(self, field: dict[str, Any], profile: dict[str, Any]) -> str:
         label = str(field.get("label") or "").strip()
+        hay = " ".join(
+            part
+            for part in (
+                label,
+                str(field.get("name") or ""),
+                str(field.get("placeholder") or ""),
+            )
+            if part
+        )
         known = (
             self._known_answer(label, profile)
-            or profile_value_for_field(label, profile)
-            or self._profile_answer(label, profile)
+            or profile_value_for_field(hay, profile)
+            or self._profile_answer(hay, profile)
         )
+        if not known and not self._citizenship_choice_field(field):
+            hay_l = hay.lower()
+            if "authoriz" in hay_l or "work auth" in hay_l:
+                known = str(profile.get("work_authorization") or "")
         options = [str(option).strip() for option in (field.get("options") or []) if str(option).strip()]
         if known and options:
             mapped = choose_option(known, options)
@@ -2746,6 +2796,8 @@ class ApplyEngine:
             if not auth or auth.lower() == "authorized to work in the united states":
                 return ""
             return auth
+        if self._willingness_field(q):
+            return ""
         if "relocat" in q:
             return str(profile.get("relocation_preferences") or "")
         if "salary" in q or "compensation" in q:
@@ -3088,16 +3140,16 @@ class ApplyEngine:
         profile = load_apply_profile(self._resume_path)
         label = (field or "").lower()
         known = ""
-        if "location" in label or "city" in label:
-            known = str(profile.get("location") or "")
+        if "location" in label or "city" in label or "address" in label or "state" in label or "postal" in label:
+            known = profile_value_for_field(label, profile)
         elif "email" in label:
             known = str(profile.get("email") or "")
         elif "phone" in label:
             known = str(profile.get("phone") or "")
         elif "linkedin" in label:
             known = str(profile.get("linkedin_url") or "")
-        elif "name" in label:
-            known = str(profile.get("full_name") or "")
+        elif "first" in label or "last" in label or "name" in label:
+            known = profile_value_for_field(label, profile)
         proposed = str(proposed or "").strip()
         if known and (not proposed or proposed.lower() == known.lower()):
             return known
