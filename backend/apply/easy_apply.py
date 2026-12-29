@@ -61,38 +61,70 @@ def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
     return ""
 
 
+def _norm_choice(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _choice_starts_with(label: str, answer: str) -> bool:
+    hay = _norm_choice(label)
+    wanted = _norm_choice(answer)
+    if not hay or not wanted:
+        return False
+    return hay == wanted or hay.startswith(wanted + ",") or hay.startswith(wanted + " ")
+
+
 def option_matches(label: str, option: str) -> bool:
-    hay = re.sub(r"\s+", " ", (label or "").strip().lower())
-    wanted = re.sub(r"\s+", " ", (option or "").strip().lower())
+    hay = _norm_choice(label)
+    wanted = _norm_choice(option)
     if not hay or not wanted:
         return False
     if hay == wanted:
         return True
-    if len(hay) > 40:
+    if _choice_starts_with(hay, wanted) or _choice_starts_with(wanted, hay):
+        return True
+    # Keep short Yes/No matching, but do not treat a long question as a choice label.
+    if len(hay) > 80 or len(wanted) > 80:
+        return False
+    if len(hay) > 40 and len(wanted) > 40:
         return False
     return bool(re.search(rf"\b{re.escape(wanted)}\b", hay))
 
 
 def choose_option(answer: str, options: list[str]) -> str:
-    wanted = (answer or "").strip().lower()
+    wanted = _norm_choice(answer)
     if not wanted:
         return ""
     cleaned = [str(option).strip() for option in options if str(option).strip()]
-    for option in cleaned:
-        if option.lower() == wanted:
-            return option
-    for option in cleaned:
+    exact = [option for option in cleaned if option.lower() == wanted]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return ""
+    usable = [
+        option
+        for option in cleaned
+        if ":" not in option.lower() and not option.lower().startswith("urn")
+    ]
+    prefix = [option for option in usable if _choice_starts_with(option, wanted)]
+    if len(prefix) == 1:
+        return prefix[0]
+    if len(prefix) > 1:
+        return ""
+    contained = []
+    for option in usable:
         lowered = option.lower()
-        if ":" in lowered or lowered.startswith("urn"):
-            continue
         if re.search(rf"\b{re.escape(wanted)}\b", lowered) or re.search(rf"\b{re.escape(lowered)}\b", wanted):
-            return option
-    if wanted in {"yes", "y", "true"} or wanted.startswith("authorized") or "authorized to work" in wanted:
-        for option in cleaned:
-            if option.lower() in {"yes", "y", "true"}:
-                return option
-    if wanted in {"no", "n", "false"} or "not authorized" in wanted:
-        for option in cleaned:
-            if option.lower() in {"no", "n", "false"}:
-                return option
+            contained.append(option)
+    if len(contained) == 1:
+        return contained[0]
+    if len(contained) > 1:
+        return ""
+    yes_no = wanted in {"yes", "y", "true"} or wanted.startswith("authorized") or "authorized to work" in wanted
+    no_no = wanted in {"no", "n", "false"} or "not authorized" in wanted
+    if yes_no:
+        matches = [option for option in usable if option.lower() in {"yes", "y", "true"} or _choice_starts_with(option, "yes")]
+        return matches[0] if len(matches) == 1 else ""
+    if no_no:
+        matches = [option for option in usable if option.lower() in {"no", "n", "false"} or _choice_starts_with(option, "no")]
+        return matches[0] if len(matches) == 1 else ""
     return ""
