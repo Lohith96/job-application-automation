@@ -54,6 +54,21 @@ JSON shape:
 {"decision":"fix_field","field":"Location","value":"","click":"","reason":""}
 """
 
+APPLY_ACTION_PROMPT = """You decide the next Apply action from the current job page.
+Rules:
+- Return JSON only, no markdown.
+- Read the goal, page text, and visible controls.
+- Choose one action: click, fill, upload, ask_user, wait, or stop.
+- Click only a control that is listed on the page.
+- To open an application, click Apply, Apply Now, Apply for this Job, or Application.
+- Do not click Back, Back to Jobs, Share, or Submit.
+- Do not submit the application. Filling and review happen before any submit.
+- Do not invent a field value. Use only the profile or resume.
+- If the application form is already visible, use wait.
+JSON shape:
+{"action":"click","target":"Apply Now","value":"","reason":""}
+"""
+
 SUGGEST_PROMPT = """You write resume suggestions from the JOB DESCRIPTION as full resume bullets, not short skill-line rewrites.
 Goal: give the candidate several complete bullets they can add or use to replace a weaker line.
 Rules:

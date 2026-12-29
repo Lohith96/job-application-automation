@@ -14,7 +14,7 @@ from typing import Any, Callable
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
 from ..ai.adapter import AIAdapter, AIError, PasteRequired
-from ..ai.payload import APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, clean_jd_text, extract_json_object
+from ..ai.payload import APPLY_ACTION_PROMPT, APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, clean_jd_text, extract_json_object
 from ..db import daily_apply_count, get_job, increment_daily_apply, log_apply_event, update_job
 from ..linkedin_signed import SESSION, is_linkedin_url
 from ..paths import DATA_DIR, headed_context_options
@@ -662,6 +662,8 @@ class ApplyEngine:
                 typ = (el.get_attribute("type") or "").lower()
                 if typ in {"hidden", "submit", "button", "file", "checkbox", "radio"}:
                     continue
+                if not el.is_visible():
+                    continue
                 if self._non_application_field(el):
                     continue
                 ident = " ".join(
@@ -987,14 +989,24 @@ class ApplyEngine:
         try:
             if page.locator("input[type='password']").count():
                 return False
-            if page.locator("form#apply-form, form[action*='apply']").count():
-                return True
-            if page.locator("#_systemfield_name, #_systemfield_email, #_systemfield_resume, .ashby-application-form-field-entry").count():
-                return True
+            forms = page.locator("form#apply-form, form[action*='apply']")
+            for i in range(forms.count()):
+                try:
+                    if forms.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+            markers = page.locator("#_systemfield_name, #_systemfield_email, #_systemfield_resume, .ashby-application-form-field-entry")
+            for i in range(markers.count()):
+                try:
+                    if markers.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
             files = page.locator("input[type='file']")
             for i in range(files.count()):
                 try:
-                    if files.nth(i).evaluate("e => !!e.closest('form')"):
+                    if files.nth(i).is_visible() and files.nth(i).evaluate("e => !!e.closest('form')"):
                         return True
                 except Exception:
                     continue
@@ -1454,6 +1466,12 @@ class ApplyEngine:
             page = self._click_continue_handoff(page)
             self._capture_live(page)
         self._dismiss_cookie_banner(page)
+        if not self._has_application_form(page):
+            page = self._follow_model_actions(
+                page,
+                "Open the application form for this job. Do not leave this job posting. Do not submit an application.",
+            )
+            self._capture_live(page)
         if not self._has_application_form(page):
             page = self._click_apply_button(page)
             self._capture_live(page)
@@ -2699,6 +2717,98 @@ class ApplyEngine:
                 "application received",
             )
         )
+
+    def _page_snapshot(self, page: Page) -> dict[str, Any]:
+        controls: list[str] = []
+        fields: list[str] = []
+        try:
+            controls = page.evaluate(
+                """() => {
+                  const text = (el) => (el.innerText || el.getAttribute('aria-label') || el.value || '').replace(/\\s+/g, ' ').trim();
+                  return [...document.querySelectorAll('a, button, [role="button"], [role="tab"]')]
+                    .filter((el) => el.getClientRects().length && text(el))
+                    .map((el) => text(el).slice(0, 80))
+                    .slice(0, 30);
+                }"""
+            ) or []
+        except Exception:
+            controls = []
+        try:
+            fields = page.evaluate(
+                """() => [...document.querySelectorAll('input, textarea, select')]
+                  .filter((el) => el.getClientRects().length && el.type !== 'hidden')
+                  .map((el) => (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || el.id || el.type || '').trim())
+                  .filter(Boolean)
+                  .slice(0, 30)"""
+            ) or []
+        except Exception:
+            fields = []
+        return {
+            "url": page.url or "",
+            "text": self._page_body(page)[:4000],
+            "controls": controls,
+            "fields": fields,
+        }
+
+    def _ask_model_for_action(self, page: Page, goal: str) -> dict[str, Any]:
+        cfg = load_config()
+        provider = str(cfg.get("ai_provider") or "paste")
+        if provider == "paste":
+            return {}
+        snapshot = self._page_snapshot(page)
+        payload = {
+            "task": "decide_apply_action",
+            "goal": goal,
+            "url": snapshot["url"],
+            "page": snapshot["text"],
+            "controls": snapshot["controls"],
+            "fields": snapshot["fields"],
+        }
+        prompt = APPLY_ACTION_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
+        try:
+            raw = AIAdapter(provider).complete(prompt)
+            data = extract_json_object(raw)
+        except (PasteRequired, AIError, ValueError, Exception):
+            return {}
+        if isinstance(data, dict):
+            log_apply_event(self.state.job_id, "ai_action", json.dumps(data)[:500])
+            return data
+        return {}
+
+    def _perform_model_action(self, page: Page, decision: dict[str, Any]) -> bool:
+        action = str(decision.get("action") or "").strip().lower()
+        target = str(decision.get("target") or "").strip()
+        blocked = ("submit", "back to jobs", "back to job", "share job", "share")
+        if action == "click":
+            if not target or any(word in target.lower() for word in blocked):
+                return False
+            self._set(status="opening", message=f"AI chose to click {target}")
+            return self._click_named_control(page, target)
+        if action == "wait":
+            page.wait_for_timeout(500)
+            return True
+        return False
+
+    def _follow_model_actions(self, page: Page, goal: str) -> Page:
+        for _ in range(4):
+            if self._has_application_form(page) or self._easy_apply_open(page):
+                return page
+            decision = self._ask_model_for_action(page, goal)
+            if not decision:
+                return page
+            if str(decision.get("action") or "").lower() in {"stop", "ask_user"}:
+                return page
+            before = page.url or ""
+            if not self._perform_model_action(page, decision):
+                return page
+            page.wait_for_timeout(600)
+            if (page.url or "") != before:
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+            self._capture_live(page)
+        return page
 
     def _page_problem(self, page: Page) -> str:
         text = self._page_body(page)

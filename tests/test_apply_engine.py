@@ -215,6 +215,42 @@ def test_ashby_apply_for_this_job_control_is_recognized():
         browser.close()
 
 
+def test_hidden_job_form_asks_ai_to_click_apply_now():
+    from playwright.sync_api import sync_playwright
+    from backend.settings_store import save_config
+
+    save_config({"ai_provider": "mock"})
+    html = """
+    <html><body>
+      <a href="/jobs">Back to Jobs</a>
+      <h1>Sr Platform Engineer</h1>
+      <p>About the job</p>
+      <a href="#" onclick="document.getElementById('apply-form').hidden=false; return false;">Apply Now</a>
+      <form id="apply-form" action="/apply/jobs/details/example" hidden>
+        <label>Email <input name="email" type="email" /></label>
+        <label>Resume <input name="resume" type="file" /></label>
+      </form>
+    </body></html>
+    """
+    previous_job = ENGINE.state.job_id
+    ENGINE.state.job_id = "hidden-apply-now"
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            assert not ENGINE._has_application_form(page)
+            page = ENGINE._follow_model_actions(
+                page,
+                "Open the application form for this job. Do not leave this job posting. Do not submit an application.",
+            )
+            assert ENGINE._has_application_form(page)
+            assert page.locator("input[name='email']").is_visible()
+            browser.close()
+    finally:
+        ENGINE.state.job_id = previous_job
+
+
 def test_form_correction_is_not_treated_as_submitted():
     from playwright.sync_api import sync_playwright
     from backend.ai.adapter import AIAdapter
