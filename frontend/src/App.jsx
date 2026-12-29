@@ -10,6 +10,16 @@ const VIEWS = [
 
 const INITIAL_NAV = { view: "fetch", selectedId: null };
 
+const APPLY_STEPS = ["Open", "Fill", "Review", "Submit"];
+
+function applyStage(status) {
+  if (status === "opening" || status === "checking") return 0;
+  if (status === "uploading" || status === "filling" || status === "questions" || status === "paused") return 1;
+  if (status === "review") return 2;
+  if (status === "submitting" || status === "applied") return 3;
+  return -1;
+}
+
 function normalizeNav(nav) {
   const view = VIEWS.some(([id]) => id === nav?.view) ? nav.view : "fetch";
   const selectedId = nav?.selectedId ? String(nav.selectedId) : null;
@@ -1528,7 +1538,24 @@ export default function App() {
 
             {applyState && (
               <div className="card stack" ref={applyReviewRef}>
-                <h3>Apply status: {applyState.status}</h3>
+                <div className="apply-status-head">
+                  <h3>Apply status</h3>
+                  <span className={"status-pill status-" + applyState.status}>{applyState.status}</span>
+                </div>
+                <ol className="stepper">
+                  {APPLY_STEPS.map((step, index) => {
+                    const stage = applyStage(applyState.status);
+                    const done = applyState.status === "applied" || (stage >= 0 && index < stage);
+                    const current = applyState.status !== "applied" && stage === index;
+                    const klass = done ? "done" : current ? "current" : "";
+                    return (
+                      <li key={step} className={klass}>
+                        <span className="dot">{done ? "✓" : index + 1}</span>
+                        {step}
+                      </li>
+                    );
+                  })}
+                </ol>
                 <p>{applyState.message}</p>
                 {applyState.live_stamp ? (
                   <div className="stack">
@@ -1547,7 +1574,7 @@ export default function App() {
                 )}
                 {applyState.status === "paused" && (
                   <button className="btn teal" onClick={() => api.applyResume().then(setApplyState)}>
-                    Resume after sign-in
+                    {applyState.wall === "manual" ? "Resume" : "Resume after sign-in"}
                   </button>
                 )}
                 {applyState.status === "review" && (
