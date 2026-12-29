@@ -2080,6 +2080,9 @@ class ApplyEngine:
         pending: list[dict[str, Any]] = []
         for field in self._read_easy_apply_fields(page):
             label = str(field.get("label") or "").strip()
+            if self._saved_choice_missing(field):
+                pending.append(field)
+                continue
             if not label or not self._field_must_be_answered(field):
                 continue
             if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
@@ -2186,7 +2189,13 @@ class ApplyEngine:
                               }
                               const wrap = e.closest('label');
                               if (wrap && clean(wrap.innerText)) return clean(wrap.innerText);
-                              return clean(e.getAttribute('aria-label') || (e.nextElementSibling && e.nextElementSibling.innerText) || e.value || '');
+                              const aria = clean(e.getAttribute('aria-label'));
+                              if (aria) return aria;
+                              if (e.nextElementSibling && clean(e.nextElementSibling.innerText)) return clean(e.nextElementSibling.innerText);
+                              const follower = e.nextSibling;
+                              if (follower && follower.nodeType === 3 && clean(follower.textContent)) return clean(follower.textContent);
+                              const value = clean(e.value);
+                              return value && value.toLowerCase() !== 'on' ? value : '';
                             }"""
                         )
                     except Exception:
@@ -2248,9 +2257,13 @@ class ApplyEngine:
                         clicked = False
                 if not clicked:
                     try:
-                        matched.click(timeout=3000, force=True)
+                        matched.check(timeout=3000, force=True)
+                        clicked = True
                     except Exception:
-                        pass
+                        try:
+                            matched.click(timeout=3000, force=True)
+                        except Exception:
+                            pass
                 page.wait_for_timeout(200)
                 if not self._radio_accepted(matched):
                     try:
@@ -2583,6 +2596,9 @@ class ApplyEngine:
             if self._saved_answer_differs(field):
                 pending.append(field)
                 continue
+            if self._saved_choice_missing(field):
+                pending.append(field)
+                continue
             if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
                 continue
             pending.append(field)
@@ -2603,6 +2619,15 @@ class ApplyEngine:
             return True
         mapped = choose_option(known, list(field.get("options") or [])) or known
         return not (option_matches(current, mapped) or option_matches(current, known) or current.lower() == known.lower())
+
+    def _saved_choice_missing(self, field: dict[str, Any]) -> bool:
+        if str(field.get("kind") or "") not in {"radio", "select"}:
+            return False
+        label = str(field.get("label") or "").strip()
+        known = remembered_answer(label) or str(self._answers.get(label) or "").strip()
+        if not known:
+            return False
+        return not self._easy_apply_field_answered(field)
 
     def _optional_choice_can_stay(self, field: dict[str, Any]) -> bool:
         if field.get("yesno") or str(field.get("kind") or "") != "checkbox":
