@@ -13,7 +13,7 @@ import httpx
 from ..ats_gaps import build_jd_suggestions
 from ..paths import DATA_DIR
 from ..settings_store import load_config
-from .payload import APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
+from .payload import APPLY_ACTION_PROMPT, APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
 
 CHATGPT_ATTACHMENT_INSTRUCTION = (
     "Follow the instructions in the attached text. Return only the JSON object, with no markdown."
@@ -154,6 +154,8 @@ class AIAdapter:
             return json.dumps(self._mock_apply_answers(payload))
         if payload.get("task") == "decide_apply_error":
             return json.dumps(self._mock_apply_error(payload))
+        if payload.get("task") == "decide_apply_action":
+            return json.dumps(self._mock_apply_action(payload))
         if payload.get("task") == "suggest_resume_changes":
             original = payload.get("original") if isinstance(payload.get("original"), dict) else None
             built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
@@ -293,7 +295,19 @@ class AIAdapter:
             "reason": "The page error needs a person to review it.",
         }
 
+    def _mock_apply_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        controls = [str(item).strip() for item in (payload.get("controls") or []) if str(item).strip()]
+        fields = [str(item).strip().lower() for item in (payload.get("fields") or []) if str(item).strip()]
+        if any(token in field for field in fields for token in ("email", "first name", "full name", "resume")):
+            return {"action": "wait", "target": "", "value": "", "reason": "The application form is already visible."}
+        for label in ("Apply Now", "Apply for this Job", "Application", "Apply"):
+            if any(item.lower() == label.lower() for item in controls):
+                return {"action": "click", "target": label, "value": "", "reason": "The application form is not open yet."}
+        return {"action": "stop", "target": "", "value": "", "reason": "No application control is visible."}
+
     def _system_prompt(self, prompt: str) -> str:
+        if "decide_apply_action" in prompt:
+            return APPLY_ACTION_PROMPT
         if "decide_apply_error" in prompt:
             return APPLY_ERROR_PROMPT
         if "answer_application_questions" in prompt:
