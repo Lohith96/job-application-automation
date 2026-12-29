@@ -450,6 +450,129 @@ def test_hidden_ashby_recaptcha_is_not_a_wall(fixture_resume, tmp_path):
     assert state["wall"] == "captcha", state
 
 
+def test_solved_captcha_checkbox_is_not_a_wall():
+    from playwright.sync_api import sync_playwright
+
+    unchecked = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <input name="full_name" />
+        <p>I'm not a robot</p>
+        <textarea name="g-recaptcha-response"></textarea>
+      </form>
+    </body></html>
+    """
+    solved = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <input name="full_name" />
+        <p>I'm not a robot</p>
+        <textarea name="g-recaptcha-response">solved-token</textarea>
+      </form>
+    </body></html>
+    """
+    expired = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <input name="full_name" />
+        <p>I'm not a robot</p>
+        <p>Verification expired. Check the checkbox again.</p>
+        <textarea name="g-recaptcha-response">solved-token</textarea>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(unchecked)
+        assert ENGINE._visible_captcha_challenge(page)
+        page.set_content(solved)
+        assert not ENGINE._visible_captcha_challenge(page)
+        page.set_content(expired)
+        assert ENGINE._visible_captcha_challenge(page)
+        browser.close()
+
+
+def test_solved_form_captcha_resume_fills_name(fixture_resume, tmp_path):
+    init_db()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
+    save_profile(
+        {
+            "full_name": "Casey Applicant",
+            "email": "casey.applicant@apply.test",
+            "phone": "+1 (415) 014-8821",
+            "location": "United States",
+            "requires_sponsorship": False,
+            "salary_expectation": "160000",
+        }
+    )
+    port = _free_port()
+    app = create_mock_ats()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+    resume_copy = tmp_path / "Lohith_resume_Mock_Senior_Cloud_Engineer.docx"
+    resume_copy.write_bytes(Path(fixture_resume).read_bytes())
+    upsert_job(
+        {
+            "job_id": "apply-captcha-form",
+            "company": "Mock",
+            "role": "Senior Cloud Engineer",
+            "url": f"http://127.0.0.1:{port}/captcha-form",
+            "jd_snapshot": "Senior Cloud Engineer",
+            "status": "resume_approved",
+            "saved_resume_path": str(resume_copy),
+        }
+    )
+    ENGINE.start(
+        job_id="apply-captcha-form",
+        apply_url=f"http://127.0.0.1:{port}/captcha-form",
+        resume_path=str(resume_copy),
+        jd_text="Senior Cloud Engineer",
+        headless=True,
+    )
+    deadline = time.time() + 20
+    state = ENGINE.snapshot()
+    while time.time() < deadline:
+        state = ENGINE.snapshot()
+        if state["status"] in {"paused", "error", "questions", "review"}:
+            break
+        time.sleep(0.2)
+    try:
+        assert state["status"] == "paused", state
+        assert state["wall"] == "captcha", state
+        ENGINE.run_on_page(
+            lambda page: page.evaluate(
+                "() => { document.querySelector('#g-recaptcha-response').value = 'solved-token'; }"
+            )
+        )
+        ENGINE.resume_after_user()
+        filled = ""
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            state = ENGINE.snapshot()
+            if state["status"] in {"questions", "review", "error", "applied"}:
+                break
+            time.sleep(0.2)
+        filled = ENGINE.run_on_page(lambda page: page.input_value("#full_name"))
+        assert filled, state
+        assert state["status"] != "paused", state
+        assert state["status"] != "applied", state
+    finally:
+        try:
+            ENGINE.stop()
+        except Exception:
+            pass
+        server.should_exit = True
+
+
 def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
     init_db()
     stored = answers_path()

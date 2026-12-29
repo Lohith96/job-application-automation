@@ -48,6 +48,25 @@ CAPTCHA_HTML = """
 </body></html>
 """
 
+CAPTCHA_FORM_HTML = """
+<!doctype html>
+<html><head><title>Apply</title></head>
+<body>
+  <h1>Apply for Senior Cloud Engineer</h1>
+  <form id="apply-form" method="post" action="/apply" enctype="multipart/form-data">
+    <label>Full name <input name="full_name" id="full_name" /></label>
+    <label>Email <input name="email" id="email" type="email" /></label>
+    <label>Phone <input name="phone" id="phone" /></label>
+    <label>Resume <input name="resume" id="resume" type="file" /></label>
+    <p>Human Check</p>
+    <p>I'm not a robot</p>
+    <iframe src="/recaptcha/anchor" title="reCAPTCHA" width="304" height="78"></iframe>
+    <textarea name="g-recaptcha-response" id="g-recaptcha-response" style="display:none"></textarea>
+    <button type="submit">Submit Application</button>
+  </form>
+</body></html>
+"""
+
 APPLY_HTML = """
 <!doctype html>
 <html><head><title>Apply</title></head>
@@ -502,6 +521,10 @@ def create_mock_ats() -> FastAPI:
     @app.get("/captcha", response_class=HTMLResponse)
     def captcha_page():
         return CAPTCHA_HTML
+
+    @app.get("/captcha-form", response_class=HTMLResponse)
+    def captcha_form_page():
+        return CAPTCHA_FORM_HTML
 
     @app.get("/recaptcha/{name}", response_class=HTMLResponse)
     def recaptcha_frame(name: str):
