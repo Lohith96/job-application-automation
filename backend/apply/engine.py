@@ -375,19 +375,11 @@ class ApplyEngine:
         shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_live.png"
         shot.parent.mkdir(parents=True, exist_ok=True)
         try:
-            root = self._easy_apply_root(page)
-            form = page.locator("form").first
-            if root is not None:
-                root.screenshot(path=str(shot))
-            elif form.count():
-                form.screenshot(path=str(shot))
-            else:
-                page.screenshot(path=str(shot), full_page=False)
+            # Viewport capture only. Element screenshots of a tall form resize the
+            # headed Chromium page and make the visible window flicker.
+            page.screenshot(path=str(shot), full_page=False)
         except Exception:
-            try:
-                page.screenshot(path=str(shot), full_page=False)
-            except Exception:
-                return
+            return
         try:
             digest = hashlib.sha256(shot.read_bytes()).hexdigest()
         except Exception:
