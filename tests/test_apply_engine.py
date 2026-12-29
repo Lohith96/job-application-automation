@@ -9,7 +9,7 @@ from pathlib import Path
 import uvicorn
 
 from backend.apply.answers import answers_path, load_answers
-from backend.apply.easy_apply import choose_option, is_linkedin_easy_apply_url, national_phone, option_matches, profile_value_for_field
+from backend.apply.easy_apply import choose_option, is_date_control, is_linkedin_easy_apply_url, national_phone, option_matches, profile_value_for_field
 from backend.apply.engine import ENGINE, detect_wall, linkedin_job_id, uses_shared_linkedin_browser
 from backend.profile_contact import usable_apply_profile
 from backend.linkedin_signed import SESSION, is_linkedin_url
@@ -218,7 +218,9 @@ def test_ashby_apply_for_this_job_control_is_recognized():
 def test_hidden_job_form_asks_ai_to_click_apply_now():
     from playwright.sync_api import sync_playwright
     from backend.settings_store import save_config
+    from backend.db import init_db
 
+    init_db()
     save_config({"ai_provider": "mock"})
     html = """
     <html><body>
@@ -1527,4 +1529,174 @@ def test_page_decision_and_field_verify_use_saved_answers():
         ENGINE._resume_path = previous_resume
         ENGINE._stop_event.clear()
         ENGINE._answers = {}
+
+
+def test_date_word_in_label_does_not_turn_choices_or_prose_into_dates():
+    assert not is_date_control(label="Can you start on the date we requested?", kind="select")
+    assert not is_date_control(label="Describe your start date and notice", kind="textarea")
+    assert is_date_control(label="Earliest start date", kind="text")
+    assert is_date_control(input_type="date")
+
+
+def test_workday_widgets_are_read_filled_and_navigated():
+    from playwright.sync_api import sync_playwright
+    from backend.apply import workday
+
+    html = """
+    <html><body>
+      <div data-automation-id="applyFlowPage">
+        <div data-automation-id="progressBarActiveStep">Current Step 1 of 2 My Information</div>
+        <div data-automation-id="formField-legalNameSection_firstName">
+          <label>First Name*</label>
+          <input name="legalNameSection_firstName" />
+        </div>
+        <div data-automation-id="formField-country">
+          <label>Country*</label>
+          <button type="button" aria-haspopup="listbox" id="country-btn">Select One</button>
+          <ul role="listbox" id="country-list" hidden>
+            <li role="option">United States of America</li>
+            <li role="option">Canada</li>
+          </ul>
+        </div>
+        <div data-automation-id="formField-source">
+          <label>How Did You Hear About Us?</label>
+          <div data-automation-id="multiSelectContainer">
+            <input data-automation-id="searchBox" />
+            <div data-automation-id="promptOption" hidden>LinkedIn</div>
+          </div>
+        </div>
+        <div data-automation-id="formField-startDate">
+          <label>Available Start Date</label>
+          <div data-automation-id="dateInputWrapper">
+            <input data-automation-id="dateSectionMonth-input" />
+            <input data-automation-id="dateSectionDay-input" />
+            <input data-automation-id="dateSectionYear-input" />
+          </div>
+        </div>
+        <button type="button" data-automation-id="pageFooterNextButton" id="next-btn">Save and Continue</button>
+      </div>
+      <script>
+        const countryBtn = document.getElementById('country-btn');
+        const countryList = document.getElementById('country-list');
+        countryBtn.addEventListener('click', () => {
+          countryList.hidden = !countryList.hidden;
+        });
+        countryList.querySelectorAll('[role=option]').forEach((opt) => {
+          opt.addEventListener('click', () => {
+            countryBtn.textContent = opt.textContent;
+            countryList.hidden = true;
+          });
+        });
+        const multi = document.querySelector('[data-automation-id="multiSelectContainer"]');
+        const search = multi.querySelector('[data-automation-id="searchBox"]');
+        const prompt = multi.querySelector('[data-automation-id="promptOption"]');
+        const showPrompt = () => { prompt.hidden = false; };
+        search.addEventListener('input', showPrompt);
+        search.addEventListener('keydown', (event) => { if (event.key === 'Enter') showPrompt(); });
+        prompt.addEventListener('click', () => {
+          if (![...multi.querySelectorAll('[data-automation-id="selectedItem"]')].some((chip) => chip.textContent === 'LinkedIn')) {
+            const chip = document.createElement('div');
+            chip.setAttribute('data-automation-id', 'selectedItem');
+            chip.textContent = 'LinkedIn';
+            multi.appendChild(chip);
+          }
+          prompt.hidden = true;
+          search.value = '';
+        });
+        document.getElementById('next-btn').addEventListener('click', () => {
+          document.querySelector('[data-automation-id="progressBarActiveStep"]').textContent = 'Current Step 2 of 2 Review';
+          document.getElementById('next-btn').textContent = 'Submit';
+        });
+      </script>
+    </body></html>
+    """
+    previous_resume = ENGINE._resume_path
+    ENGINE._resume_path = str(Path(__file__).resolve().parent.parent / "fixtures" / "sample_resume.docx")
+    ENGINE._wd_options = {}
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            workday_only = workday.read_fields(page)
+            assert len(workday_only) == 3
+            fields = ENGINE._read_easy_apply_fields(page)
+            assert len(fields) == 4
+            by_label = {str(field.get("label") or ""): field for field in fields}
+            assert by_label["First Name"]["required"] is True
+            assert by_label["First Name"]["kind"] == "text"
+            assert by_label["Country"]["required"] is True
+            assert by_label["Country"]["kind"] == "select"
+            assert by_label["Country"]["options"] == ["United States of America", "Canada"]
+            assert by_label["How Did You Hear About Us?"]["kind"] == "select"
+            assert by_label["Available Start Date"]["kind"] == "date"
+            assert by_label["Available Start Date"]["format"] == "MM/DD/YYYY"
+            assert ENGINE._fill_easy_apply_field(page, by_label["First Name"], "Casey")
+            fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert ENGINE._fill_easy_apply_field(page, fields["Country"], "United States of America")
+            assert ENGINE._fill_easy_apply_field(page, fields["How Did You Hear About Us?"], "LinkedIn")
+            assert ENGINE._fill_easy_apply_field(page, fields["Available Start Date"], "2027-01-05")
+            filled = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert filled["First Name"]["value"] == "Casey"
+            assert filled["Country"]["value"] == "United States of America"
+            assert filled["How Did You Hear About Us?"]["value"] == "LinkedIn"
+            assert filled["Available Start Date"]["value"] == "01/05/2027"
+            assert workday.step_title(page) == "My Information"
+            assert workday.click_next(page) == "Save and Continue"
+            assert workday.is_review_step(page) is True
+            assert workday.click_next(page) == ""
+            ENGINE._read_easy_apply_fields(page)
+            ENGINE._read_easy_apply_fields(page)
+            keys = page.evaluate("() => [...document.querySelectorAll('[data-wd-key]')].map((el) => el.getAttribute('data-wd-key'))")
+            assert len(keys) == len(set(keys))
+            browser.close()
+    finally:
+        ENGINE._resume_path = previous_resume
+        ENGINE._wd_options = {}
+
+
+def test_rejected_format_is_sent_to_the_ai_and_refilled():
+    from playwright.sync_api import sync_playwright
+    from backend.settings_store import save_config
+
+    save_config({"ai_provider": "mock"})
+    html = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <div class="field">
+          <label for="phone">Mobile phone</label>
+          <input id="phone" name="phone" />
+          <div role="alert" id="phone-error" hidden>Enter a 10-digit phone number</div>
+        </div>
+      </form>
+      <script>
+        const input = document.getElementById('phone');
+        const alert = document.getElementById('phone-error');
+        const sync = () => {
+          const ok = /^\\d{10}$/.test(input.value);
+          if (ok) {
+            input.removeAttribute('aria-invalid');
+            alert.hidden = true;
+          } else if (input.value) {
+            input.setAttribute('aria-invalid', 'true');
+            alert.hidden = false;
+          }
+        };
+        input.addEventListener('input', sync);
+        input.addEventListener('change', sync);
+      </script>
+    </body></html>
+    """
+    ENGINE._repairing = False
+    ENGINE._repair_tries = {}
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+        phone = fields.get("Mobile phone") or next(iter(fields.values()))
+        ENGINE._fill_easy_apply_field(page, phone, "+1 (555) 123-4567")
+        assert page.input_value("#phone") == "5551234567"
+        assert ENGINE._field_error_text(page, phone) == ""
+        browser.close()
 
