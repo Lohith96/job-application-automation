@@ -19,6 +19,7 @@ from ..ai.payload import (
     APPLY_ERROR_PROMPT,
     APPLY_PAGE_PROMPT,
     APPLY_QUESTIONS_PROMPT,
+    APPLY_REPAIR_PROMPT,
     APPLY_VERIFY_PROMPT,
     clean_jd_text,
     extract_json_object,
@@ -29,6 +30,7 @@ from ..paths import DATA_DIR, headed_context_options
 from ..resume_docx import parse_resume
 from ..settings_store import load_config, load_profile
 from .answers import load_answers, normalize_question, remember_answers, remembered_answer
+from . import workday
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
     choose_option,
@@ -168,6 +170,10 @@ class ApplyEngine:
         self._apply_done.set()
         self._consulting = False
         self._completing_fields = False
+        self._verify_asked: dict[str, int] = {}
+        self._wd_options: dict[str, list[str]] = {}
+        self._repairing = False
+        self._repair_tries: dict[str, int] = {}
 
     def run_on_page(self, fn: Callable[[Page], Any], timeout: float = 30.0) -> Any:
         """Run a callback on the Playwright thread while a session is paused or active."""
@@ -195,6 +201,12 @@ class ApplyEngine:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return self.state.to_dict()
+
+    def _safe_log(self, event: str, detail: str = "") -> None:
+        try:
+            log_apply_event(self.state.job_id, event, detail)
+        except Exception:
+            pass
 
     def _set(self, **kwargs: Any) -> None:
         with self._lock:
@@ -232,6 +244,10 @@ class ApplyEngine:
         self._resume_path = resume_path
         self._jd = jd_text
         self._answers = answers or {}
+        self._verify_asked = {}
+        self._wd_options = {}
+        self._repairing = False
+        self._repair_tries = {}
         headed = True if headless is None else (not headless)
         if headless is None:
             headed = bool(cfg.get("headed_browser", True))
@@ -1143,6 +1159,8 @@ class ApplyEngine:
         try:
             if page.locator("input[type='password']").count():
                 return False
+            if workday.has_form(page):
+                return True
             forms = page.locator("form#apply-form, form[action*='apply']")
             for i in range(forms.count()):
                 try:
@@ -1620,6 +1638,8 @@ class ApplyEngine:
             page = self._click_continue_handoff(page)
             self._capture_live(page)
         self._dismiss_cookie_banner(page)
+        if workday.is_workday_page(page) and not self._has_application_form(page):
+            page = self._open_workday_application(page)
         if not self._has_application_form(page):
             page = self._follow_model_actions(
                 page,
@@ -1632,6 +1652,8 @@ class ApplyEngine:
             page = self._open_company_application_tab(page)
             self._capture_live(page)
             self._dismiss_cookie_banner(page)
+            if workday.is_workday_page(page) and not self._has_application_form(page):
+                page = self._open_workday_application(page)
             if self._share_profile_continue(page) is not None:
                 page = self._click_continue_handoff(page)
                 self._capture_live(page)
@@ -1835,6 +1857,7 @@ class ApplyEngine:
                       for (const el of root.querySelectorAll('input, textarea, select')) {
                         const typ = (el.getAttribute('type') || el.tagName.toLowerCase()).toLowerCase();
                         if (['hidden', 'submit', 'button', 'file', 'password'].includes(typ)) continue;
+                        if (el.closest('[data-automation-id="dateInputWrapper"], [data-automation-id="multiSelectContainer"], [data-uxi-widget-type="multiselect"]')) continue;
                         if (!visibleEnough(el)) continue;
                         if (el.closest('header, nav, footer, [role="banner"]')) continue;
                         const ident = `${el.getAttribute('name') || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
@@ -1989,10 +2012,28 @@ class ApplyEngine:
             if not isinstance(field, dict):
                 continue
             prepared.append(self._with_question_format(field))
+        if workday.is_workday_page(page):
+            prepared.extend(self._workday_fields(page))
         return prepared
+
+    def _workday_fields(self, page: Page) -> list[dict[str, Any]]:
+        items = []
+        for field in workday.read_fields(page):
+            item = self._with_question_format(field)
+            if item.get("workday") == "dropdown" and not str(item.get("value") or "").strip():
+                cache_key = normalize_question(str(item.get("label") or ""))
+                if cache_key not in self._wd_options:
+                    self._wd_options[cache_key] = workday.dropdown_options(page, str(item.get("wd_key") or ""))
+                item["options"] = list(self._wd_options.get(cache_key) or [])
+            items.append(item)
+        return items
 
     def _with_question_format(self, field: dict[str, Any]) -> dict[str, Any]:
         item = dict(field)
+        if item.get("workday"):
+            item["format"] = str(item.get("format") or "")
+            item["input_type"] = str(item.get("input_type") or "")
+            return item
         label = str(item.get("label") or "")
         placeholder = str(item.get("placeholder") or "")
         pattern = str(item.get("pattern") or "")
@@ -2235,8 +2276,28 @@ class ApplyEngine:
         return False
 
     def _fill_easy_apply_field(self, page: Page, field: dict[str, Any], value: str) -> bool:
+        result = self._fill_easy_apply_field_once(page, field, value)
+        if not value or self._repairing or self._ai_provider() in {"paste", ""}:
+            return result
+        kind = str(field.get("kind") or "")
+        if kind in {"radio", "checkbox"}:
+            return result
+        error = self._field_error_text(page, field)
+        format_problem = bool(error) or kind == "date" or bool(str(field.get("pattern") or "").strip())
+        if not format_problem:
+            return result
+        if result and not error:
+            return True
+        return self._repair_field_format(page, field, value, error)
+
+    def _fill_easy_apply_field_once(self, page: Page, field: dict[str, Any], value: str) -> bool:
         if not value:
             return False
+        if field.get("workday"):
+            filled = workday.fill_field(page, field, value)
+            self._capture_live(page)
+            self._pace()
+            return filled
         root = self._easy_apply_scope(page)
         label = str(field.get("label") or "")
         kind = str(field.get("kind") or "text")
@@ -2403,8 +2464,12 @@ class ApplyEngine:
                 ):
                     formatted = format_date_value(value, str(field.get("format") or "YYYY-MM-DD"))
                     if not formatted:
-                        return False
-                    fill_value = formatted
+                        input_type = str(field.get("input_type") or "").strip().lower()
+                        if input_type in {"date", "datetime-local", "month", "week"}:
+                            return False
+                        fill_value = value
+                    else:
+                        fill_value = formatted
                 self._write_value(target, fill_value)
                 self._choose_autocomplete_option(page, target, fill_value)
             self._capture_live(page)
@@ -2417,6 +2482,151 @@ class ApplyEngine:
             return bool(str(current or "").strip())
         except Exception:
             return False
+
+    def _find_field_control(self, page: Page, field: dict[str, Any]) -> Any | None:
+        wd_key = str(field.get("wd_key") or "")
+        if wd_key:
+            loc = page.locator(f"[data-wd-key='{wd_key}']")
+            try:
+                if loc.count():
+                    return loc.first
+            except Exception:
+                pass
+        name = str(field.get("name") or "")
+        label = str(field.get("label") or "")
+        root = self._easy_apply_scope(page)
+        loc = root.locator("input, textarea, select, button")
+        try:
+            count = loc.count()
+        except Exception:
+            count = 0
+        for i in range(count):
+            el = loc.nth(i)
+            try:
+                if name and (el.get_attribute("name") or "") == name:
+                    return el
+            except Exception:
+                continue
+        for i in range(count):
+            el = loc.nth(i)
+            try:
+                if label and self._question_label(el) == label:
+                    return el
+            except Exception:
+                continue
+        return None
+
+    def _field_error_text(self, page: Page, field: dict[str, Any]) -> str:
+        control = self._find_field_control(page, field)
+        if control is None:
+            return ""
+        try:
+            return str(
+                control.evaluate(
+                    """el => {
+                      const wrap = el.closest("[data-automation-id^='formField-']")
+                        || el.closest('fieldset')
+                        || el.closest('[class*="field"]')
+                        || el.parentElement
+                        || el;
+                      const shown = (node) => {
+                        if (!node) return false;
+                        if (node.hidden || node.getAttribute('aria-hidden') === 'true') return false;
+                        const style = window.getComputedStyle(node);
+                        if (style.display === 'none' || style.visibility === 'hidden') return false;
+                        return true;
+                      };
+                      const nodes = [...wrap.querySelectorAll('[aria-invalid="true"], [data-automation-id="errorMessage"], [role="alert"], [class*="error"], [id*="error"], [class*="invalid"], [id*="invalid"]')];
+                      if (el.getAttribute('aria-invalid') === 'true') nodes.unshift(el);
+                      for (const node of nodes) {
+                        if (!shown(node) && node !== el) continue;
+                        const text = String(node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (text && node !== el) return text;
+                      }
+                      const invalid = el.getAttribute('aria-invalid') === 'true'
+                        || [...wrap.querySelectorAll('[aria-invalid="true"]')].some(shown);
+                      if (invalid) return 'Invalid value';
+                      return '';
+                    }"""
+                )
+                or ""
+            )
+        except Exception:
+            return ""
+
+    def _field_live_value(self, page: Page, field: dict[str, Any]) -> str:
+        label = normalize_question(str(field.get("label") or ""))
+        for live in self._read_easy_apply_fields(page):
+            if normalize_question(str(live.get("label") or "")) == label:
+                return str(live.get("value") or "")
+        control = self._find_field_control(page, field)
+        if control is None:
+            return str(field.get("value") or "")
+        try:
+            return str(control.input_value() or "")
+        except Exception:
+            return str(field.get("value") or "")
+
+    def _repair_field_format(self, page: Page, field: dict[str, Any], attempted: str, error: str) -> bool:
+        key = normalize_question(str(field.get("label") or ""))
+        if self._repair_tries.get(key, 0) >= 2:
+            return False
+        provider = self._ai_provider()
+        if provider in {"paste", ""}:
+            return False
+        self._repairing = True
+        try:
+            while self._repair_tries.get(key, 0) < 2:
+                self._repair_tries[key] = self._repair_tries.get(key, 0) + 1
+                payload = {
+                    "task": "repair_field_format",
+                    "field": {
+                        "label": field.get("label") or "",
+                        "kind": field.get("kind") or "",
+                        "input_type": field.get("input_type") or "",
+                        "format": field.get("format") or "",
+                        "placeholder": field.get("placeholder") or "",
+                        "pattern": field.get("pattern") or "",
+                        "options": field.get("options") or [],
+                    },
+                    "attempted_value": attempted,
+                    "page_shows": self._field_live_value(page, field),
+                    "error": error,
+                    "url": page.url or "",
+                }
+                prompt = APPLY_REPAIR_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
+                try:
+                    raw = AIAdapter(provider).complete(prompt)
+                    data = extract_json_object(raw)
+                except (PasteRequired, AIError, ValueError, Exception):
+                    return False
+                repaired = str((data or {}).get("value") or "").strip()
+                options = [str(option).strip() for option in (field.get("options") or []) if str(option).strip()]
+                known = self._known_value_for_label(str(field.get("label") or ""), field)
+                if (
+                    not repaired
+                    or repaired == str(attempted or "").strip()
+                    or (options and repaired not in options)
+                    or (not known and self._unsupported_model_answer(field, repaired))
+                ):
+                    return False
+                self._fill_easy_apply_field_once(page, field, repaired)
+                error = self._field_error_text(page, field)
+                if not error:
+                    return True
+                attempted = repaired
+            return False
+        finally:
+            self._repairing = False
+
+    def _repair_fields_with_errors(self, page: Page) -> None:
+        for field in self._read_easy_apply_fields(page):
+            value = str(field.get("value") or "").strip()
+            if not value:
+                continue
+            error = self._field_error_text(page, field)
+            if error:
+                self._repair_field_format(page, field, value, error)
 
     def _resume_text(self) -> str:
         try:
@@ -2755,7 +2965,12 @@ class ApplyEngine:
         if self._easy_apply_resume_step(page) and not self._approved_resume_selected(page, self._resume_path):
             self._upload_resume(page, self._resume_path)
         pending_fields = self._unanswered_easy_apply_fields(page)
+        fill_rounds = 0
         while not self._stop_event.is_set():
+            fill_rounds += 1
+            if fill_rounds > 6:
+                self._safe_log("fill_round_limit")
+                break
             still_pending: list[dict[str, Any]] = []
             for field in pending_fields:
                 known = self._known_easy_apply_answer(field, profile)
@@ -2882,7 +3097,12 @@ class ApplyEngine:
         self._capture_live(page)
         self._consult_page(page, "Fill this application form from the resume, profile, and saved answers. Do not submit.")
         pending_fields = self._unanswered_easy_apply_fields(page)
+        fill_rounds = 0
         while not self._stop_event.is_set():
+            fill_rounds += 1
+            if fill_rounds > 6:
+                self._safe_log("fill_round_limit")
+                break
             still_pending: list[dict[str, Any]] = []
             for field in pending_fields:
                 known = self._known_easy_apply_answer(field, profile)
@@ -2919,6 +3139,7 @@ class ApplyEngine:
             self._fill_saved_answers(page, refreshed)
             self._verify_filled_fields(page)
         self._set(questions=[], question_fields=[])
+        self._repair_fields_with_errors(page)
         self._verify_filled_fields(page)
         self._consult_page(page, "The application form is filled. Verify each field. Do not submit.")
 
@@ -3100,6 +3321,7 @@ class ApplyEngine:
             self._pace()
             return
         candidates = [
+            "[data-automation-id='pageFooterNextButton']:has-text('Submit')",
             "button[type='submit']",
             "input[type='submit']",
             "button:has-text('Submit')",
@@ -3135,6 +3357,8 @@ class ApplyEngine:
                 "application was received",
                 "thanks for applying",
                 "application received",
+                "has been submitted",
+                "successfully submitted",
             )
         )
 
@@ -3193,7 +3417,7 @@ class ApplyEngine:
         except (PasteRequired, AIError, ValueError, Exception):
             return {}
         if isinstance(data, dict):
-            log_apply_event(self.state.job_id, "ai_page", json.dumps(data)[:500])
+            self._safe_log("ai_page", json.dumps(data)[:500])
             return data
         return {}
 
@@ -3216,7 +3440,7 @@ class ApplyEngine:
         except (PasteRequired, AIError, ValueError, Exception):
             return {}
         if isinstance(data, dict):
-            log_apply_event(self.state.job_id, "ai_verify", json.dumps(data)[:500])
+            self._safe_log("ai_verify", json.dumps(data)[:500])
             return data
         return {}
 
@@ -3300,6 +3524,9 @@ class ApplyEngine:
             expected = self._safe_verified_value(field, str(item.get("expected") or ""))
             if expected and self._fill_easy_apply_field(page, field, expected):
                 continue
+            if str(field.get("value") or "").strip() and not self._locally_invalid_field(field):
+                self._safe_log("verify_doubt_ignored", label)
+                continue
             mismatches.append(field)
         local_bad = self._locally_invalid_fields(page)
         for field in local_bad:
@@ -3319,6 +3546,14 @@ class ApplyEngine:
                 continue
             if field not in mismatches:
                 mismatches.append(field)
+        kept: list[dict[str, Any]] = []
+        for field in mismatches:
+            key = normalize_question(str(field.get("label") or ""))
+            if self._verify_asked.get(key, 0) >= 2:
+                continue
+            self._verify_asked[key] = self._verify_asked.get(key, 0) + 1
+            kept.append(field)
+        mismatches = kept
         if mismatches and self._apply_running() and not self._stop_event.is_set():
             labels = [str(field.get("label") or "question") for field in mismatches]
             self._pause_for_questions(page, labels, mismatches)
@@ -3331,7 +3566,24 @@ class ApplyEngine:
                     if isinstance(item, dict) and not item.get("ok", True)
                 ]
                 if still_bad:
-                    log_apply_event(self.state.job_id, "verify_retry", json.dumps(still_bad)[:500])
+                    self._safe_log("verify_retry", json.dumps(still_bad)[:500])
+
+    def _locally_invalid_field(self, field: dict[str, Any]) -> bool:
+        profile = load_apply_profile(self._resume_path)
+        full_name = str(profile.get("full_name") or "").strip()
+        label = str(field.get("label") or "").strip()
+        value = str(field.get("value") or "").strip()
+        hay = label.lower()
+        if " " in full_name and value == full_name and ("first name" in hay or "last name" in hay):
+            return True
+        if self._location_part_field(field) and value.lower() in {
+            "united states",
+            "united states of america",
+            "usa",
+            "us",
+        }:
+            return True
+        return bool(self._saved_answer_differs(field) or self._saved_choice_missing(field))
 
     def _locally_invalid_fields(self, page: Page) -> list[dict[str, Any]]:
         bad: list[dict[str, Any]] = []
@@ -3368,7 +3620,17 @@ class ApplyEngine:
     def _perform_page_decision(self, page: Page, decision: dict[str, Any]) -> bool:
         action = str(decision.get("action") or "").strip().lower()
         target = str(decision.get("target") or decision.get("click") or "").strip()
-        blocked = ("submit", "back to jobs", "back to job", "share job", "share")
+        blocked = (
+            "submit",
+            "send application",
+            "finish",
+            "confirm and apply",
+            "complete application",
+            "back to jobs",
+            "back to job",
+            "share job",
+            "share",
+        )
         if action == "click":
             if not target or any(word in target.lower() for word in blocked):
                 return False
@@ -3649,6 +3911,127 @@ class ApplyEngine:
             return not self._stop_event.is_set()
         return False
 
+    @staticmethod
+    def _is_visible(loc: Any) -> bool:
+        try:
+            return bool(loc.count() and loc.first.is_visible())
+        except Exception:
+            return False
+
+    def _workday_start_choice(self, page: Page) -> None:
+        autofill = page.locator(workday.AUTOFILL_WITH_RESUME)
+        manual = page.locator(workday.APPLY_MANUALLY)
+        if not self._is_visible(autofill) and not self._is_visible(manual):
+            return
+        if self._is_visible(autofill):
+            try:
+                autofill.first.click(timeout=4000)
+                page.wait_for_timeout(400)
+                file_input = page.locator("input[type=file]").first
+                file_input.set_input_files(self._resume_path)
+                page.locator("[data-automation-id='file-upload-successful']").first.wait_for(timeout=15000)
+                nxt = page.locator(workday.NEXT_BUTTON)
+                if self._is_visible(nxt):
+                    label = ""
+                    try:
+                        label = (nxt.first.inner_text() or "").strip()
+                    except Exception:
+                        label = ""
+                    if "submit" not in label.lower():
+                        nxt.first.click(timeout=4000)
+                return
+            except Exception:
+                pass
+        if self._is_visible(manual):
+            try:
+                manual.first.click(timeout=4000)
+            except Exception:
+                pass
+
+    def _open_workday_application(self, page: Page) -> Page:
+        apply_btn = page.locator(workday.APPLY_BUTTON)
+        if self._is_visible(apply_btn):
+            try:
+                apply_btn.first.click(timeout=5000)
+            except Exception:
+                pass
+        for _ in range(30):
+            if (
+                workday.has_form(page)
+                or self._is_visible(page.locator(workday.AUTOFILL_WITH_RESUME))
+                or self._is_visible(page.locator(workday.APPLY_MANUALLY))
+                or page.locator("input[type='password']").count()
+            ):
+                break
+            page.wait_for_timeout(300)
+        self._wait_if_wall(page)
+        self._workday_start_choice(page)
+        return page
+
+    def _pause_for_manual(self, page: Page, message: str) -> None:
+        self._resume_event.clear()
+        self._set(status="paused", wall="manual", message=message)
+        while not self._resume_event.is_set() and not self._stop_event.is_set():
+            self._drain_user_actions(page)
+            self._idle_capture(page)
+            self._resume_event.wait(0.4)
+        self._resume_event.clear()
+        if not self._stop_event.is_set():
+            self._set(status="filling", wall=None, message="Continuing after a manual Workday step")
+
+    def _run_workday(self, page: Page) -> None:
+        stuck = 0
+        for _ in range(24):
+            if self._stop_event.is_set():
+                return
+            self._wait_if_wall(page)
+            if self._stop_event.is_set():
+                return
+            self._workday_start_choice(page)
+            if workday.is_review_step(page):
+                return
+            try:
+                has_file = page.locator("input[type=file]").count() > 0
+                uploaded = page.locator("[data-automation-id='file-upload-successful']")
+                already = uploaded.count() > 0 and uploaded.first.is_visible()
+            except Exception:
+                has_file = False
+                already = False
+            if has_file and not already:
+                self._upload_resume(page, self._resume_path)
+            self._fill_profile(page)
+            self._complete_application_fields(page)
+            self._pause_for_unanswered_required(page)
+            if self._stop_event.is_set():
+                return
+            if workday.is_review_step(page):
+                return
+            before = workday.step_title(page)
+            clicked = workday.click_next(page)
+            if not clicked:
+                if workday.is_review_step(page):
+                    return
+                raise RuntimeError("Workday did not show a Next button on this step.")
+            deadline = time.time() + 6
+            while time.time() < deadline:
+                if workday.errors(page) or workday.step_title(page) != before:
+                    break
+                page.wait_for_timeout(200)
+            errs = workday.errors(page)
+            if errs:
+                self._repair_fields_with_errors(page)
+                errs = workday.errors(page)
+            title_changed = workday.step_title(page) != before
+            if errs or not title_changed:
+                stuck += 1
+            else:
+                stuck = 0
+            if stuck >= 3:
+                self._pause_for_manual(page, "; ".join(errs) or "Workday did not advance to the next step.")
+                stuck = 0
+        if not workday.is_review_step(page):
+            raise RuntimeError("Workday had more steps than expected.")
+
     def _run_owned(self, headless: bool) -> None:
         try:
             self._run(headless=headless)
@@ -3706,7 +4089,10 @@ class ApplyEngine:
                 and not self._easy_apply_open(page)
             ):
                 raise RuntimeError("The application form did not open.")
-            if self._easy_apply_open(page):
+            if workday.is_workday_page(page) and not self._easy_apply_open(page):
+                self._set(status="filling", message="Filling the Workday application")
+                self._run_workday(page)
+            elif self._easy_apply_open(page):
                 self._set(status="filling", message="Reading the Easy Apply page")
                 self._run_easy_apply(page)
             else:

@@ -241,6 +241,8 @@ def is_date_control(
 ) -> bool:
     if (kind or "").lower() == "date":
         return True
+    if (kind or "").lower() in {"select", "textarea", "radio", "checkbox"}:
+        return False
     if (input_type or "").strip().lower() in _DATE_INPUT_TYPES:
         return True
     return bool(date_format_for_control(input_type=input_type, placeholder=placeholder, pattern=pattern, label=label))

@@ -19,6 +19,7 @@ from .payload import (
     APPLY_ERROR_PROMPT,
     APPLY_PAGE_PROMPT,
     APPLY_QUESTIONS_PROMPT,
+    APPLY_REPAIR_PROMPT,
     APPLY_VERIFY_PROMPT,
     SUGGEST_PROMPT,
     SYSTEM_PROMPT,
@@ -171,6 +172,8 @@ class AIAdapter:
             return json.dumps(self._mock_apply_page(payload))
         if payload.get("task") == "verify_apply_fields":
             return json.dumps(self._mock_verify_apply_fields(payload))
+        if payload.get("task") == "repair_field_format":
+            return json.dumps(self._mock_repair_field(payload))
         if payload.get("task") == "suggest_resume_changes":
             original = payload.get("original") if isinstance(payload.get("original"), dict) else None
             built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
@@ -408,7 +411,24 @@ class AIAdapter:
         action = "review" if all(item["ok"] for item in results) else "fill"
         return {"fields": results, "action": action}
 
+    def _mock_repair_field(self, payload: dict[str, Any]) -> dict[str, Any]:
+        field = payload.get("field") if isinstance(payload.get("field"), dict) else {}
+        attempted = str(payload.get("attempted_value") or "")
+        kind = str(field.get("kind") or "")
+        label = str(field.get("label") or "").lower()
+        if kind == "date":
+            from ..apply.easy_apply import format_date_value
+
+            formatted = format_date_value(attempted, str(field.get("format") or "YYYY-MM-DD"))
+            return {"value": formatted, "reason": "Reformatted the same date for this control." if formatted else "The date could not be parsed."}
+        digits = re.sub(r"\D", "", attempted)
+        if any(token in label for token in ("phone", "mobile", "tel")) and len(digits) >= 10:
+            return {"value": digits[-10:], "reason": "Kept the same phone number as 10 digits."}
+        return {"value": "", "reason": "The same answer could not be reformatted."}
+
     def _system_prompt(self, prompt: str) -> str:
+        if "repair_field_format" in prompt:
+            return APPLY_REPAIR_PROMPT
         if "decide_apply_page" in prompt:
             return APPLY_PAGE_PROMPT
         if "verify_apply_fields" in prompt:

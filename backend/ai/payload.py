@@ -111,6 +111,20 @@ JSON shape:
 {"fields":[{"label":"First name","ok":true,"value":"","expected":"","reason":""}],"action":"review"}
 """
 
+APPLY_REPAIR_PROMPT = """You reformat one application field so the control accepts the same answer.
+Rules:
+- Return JSON only, no markdown.
+- Reformat the SAME answer so the control accepts it.
+- Never change its meaning or invent facts.
+- Dates follow the control's format.
+- Phones follow the placeholder or pattern.
+- Choices must be exactly one of the allowed options.
+- Numeric fields get digits only.
+- If it cannot be made valid, return an empty value.
+JSON shape:
+{"value":"","reason":""}
+"""
+
 SUGGEST_PROMPT = """You write resume suggestions from the JOB DESCRIPTION as full resume bullets, not short skill-line rewrites.
 Goal: give the candidate several complete bullets they can add or use to replace a weaker line.
 Rules:
