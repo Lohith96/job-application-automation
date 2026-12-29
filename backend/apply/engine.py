@@ -28,11 +28,11 @@ from .easy_apply import (
     option_matches,
     profile_value_for_field,
 )
-from ..profile_contact import usable_apply_profile
+from ..profile_contact import apply_profile_from_resume
 
 
-def load_apply_profile() -> dict[str, Any]:
-    return usable_apply_profile(load_profile())
+def load_apply_profile(resume_path: str = "") -> dict[str, Any]:
+    return apply_profile_from_resume(load_profile(), resume_path)
 
 
 def uses_shared_linkedin_browser(url: str) -> bool:
@@ -630,7 +630,7 @@ class ApplyEngine:
             page.wait_for_timeout(800)
 
     def _fill_profile(self, page: Page) -> None:
-        profile = load_apply_profile()
+        profile = load_apply_profile(self._resume_path)
         mapping = [
             (["name", "full_name", "fullname", "applicant"], profile.get("full_name")),
             (["email", "e-mail"], profile.get("email")),
@@ -2152,7 +2152,7 @@ class ApplyEngine:
         provider = str(cfg.get("ai_provider") or "paste")
         if provider == "paste":
             return {}
-        profile = load_apply_profile()
+        profile = load_apply_profile(self._resume_path)
         payload = {
             "task": "answer_application_questions",
             "questions": [
@@ -2313,7 +2313,7 @@ class ApplyEngine:
         optional = bool(field.get("optional")) or "optional" in label.lower() or not field.get("required")
         if not optional:
             return False
-        known = self._known_answer(label, load_apply_profile())
+        known = self._known_answer(label, load_apply_profile(self._resume_path))
         if known and known.strip().lower() in {"yes", "true", "y", "1"}:
             return False
         return True
@@ -2332,7 +2332,7 @@ class ApplyEngine:
         return "invalid input" in window or "this field is required" in window
 
     def _complete_easy_apply_step(self, page: Page) -> None:
-        profile = load_apply_profile()
+        profile = load_apply_profile(self._resume_path)
         self._set(status="filling", message="Reading this Easy Apply step")
         self._capture_live(page)
         self._upload_resume(page, self._resume_path)
@@ -2442,7 +2442,7 @@ class ApplyEngine:
         self._complete_application_fields(page)
 
     def _complete_application_fields(self, page: Page) -> None:
-        profile = load_apply_profile()
+        profile = load_apply_profile(self._resume_path)
         self._set(status="filling", message="Reading the application form")
         self._capture_live(page)
         pending_fields = self._unanswered_easy_apply_fields(page)
