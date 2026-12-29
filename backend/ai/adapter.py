@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -13,7 +14,17 @@ import httpx
 from ..ats_gaps import build_jd_suggestions
 from ..paths import DATA_DIR
 from ..settings_store import load_config
-from .payload import APPLY_ACTION_PROMPT, APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, SUGGEST_PROMPT, SYSTEM_PROMPT, build_prompt, extract_json_object
+from .payload import (
+    APPLY_ACTION_PROMPT,
+    APPLY_ERROR_PROMPT,
+    APPLY_PAGE_PROMPT,
+    APPLY_QUESTIONS_PROMPT,
+    APPLY_VERIFY_PROMPT,
+    SUGGEST_PROMPT,
+    SYSTEM_PROMPT,
+    build_prompt,
+    extract_json_object,
+)
 
 CHATGPT_ATTACHMENT_INSTRUCTION = (
     "Follow the instructions in the attached text. Return only the JSON object, with no markdown."
@@ -156,6 +167,10 @@ class AIAdapter:
             return json.dumps(self._mock_apply_error(payload))
         if payload.get("task") == "decide_apply_action":
             return json.dumps(self._mock_apply_action(payload))
+        if payload.get("task") == "decide_apply_page":
+            return json.dumps(self._mock_apply_page(payload))
+        if payload.get("task") == "verify_apply_fields":
+            return json.dumps(self._mock_verify_apply_fields(payload))
         if payload.get("task") == "suggest_resume_changes":
             original = payload.get("original") if isinstance(payload.get("original"), dict) else None
             built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
@@ -305,7 +320,99 @@ class AIAdapter:
                 return {"action": "click", "target": label, "value": "", "reason": "The application form is not open yet."}
         return {"action": "stop", "target": "", "value": "", "reason": "No application control is visible."}
 
+    def _mock_apply_page(self, payload: dict[str, Any]) -> dict[str, Any]:
+        controls = [str(item).strip() for item in (payload.get("controls") or []) if str(item).strip()]
+        details = payload.get("field_details") if isinstance(payload.get("field_details"), list) else []
+        labels = [str(item.get("label") or "").strip().lower() for item in details if isinstance(item, dict)]
+        empty_required = [
+            item
+            for item in details
+            if isinstance(item, dict)
+            and item.get("required")
+            and not str(item.get("value") or "").strip()
+        ]
+        filled = [item for item in details if isinstance(item, dict) and str(item.get("value") or "").strip()]
+        if any(token in label for label in labels for token in ("email", "first name", "full name", "resume")):
+            if empty_required:
+                return {
+                    "action": "fill",
+                    "target": "",
+                    "value": "",
+                    "fields": [],
+                    "reason": "The application form is open and still has empty fields.",
+                }
+            if filled:
+                return {
+                    "action": "verify",
+                    "target": "",
+                    "value": "",
+                    "fields": [],
+                    "reason": "The form is filled. Verify each field.",
+                }
+            return {"action": "fill", "target": "", "value": "", "fields": [], "reason": "The application form is visible."}
+        for label in ("Apply Now", "Apply for this Job", "Application", "Apply"):
+            if any(item.lower() == label.lower() for item in controls):
+                return {"action": "click", "target": label, "value": "", "fields": [], "reason": "The application form is not open yet."}
+        if filled:
+            return {"action": "verify", "target": "", "value": "", "fields": [], "reason": "Verify the filled page."}
+        return {"action": "wait", "target": "", "value": "", "fields": [], "reason": "The page needs another look."}
+
+    def _mock_verify_apply_fields(self, payload: dict[str, Any]) -> dict[str, Any]:
+        profile = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
+        saved = payload.get("saved_answers") if isinstance(payload.get("saved_answers"), dict) else {}
+        full_name = str(profile.get("full_name") or "").strip()
+        first, _, last = full_name.partition(" ")
+        results = []
+        for item in payload.get("fields") or []:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            value = str(item.get("value") or "").strip()
+            lowered = label.lower()
+            expected = ""
+            ok = True
+            reason = ""
+            if "first name" in lowered and full_name and value == full_name and last:
+                ok = False
+                expected = first
+                reason = "First name should not be the full name."
+            elif "last name" in lowered and full_name and value == full_name and last:
+                ok = False
+                expected = last
+                reason = "Last name should not be the full name."
+            elif any(token in lowered for token in ("address", "city", "state", "postal", "zip")) and value.lower() in {
+                "united states",
+                "united states of america",
+                "usa",
+            }:
+                ok = False
+                reason = "A country does not belong in this location field."
+            elif item.get("kind") == "date" and value:
+                fmt = str(item.get("format") or "")
+                if fmt == "YYYY-MM-DD" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                    ok = False
+                    reason = "The date is not in YYYY-MM-DD."
+                elif fmt == "MM/DD/YYYY" and not re.fullmatch(r"\d{2}/\d{2}/\d{4}", value):
+                    ok = False
+                    reason = "The date is not in MM/DD/YYYY."
+            saved_answer = ""
+            for key, saved_value in saved.items():
+                if str(key).strip().lower().rstrip(" ?.") == lowered.rstrip(" ?.") and str(saved_value).strip():
+                    saved_answer = str(saved_value).strip()
+                    break
+            if saved_answer and value and saved_answer.lower() not in value.lower() and value.lower() not in saved_answer.lower():
+                ok = False
+                expected = saved_answer
+                reason = "The field does not match the saved answer."
+            results.append({"label": label, "ok": ok, "value": value, "expected": expected, "reason": reason})
+        action = "review" if all(item["ok"] for item in results) else "fill"
+        return {"fields": results, "action": action}
+
     def _system_prompt(self, prompt: str) -> str:
+        if "decide_apply_page" in prompt:
+            return APPLY_PAGE_PROMPT
+        if "verify_apply_fields" in prompt:
+            return APPLY_VERIFY_PROMPT
         if "decide_apply_action" in prompt:
             return APPLY_ACTION_PROMPT
         if "decide_apply_error" in prompt:

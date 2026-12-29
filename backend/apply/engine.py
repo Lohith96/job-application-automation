@@ -14,7 +14,15 @@ from typing import Any, Callable
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
 from ..ai.adapter import AIAdapter, AIError, PasteRequired
-from ..ai.payload import APPLY_ACTION_PROMPT, APPLY_ERROR_PROMPT, APPLY_QUESTIONS_PROMPT, clean_jd_text, extract_json_object
+from ..ai.payload import (
+    APPLY_ACTION_PROMPT,
+    APPLY_ERROR_PROMPT,
+    APPLY_PAGE_PROMPT,
+    APPLY_QUESTIONS_PROMPT,
+    APPLY_VERIFY_PROMPT,
+    clean_jd_text,
+    extract_json_object,
+)
 from ..db import daily_apply_count, get_job, increment_daily_apply, log_apply_event, update_job
 from ..linkedin_signed import SESSION, is_linkedin_url
 from ..paths import DATA_DIR, headed_context_options
@@ -24,6 +32,9 @@ from .answers import load_answers, normalize_question, remember_answers, remembe
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
     choose_option,
+    date_format_for_control,
+    format_date_value,
+    is_date_control,
     is_linkedin_easy_apply_url,
     option_matches,
     profile_value_for_field,
@@ -155,6 +166,8 @@ class ApplyEngine:
         self._owns_browser = True
         self._apply_done = threading.Event()
         self._apply_done.set()
+        self._consulting = False
+        self._completing_fields = False
 
     def run_on_page(self, fn: Callable[[Page], Any], timeout: float = 30.0) -> Any:
         """Run a callback on the Playwright thread while a session is paused or active."""
@@ -454,6 +467,14 @@ class ApplyEngine:
             role = (el.get_attribute("role") or "").lower()
         except Exception:
             role = ""
+        input_type = ""
+        try:
+            input_type = (el.get_attribute("type") or "").lower()
+        except Exception:
+            input_type = ""
+        if input_type in {"date", "datetime-local", "month", "week"}:
+            el.fill(text)
+            return
         if self._headed or role == "combobox":
             el.click()
             el.fill("")
@@ -1716,7 +1737,7 @@ class ApplyEngine:
     def _read_easy_apply_fields(self, page: Page) -> list[dict[str, Any]]:
         root = self._easy_apply_scope(page)
         try:
-            return list(
+            fields = list(
                 root.evaluate(
                     """root => {
                       const fields = [];
@@ -1903,17 +1924,26 @@ class ApplyEngine:
                           continue;
                         }
                         const tag = el.tagName.toLowerCase();
+                        const inputType = (el.getAttribute('type') || tag).toLowerCase();
                         const options = tag === 'select' ? [...el.options].map(opt => (opt.label || opt.text || opt.value || '').trim()).filter(Boolean) : [];
                         const selected = tag === 'select' ? el.selectedOptions[0] : null;
                         const value = tag === 'select'
                           ? ((selected && (selected.label || selected.text)) || el.value || '')
                           : (el.value || '');
                         const rawValue = tag === 'select' ? String((selected && selected.value) || el.value || '') : '';
+                        const placeholder = clean(el.getAttribute('placeholder') || '');
+                        const pattern = clean(el.getAttribute('pattern') || '');
+                        const label = labelFor(el);
+                        const dateHay = `${inputType} ${placeholder} ${pattern} ${label} ${el.getAttribute('name') || ''}`.toLowerCase();
+                        const isDate = ['date', 'datetime-local', 'month', 'week'].includes(inputType)
+                          || /\\b(date|calendar|mm\\/dd\\/yyyy|yyyy-mm-dd)\\b/.test(dateHay);
                         fields.push({
-                          kind: tag === 'select' ? 'select' : (tag === 'textarea' ? 'textarea' : 'text'),
+                          kind: tag === 'select' ? 'select' : (tag === 'textarea' ? 'textarea' : (isDate ? 'date' : 'text')),
+                          input_type: inputType,
                           name: el.getAttribute('name') || '',
-                          label: labelFor(el),
-                          placeholder: clean(el.getAttribute('placeholder') || ''),
+                          label,
+                          placeholder,
+                          pattern,
                           value: (blankValue(value) || (tag === 'select' && blankValue(rawValue))) ? '' : String(value || '').trim(),
                           options,
                           required: isRequired(el),
@@ -1954,6 +1984,54 @@ class ApplyEngine:
             )
         except Exception:
             return []
+        prepared = []
+        for field in fields:
+            if not isinstance(field, dict):
+                continue
+            prepared.append(self._with_question_format(field))
+        return prepared
+
+    def _with_question_format(self, field: dict[str, Any]) -> dict[str, Any]:
+        item = dict(field)
+        label = str(item.get("label") or "")
+        placeholder = str(item.get("placeholder") or "")
+        pattern = str(item.get("pattern") or "")
+        input_type = str(item.get("input_type") or "")
+        kind = str(item.get("kind") or "text")
+        if is_date_control(input_type=input_type, placeholder=placeholder, pattern=pattern, label=label, kind=kind):
+            item["kind"] = "date"
+            item["format"] = date_format_for_control(
+                input_type=input_type,
+                placeholder=placeholder,
+                pattern=pattern,
+                label=label,
+            ) or "YYYY-MM-DD"
+        else:
+            item["format"] = str(item.get("format") or placeholder or "")
+        item["input_type"] = input_type
+        return item
+
+    def _inspect_question_format(self, field: dict[str, Any]) -> dict[str, Any]:
+        item = self._with_question_format(field)
+        options = [
+            str(option).strip()
+            for option in (item.get("options") or [])
+            if str(option).strip()
+            and len(str(option).strip()) <= 180
+            and str(option).strip().lower() != "on"
+            and normalize_question(str(option)) != normalize_question(str(item.get("label") or ""))
+        ]
+        kind = str(item.get("kind") or "text")
+        if options and kind not in {"radio", "select", "checkbox"}:
+            kind = "select" if str(item.get("kind") or "") == "select" else kind
+        return {
+            "question": str(item.get("label") or item.get("question") or ""),
+            "kind": kind,
+            "options": options,
+            "format": str(item.get("format") or ""),
+            "input_type": str(item.get("input_type") or ""),
+            "placeholder": str(item.get("placeholder") or ""),
+        }
 
     def _must_ask_choice(self, question: str) -> bool:
         q = (question or "").lower()
@@ -2315,8 +2393,20 @@ class ApplyEngine:
                     except Exception:
                         pass
             else:
-                self._write_value(target, value)
-                self._choose_autocomplete_option(page, target, value)
+                fill_value = value
+                if str(field.get("kind") or "") == "date" or is_date_control(
+                    input_type=str(field.get("input_type") or ""),
+                    placeholder=str(field.get("placeholder") or ""),
+                    pattern=str(field.get("pattern") or ""),
+                    label=label,
+                    kind=str(field.get("kind") or ""),
+                ):
+                    formatted = format_date_value(value, str(field.get("format") or "YYYY-MM-DD"))
+                    if not formatted:
+                        return False
+                    fill_value = formatted
+                self._write_value(target, fill_value)
+                self._choose_autocomplete_option(page, target, fill_value)
             self._capture_live(page)
             self._pace()
             current = ""
@@ -2350,6 +2440,8 @@ class ApplyEngine:
                     "field": item.get("name") or "",
                     "placeholder": item.get("placeholder") or "",
                     "kind": item.get("kind") or "text",
+                    "format": item.get("format") or "",
+                    "input_type": item.get("input_type") or "",
                     "options": item.get("options") or [],
                 }
                 for item in questions
@@ -2438,21 +2530,22 @@ class ApplyEngine:
             for field in (fields or [])
         }
         details = []
+        live_fields = self._read_easy_apply_fields(page)
+        live_by_label = {
+            normalize_question(str(field.get("label") or "")): field
+            for field in live_fields
+        }
         for question in pending:
-            field = by_label.get(normalize_question(question), {})
-            options = [
-                str(option).strip()
-                for option in (field.get("options") or [])
-                if str(option).strip()
-                and len(str(option).strip()) <= 180
-                and str(option).strip().lower() != "on"
-                and normalize_question(str(option)) != normalize_question(question)
-            ]
+            field = live_by_label.get(normalize_question(question)) or by_label.get(normalize_question(question), {})
+            inspected = self._inspect_question_format({"label": question, **field})
             details.append(
                 {
                     "question": question,
-                    "kind": field.get("kind") or "text",
-                    "options": options,
+                    "kind": inspected.get("kind") or "text",
+                    "options": inspected.get("options") or [],
+                    "format": inspected.get("format") or "",
+                    "input_type": inspected.get("input_type") or "",
+                    "placeholder": inspected.get("placeholder") or "",
                 }
             )
         self._resume_event.clear()
@@ -2690,7 +2783,10 @@ class ApplyEngine:
                 label = str(field.get("label") or "").strip()
                 refreshed.append(current_fields.get(normalize_question(label), field))
             pending_fields = refreshed
+            self._fill_saved_answers(page, pending_fields)
+            self._verify_filled_fields(page)
         self._set(questions=[], question_fields=[])
+        self._consult_page(page, "Continue this Easy Apply step. Do not submit.")
 
     def _advance_easy_apply(self, page: Page) -> bool:
         if self._easy_apply_review_ready(page):
@@ -2709,6 +2805,7 @@ class ApplyEngine:
         self._pace()
         page.wait_for_timeout(700)
         self._capture_live(page)
+        self._consult_page(page, "The Easy Apply page responded after Next. Decide the next step. Do not submit.")
         after = self._easy_apply_text(page)
         lowered = after.lower()
         if "this field is required" in lowered or "invalid input" in lowered:
@@ -2722,6 +2819,7 @@ class ApplyEngine:
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
+            self._consult_page(page, "This Easy Apply page responded. Decide the next step. Do not submit.")
             if self._easy_apply_review_ready(page):
                 return
             self._complete_easy_apply_step(page)
@@ -2770,9 +2868,19 @@ class ApplyEngine:
         self._complete_application_fields(page)
 
     def _complete_application_fields(self, page: Page) -> None:
+        if self._completing_fields:
+            return
+        self._completing_fields = True
+        try:
+            self._complete_application_fields_inner(page)
+        finally:
+            self._completing_fields = False
+
+    def _complete_application_fields_inner(self, page: Page) -> None:
         profile = load_apply_profile(self._resume_path)
         self._set(status="filling", message="Reading the application form")
         self._capture_live(page)
+        self._consult_page(page, "Fill this application form from the resume, profile, and saved answers. Do not submit.")
         pending_fields = self._unanswered_easy_apply_fields(page)
         while not self._stop_event.is_set():
             still_pending: list[dict[str, Any]] = []
@@ -2808,7 +2916,11 @@ class ApplyEngine:
             ]
             if not pending_fields:
                 pending_fields = self._unanswered_easy_apply_fields(page)
+            self._fill_saved_answers(page, refreshed)
+            self._verify_filled_fields(page)
         self._set(questions=[], question_fields=[])
+        self._verify_filled_fields(page)
+        self._consult_page(page, "The application form is filled. Verify each field. Do not submit.")
 
     def _profile_answer(self, question: str, profile: dict[str, Any]) -> str:
         q = (question or "").lower()
@@ -3026,6 +3138,300 @@ class ApplyEngine:
             )
         )
 
+    def _ai_provider(self) -> str:
+        return str(load_config().get("ai_provider") or "paste")
+
+    def _apply_materials(self) -> dict[str, Any]:
+        profile = load_apply_profile(self._resume_path)
+        return {
+            "profile": {
+                key: profile.get(key)
+                for key in (
+                    "full_name",
+                    "email",
+                    "phone",
+                    "linkedin_url",
+                    "location",
+                    "work_authorization",
+                    "requires_sponsorship",
+                    "salary_expectation",
+                    "willing_to_relocate",
+                    "relocation_preferences",
+                    "years_of_experience",
+                    "notice_period",
+                    "website",
+                    "address",
+                    "city",
+                    "state",
+                    "postal",
+                )
+            },
+            "resume": self._resume_text(),
+            "saved_answers": {**load_answers(), **self._answers},
+        }
+
+    def _ask_model_for_page(self, page: Page, goal: str) -> dict[str, Any]:
+        provider = self._ai_provider()
+        if provider == "paste":
+            return {}
+        snapshot = self._page_snapshot(page)
+        payload = {
+            "task": "decide_apply_page",
+            "goal": goal,
+            "url": snapshot["url"],
+            "page": snapshot["text"],
+            "controls": snapshot["controls"],
+            "fields": snapshot["fields"],
+            "field_details": snapshot.get("field_details") or [],
+            **self._apply_materials(),
+            "jd": clean_jd_text(self._jd),
+        }
+        prompt = APPLY_PAGE_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
+        try:
+            raw = AIAdapter(provider).complete(prompt)
+            data = extract_json_object(raw)
+        except (PasteRequired, AIError, ValueError, Exception):
+            return {}
+        if isinstance(data, dict):
+            log_apply_event(self.state.job_id, "ai_page", json.dumps(data)[:500])
+            return data
+        return {}
+
+    def _ask_model_to_verify(self, page: Page) -> dict[str, Any]:
+        provider = self._ai_provider()
+        if provider == "paste":
+            return {}
+        snapshot = self._page_snapshot(page)
+        payload = {
+            "task": "verify_apply_fields",
+            "url": snapshot["url"],
+            "page": snapshot["text"],
+            "fields": snapshot.get("field_details") or [],
+            **self._apply_materials(),
+        }
+        prompt = APPLY_VERIFY_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
+        try:
+            raw = AIAdapter(provider).complete(prompt)
+            data = extract_json_object(raw)
+        except (PasteRequired, AIError, ValueError, Exception):
+            return {}
+        if isinstance(data, dict):
+            log_apply_event(self.state.job_id, "ai_verify", json.dumps(data)[:500])
+            return data
+        return {}
+
+    def _known_value_for_label(self, label: str, field: dict[str, Any] | None = None) -> str:
+        profile = load_apply_profile(self._resume_path)
+        item = field or {"label": label}
+        known = self._known_easy_apply_answer(item, profile)
+        if known:
+            return known
+        saved = remembered_answer(label) or str(self._answers.get(label) or "").strip()
+        if saved:
+            return saved
+        for key, value in self._answers.items():
+            if normalize_question(key) == normalize_question(label) and str(value).strip():
+                return str(value).strip()
+        return ""
+
+    def _safe_verified_value(self, field: dict[str, Any], proposed: str) -> str:
+        known = self._known_value_for_label(str(field.get("label") or ""), field)
+        proposed = str(proposed or "").strip()
+        if self._unsupported_model_answer(field, proposed) and not known:
+            return ""
+        if known and (not proposed or proposed.lower() == known.lower() or option_matches(proposed, known) or option_matches(known, proposed)):
+            return known
+        if known:
+            return known
+        return ""
+
+    def _clear_field(self, page: Page, field: dict[str, Any]) -> None:
+        root = self._easy_apply_scope(page)
+        label = str(field.get("label") or "")
+        name = str(field.get("name") or "")
+        loc = root.locator("input, textarea, select")
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            try:
+                current_label = self._question_label(el)
+            except Exception:
+                continue
+            if current_label == label or (name and (el.get_attribute("name") or "") == name):
+                try:
+                    el.fill("")
+                except Exception:
+                    pass
+                return
+
+    def _fill_saved_answers(self, page: Page, fields: list[dict[str, Any]] | None = None) -> None:
+        profile = load_apply_profile(self._resume_path)
+        live = {
+            normalize_question(str(field.get("label") or "")): field
+            for field in self._read_easy_apply_fields(page)
+        }
+        for field in fields or list(live.values()):
+            label = str(field.get("label") or "").strip()
+            current = live.get(normalize_question(label), field)
+            known = self._known_easy_apply_answer(current, profile)
+            if not known:
+                continue
+            if str(current.get("kind") or "") == "date":
+                known = format_date_value(known, str(current.get("format") or "YYYY-MM-DD")) or known
+            if known and (not self._easy_apply_field_answered(current) or self._saved_answer_differs(current)):
+                self._fill_easy_apply_field(page, current, known)
+
+    def _verify_filled_fields(self, page: Page) -> None:
+        if self._stop_event.is_set():
+            return
+        self._set(status="filling", message="Asking the AI to verify each filled field")
+        decision = self._ask_model_to_verify(page)
+        live = {
+            normalize_question(str(field.get("label") or "")): field
+            for field in self._read_easy_apply_fields(page)
+        }
+        mismatches: list[dict[str, Any]] = []
+        for item in decision.get("fields") or []:
+            if not isinstance(item, dict) or item.get("ok", True):
+                continue
+            label = str(item.get("label") or "").strip()
+            field = live.get(normalize_question(label))
+            if not field:
+                continue
+            expected = self._safe_verified_value(field, str(item.get("expected") or ""))
+            if expected and self._fill_easy_apply_field(page, field, expected):
+                continue
+            mismatches.append(field)
+        local_bad = self._locally_invalid_fields(page)
+        for field in local_bad:
+            label = str(field.get("label") or "")
+            known = self._known_value_for_label(label, field)
+            if str(field.get("kind") or "") == "date":
+                known = format_date_value(str(field.get("value") or known), str(field.get("format") or "YYYY-MM-DD")) or known
+            if known and self._fill_easy_apply_field(page, field, known):
+                continue
+            if self._location_part_field(field) and str(field.get("value") or "").strip().lower() in {
+                "united states",
+                "united states of america",
+                "usa",
+                "us",
+            }:
+                self._clear_field(page, field)
+                continue
+            if field not in mismatches:
+                mismatches.append(field)
+        if mismatches and self._apply_running() and not self._stop_event.is_set():
+            labels = [str(field.get("label") or "question") for field in mismatches]
+            self._pause_for_questions(page, labels, mismatches)
+            if not self._stop_event.is_set():
+                self._fill_saved_answers(page, mismatches)
+                follow = self._ask_model_to_verify(page)
+                still_bad = [
+                    item
+                    for item in (follow.get("fields") or [])
+                    if isinstance(item, dict) and not item.get("ok", True)
+                ]
+                if still_bad:
+                    log_apply_event(self.state.job_id, "verify_retry", json.dumps(still_bad)[:500])
+
+    def _locally_invalid_fields(self, page: Page) -> list[dict[str, Any]]:
+        bad: list[dict[str, Any]] = []
+        profile = load_apply_profile(self._resume_path)
+        full_name = str(profile.get("full_name") or "").strip()
+        first, last = ("", "")
+        if full_name:
+            from .easy_apply import split_person_name
+
+            first, last = split_person_name(full_name)
+        for field in self._read_easy_apply_fields(page):
+            label = str(field.get("label") or "").strip()
+            value = str(field.get("value") or "").strip()
+            hay = label.lower()
+            if "first name" in hay and last and value == full_name:
+                bad.append(field)
+            elif "last name" in hay and last and value == full_name:
+                bad.append(field)
+            elif self._location_part_field(field) and value.lower() in {
+                "united states",
+                "united states of america",
+                "usa",
+                "us",
+            }:
+                bad.append(field)
+            elif str(field.get("kind") or "") == "date" and value:
+                formatted = format_date_value(value, str(field.get("format") or "YYYY-MM-DD"))
+                if formatted and formatted != value:
+                    bad.append(field)
+            elif self._saved_answer_differs(field) or self._saved_choice_missing(field):
+                bad.append(field)
+        return bad
+
+    def _perform_page_decision(self, page: Page, decision: dict[str, Any]) -> bool:
+        action = str(decision.get("action") or "").strip().lower()
+        target = str(decision.get("target") or decision.get("click") or "").strip()
+        blocked = ("submit", "back to jobs", "back to job", "share job", "share")
+        if action == "click":
+            if not target or any(word in target.lower() for word in blocked):
+                return False
+            if any(word in target.lower() for word in ("next", "continue", "review")) and self._unanswered_required_fields(page):
+                return False
+            self._set(status="opening", message=f"AI chose to click {target}")
+            return self._click_named_control(page, target)
+        if action == "fill":
+            self._fill_profile(page)
+            self._fill_saved_answers(page)
+            if self._completing_fields:
+                return True
+            if self._easy_apply_open(page):
+                self._complete_easy_apply_step(page)
+            else:
+                self._complete_application_fields(page)
+            return True
+        if action == "upload":
+            self._upload_resume(page, self._resume_path)
+            return True
+        if action == "verify":
+            self._verify_filled_fields(page)
+            return True
+        if action == "ask_user":
+            label = str(decision.get("target") or decision.get("field") or "").strip()
+            live = self._read_easy_apply_fields(page)
+            chosen = [field for field in live if normalize_question(str(field.get("label") or "")) == normalize_question(label)]
+            pending = chosen or self._unanswered_easy_apply_fields(page)
+            if not pending:
+                return False
+            labels = [str(field.get("label") or "question") for field in pending]
+            self._pause_for_questions(page, labels, pending)
+            if not self._stop_event.is_set():
+                self._fill_saved_answers(page, pending)
+                self._verify_filled_fields(page)
+            return not self._stop_event.is_set()
+        if action == "wait":
+            page.wait_for_timeout(500)
+            return True
+        if action in {"review", "stop"}:
+            return True
+        return False
+
+    def _consult_page(self, page: Page, goal: str) -> dict[str, Any]:
+        if self._stop_event.is_set() or self._consulting:
+            return {}
+        self._wait_if_wall(page)
+        if self._stop_event.is_set():
+            return {}
+        self._consulting = True
+        try:
+            decision = self._ask_model_for_page(page, goal)
+            if not decision:
+                return {}
+            action = str(decision.get("action") or "").strip().lower()
+            if action in {"review", "stop"}:
+                return decision
+            self._perform_page_decision(page, decision)
+            self._capture_live(page)
+            return decision
+        finally:
+            self._consulting = False
+
     def _page_snapshot(self, page: Page) -> dict[str, Any]:
         controls: list[str] = []
         fields: list[str] = []
@@ -3051,11 +3457,29 @@ class ApplyEngine:
             ) or []
         except Exception:
             fields = []
+        details = []
+        for field in self._read_easy_apply_fields(page):
+            label = str(field.get("label") or "").strip()
+            if not label:
+                continue
+            details.append(
+                {
+                    "label": label,
+                    "kind": field.get("kind") or "text",
+                    "input_type": field.get("input_type") or "",
+                    "format": field.get("format") or "",
+                    "value": field.get("value") or "",
+                    "options": field.get("options") or [],
+                    "required": bool(field.get("required")),
+                    "placeholder": field.get("placeholder") or "",
+                }
+            )
         return {
             "url": page.url or "",
             "text": self._page_body(page)[:4000],
             "controls": controls,
             "fields": fields,
+            "field_details": details,
         }
 
     def _ask_model_for_action(self, page: Page, goal: str) -> dict[str, Any]:
@@ -3265,10 +3689,14 @@ class ApplyEngine:
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
+            self._consult_page(page, "Open the application form for this job. Do not leave this job posting. Do not submit an application.")
             # LinkedIn offsite Apply opens Share your profile. Click Continue and
             # follow the company posting instead of treating the job page as the form.
             page = self._open_application(page)
             self._wait_if_wall(page)
+            if self._stop_event.is_set():
+                return
+            self._consult_page(page, "The application page responded. Decide the next Apply step. Do not submit.")
             if self._stop_event.is_set():
                 return
             if page.locator("input[type='password']").count():
@@ -3289,6 +3717,8 @@ class ApplyEngine:
                 self._upload_resume(page, self._resume_path)
                 self._set(status="filling", message="Checking application questions")
                 self._complete_application_fields(page)
+            self._verify_filled_fields(page)
+            self._consult_page(page, "The filled application page responded. Verify the fields and decide the next step. Do not submit.")
             self._capture_live(page)
             self._wait_if_wall(page)
             if self._stop_event.is_set():

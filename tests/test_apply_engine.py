@@ -1419,3 +1419,112 @@ def test_jazzhr_name_and_location_fields_are_not_copied_blindly():
     finally:
         ENGINE._resume_path = previous
 
+
+def test_date_and_choice_questions_keep_the_portal_format():
+    from playwright.sync_api import sync_playwright
+    from backend.apply.easy_apply import format_date_value
+
+    html = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <div class="resumator-field-wrapper">
+          <div class="resumator-label">Veteran status</div>
+          <div class="resumator-input">
+            <input type="radio" name="veteran" id="vet1" value="1" /> I IDENTIFY AS A PROTECTED VETERAN<br>
+            <input type="radio" name="veteran" id="vet2" value="2" /> I AM NOT A PROTECTED VETERAN<br>
+            <input type="radio" name="veteran" id="vet0" value="0" /> I DON'T WISH TO ANSWER
+          </div>
+        </div>
+        <label>Start date <input name="start_date" id="start_date" type="date" /></label>
+        <label>Available from <input name="available_from" id="available_from" placeholder="MM/DD/YYYY" /></label>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+        veteran = ENGINE._inspect_question_format(fields["Veteran status"])
+        native = ENGINE._inspect_question_format(fields["Start date"])
+        text_date = ENGINE._inspect_question_format(fields["Available from"])
+        assert veteran["options"] == [
+            "I IDENTIFY AS A PROTECTED VETERAN",
+            "I AM NOT A PROTECTED VETERAN",
+            "I DON'T WISH TO ANSWER",
+        ]
+        assert "Yes" not in veteran["options"]
+        assert native["kind"] == "date"
+        assert native["format"] == "YYYY-MM-DD"
+        assert text_date["kind"] == "date"
+        assert text_date["format"] == "MM/DD/YYYY"
+        assert format_date_value("2030-05-17", "MM/DD/YYYY") == "05/17/2030"
+        assert ENGINE._fill_easy_apply_field(page, fields["Start date"], "05/17/2030")
+        assert ENGINE._fill_easy_apply_field(page, fields["Available from"], "2030-05-17")
+        assert page.input_value("#start_date") == "2030-05-17"
+        assert page.input_value("#available_from") == "05/17/2030"
+        browser.close()
+
+
+def test_page_decision_and_field_verify_use_saved_answers():
+    from playwright.sync_api import sync_playwright
+    from backend.settings_store import save_config, save_profile
+
+    from backend.profile_contact import contact_from_resume
+    from backend.apply.easy_apply import split_person_name
+
+    save_config({"ai_provider": "mock"})
+    save_profile({"full_name": "Casey Applicant", "email": "casey.applicant@apply.test", "location": "United States"})
+    resume = str(Path(__file__).resolve().parent.parent / "fixtures" / "sample_resume.docx")
+    full_name = contact_from_resume(resume)["full_name"]
+    first, last = split_person_name(full_name)
+    html = """
+    <html><body>
+      <a href="/jobs">Back to Jobs</a>
+      <h1>Sr Platform Engineer</h1>
+      <a href="#" onclick="document.getElementById('apply-form').hidden=false; return false;">Apply Now</a>
+      <form id="apply-form" action="/apply/jobs/details/example" hidden>
+        <label>First name <input name="first" id="first" /></label>
+        <label>Last name <input name="last" id="last" /></label>
+        <label>Email <input name="email" id="email" type="email" /></label>
+        <label>City <input name="city" id="city" /></label>
+      </form>
+    </body></html>
+    """
+    previous_job = ENGINE.state.job_id
+    previous_resume = ENGINE._resume_path
+    ENGINE.state.job_id = "page-decision-loop"
+    ENGINE._resume_path = str(Path(__file__).resolve().parent.parent / "fixtures" / "sample_resume.docx")
+    ENGINE._stop_event.clear()
+    stored = answers_path()
+    if stored.exists():
+        stored.unlink()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            decision = ENGINE._ask_model_for_page(page, "Open the application form. Do not submit.")
+            assert decision["action"] == "click"
+            assert decision["target"] == "Apply Now"
+            assert ENGINE._perform_page_decision(page, decision)
+            assert page.locator("#email").is_visible()
+            page.fill("#first", full_name)
+            page.fill("#last", full_name)
+            page.fill("#city", "United States")
+            verified = ENGINE._ask_model_to_verify(page)
+            by_label = {item["label"]: item for item in verified.get("fields") or []}
+            assert by_label["First name"]["ok"] is False
+            assert by_label["Last name"]["ok"] is False
+            assert by_label["City"]["ok"] is False
+            ENGINE._verify_filled_fields(page)
+            assert page.input_value("#first") == first
+            assert page.input_value("#last") == last
+            assert page.input_value("#city") == ""
+            browser.close()
+    finally:
+        ENGINE.state.job_id = previous_job
+        ENGINE._resume_path = previous_resume
+        ENGINE._stop_event.clear()
+        ENGINE._answers = {}
+

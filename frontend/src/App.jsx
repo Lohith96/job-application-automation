@@ -1612,12 +1612,16 @@ export default function App() {
                     <p>The application asked something that is not in your profile or saved answers. Your reply is remembered for later applications.</p>
                     {(applyState.questions || []).map((question) => {
                       const detail = (applyState.question_fields || []).find((field) => field.question === question) || {};
-                      const options = (detail.options && detail.options.length)
-                        ? detail.options
-                        : (detail.kind === "checkbox" || detail.kind === "radio" ? ["Yes", "No"] : []);
+                      const options = (detail.options && detail.options.length) ? detail.options : [];
+                      const isDate = detail.kind === "date" || ["date", "datetime-local", "month", "week"].includes(detail.input_type);
+                      const dateFormat = detail.format || detail.placeholder || "YYYY-MM-DD";
+                      const nativeDate = detail.input_type === "date" || dateFormat === "YYYY-MM-DD";
                       return (
                         <div className="stack" key={question}>
                           <div>{question}</div>
+                          {isDate && (
+                            <p className="muted">Enter this date as {dateFormat}.</p>
+                          )}
                           {options.length ? (
                             <div className="choice-row">
                               {options.map((option) => (
@@ -1631,10 +1635,18 @@ export default function App() {
                                 </button>
                               ))}
                             </div>
+                          ) : isDate ? (
+                            <input
+                              type={nativeDate ? "date" : "text"}
+                              placeholder={dateFormat}
+                              value={applyAnswers[question] || ""}
+                              onChange={(e) => setApplyAnswers({ ...applyAnswers, [question]: e.target.value })}
+                            />
                           ) : (
                             <textarea
                               value={applyAnswers[question] || ""}
                               onChange={(e) => setApplyAnswers({ ...applyAnswers, [question]: e.target.value })}
+                              placeholder={detail.placeholder || ""}
                             />
                           )}
                         </div>

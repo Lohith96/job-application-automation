@@ -35,6 +35,7 @@ Rules:
 - Do not invent employers, titles, years, tools, degrees, metrics, or work authorization.
 - If a saved answer matches the question, reuse it.
 - For yes/no or multiple-choice questions, answer with one of the given options.
+- For a date field, answer in that control's format.
 - Do not choose Decline to answer, -- No answer --, or a similar placeholder unless a saved answer already says that.
 - Do not guess gender, race, ethnicity, veteran status, disability, or a citizenship category such as US Citizen, Green Card, or EAD.
 - Do not put a country such as United States into Address, City, State, or Postal.
@@ -72,6 +73,42 @@ Rules:
 - If the application form is already visible, use wait.
 JSON shape:
 {"action":"click","target":"Apply Now","value":"","reason":""}
+"""
+
+APPLY_PAGE_PROMPT = """You decide the next Apply step from the current application page.
+Rules:
+- Return JSON only, no markdown.
+- Read the goal, page text, visible controls, and each field's label, kind, format, value, and options.
+- Choose one action: click, fill, upload, ask_user, verify, wait, review, or stop.
+- Click only a control that is listed on the page.
+- To open an application, click Apply, Apply Now, Apply for this Job, Application, Next, Continue, or Review.
+- Do not click Back, Back to Jobs, Share, or Submit.
+- Do not submit the application. Filling and review happen before any submit.
+- Fill only with values already present in the profile, resume, or saved answers.
+- Do not invent location, work authorization, hybrid willingness, gender, race, veteran status, or disability.
+- If a required answer is not in those materials, use ask_user and name that field.
+- If fields were just filled, use verify.
+- If the form is filled and the required answers are present, use review.
+- Sign-in, 2FA, and CAPTCHA are not yours to complete. Use wait.
+- A date field must keep that control's format.
+JSON shape:
+{"action":"fill","target":"","value":"","fields":[{"label":"First name","value":""}],"reason":""}
+"""
+
+APPLY_VERIFY_PROMPT = """You verify each filled application field on the current page.
+Rules:
+- Return JSON only, no markdown.
+- Check every listed field.
+- A field is ok only when its value matches the resume, profile, saved answers, or the answer the candidate just gave.
+- Do not invent a replacement value.
+- Do not guess gender, race, ethnicity, veteran status, disability, location, work authorization, or hybrid willingness.
+- First name and last name must stay split. Do not accept the full name in both boxes.
+- Do not accept a country such as United States in Address, City, State, or Postal.
+- A date field is ok only when the value uses that control's format.
+- If a field is wrong and the materials contain the correct value, set ok to false and put that known value in expected.
+- If a field is wrong and the materials do not contain the answer, set ok to false and leave expected empty.
+JSON shape:
+{"fields":[{"label":"First name","ok":true,"value":"","expected":"","reason":""}],"action":"review"}
 """
 
 SUGGEST_PROMPT = """You write resume suggestions from the JOB DESCRIPTION as full resume bullets, not short skill-line rewrites.
