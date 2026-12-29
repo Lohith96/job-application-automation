@@ -1285,3 +1285,94 @@ def test_jazzhr_defaults_are_not_treated_as_answers():
     assert years_option("6", ["0-2 years", "3-5 years", "5+ years"]) == "5+ years"
     assert choose_option("6", ["-- No answer --", "0-2 years", "3-5 years", "5+ years"]) == "5+ years"
 
+
+def test_jazzhr_name_and_location_fields_are_not_copied_blindly():
+    from playwright.sync_api import sync_playwright
+    from backend.apply.easy_apply import profile_value_for_field, split_person_name
+    from backend.profile_contact import contact_from_resume
+
+    resume = str(Path(__file__).resolve().parent.parent / "fixtures" / "sample_resume.docx")
+    contact = contact_from_resume(resume)
+    first, last = split_person_name(contact["full_name"])
+    profile = {
+        "full_name": contact["full_name"],
+        "email": contact["email"],
+        "phone": contact["phone"],
+        "location": "United States",
+        "_resume_contact_fields": ["full_name", "email", "phone"],
+    }
+    assert profile_value_for_field("First name resumator-firstname-value", profile) == first
+    assert profile_value_for_field("Last name resumator-lastname-value", profile) == last
+    assert profile_value_for_field("First name resumator-firstname-value", profile) != contact["full_name"]
+    assert profile_value_for_field("City", profile) == ""
+    assert profile_value_for_field("Address", profile) == ""
+    assert profile_value_for_field("State", profile) == ""
+    assert profile_value_for_field("Postal", profile) == ""
+
+    html = """
+    <html><body>
+      <form id="apply-form" action="/apply">
+        <div class="resumator-field-wrapper">
+          <div class="resumator-label">First name*</div>
+          <input name="resumator-firstname-value" id="resumator-firstname-value" />
+        </div>
+        <div class="resumator-field-wrapper">
+          <div class="resumator-label">Last name*</div>
+          <input name="resumator-lastname-value" id="resumator-lastname-value" />
+        </div>
+        <div class="resumator-field-wrapper" id="resumator-address">
+          <div class="resumator-label">Location *</div>
+          <input name="resumator-address-value" id="resumator-address-value" placeholder="Address" />
+          <input name="resumator-city-value" id="resumator-city-value" placeholder="City" />
+          <input name="resumator-state-value" id="resumator-state-value" placeholder="State" />
+          <input name="resumator-postal-value" id="resumator-postal-value" placeholder="Postal" />
+        </div>
+        <div class="resumator-field-wrapper">
+          <div class="resumator-label">What is your work authorization status?*</div>
+          <select name="auth">
+            <option value="resumator_no_selection" selected>-- No answer --</option>
+            <option>US Citizen</option>
+            <option>Need Sponsorship</option>
+          </select>
+        </div>
+        <div class="resumator-field-wrapper">
+          <div class="resumator-label">Are you open for hybrid role in-office / remote from Fremont, CA?*</div>
+          <select name="hybrid">
+            <option value="resumator_no_selection" selected>-- No answer --</option>
+            <option>Yes</option>
+            <option>No</option>
+          </select>
+        </div>
+      </form>
+    </body></html>
+    """
+    previous = ENGINE._resume_path
+    ENGINE._resume_path = resume
+    save_config({"ai_provider": "mock"})
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert set(fields) >= {"First name", "Last name", "Address", "City", "State", "Postal"}
+            ENGINE._fill_profile(page)
+            assert page.input_value("#resumator-firstname-value") == first
+            assert page.input_value("#resumator-lastname-value") == last
+            assert page.input_value("#resumator-address-value") == ""
+            assert page.input_value("#resumator-city-value") == ""
+            assert page.input_value("#resumator-state-value") == ""
+            assert page.input_value("#resumator-postal-value") == ""
+            pending = ENGINE._unanswered_easy_apply_fields(page)
+            labels = {str(field.get("label") or "") for field in pending}
+            assert {"Address", "City", "State", "Postal", "What is your work authorization status?", "Are you open for hybrid role in-office / remote from Fremont, CA?"} <= labels
+            held = ENGINE._fill_pending_with_model(page, pending)
+            held_labels = {str(field.get("label") or "") for field in held}
+            assert "What is your work authorization status?" in held_labels
+            assert "Are you open for hybrid role in-office / remote from Fremont, CA?" in held_labels
+            assert page.locator("select[name='hybrid']").input_value() == "resumator_no_selection"
+            assert page.locator("select[name='auth']").input_value() == "resumator_no_selection"
+            browser.close()
+    finally:
+        ENGINE._resume_path = previous
+

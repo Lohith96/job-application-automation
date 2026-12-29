@@ -37,6 +37,9 @@ Rules:
 - For yes/no or multiple-choice questions, answer with one of the given options.
 - Do not choose Decline to answer, -- No answer --, or a similar placeholder unless a saved answer already says that.
 - Do not guess gender, race, ethnicity, veteran status, disability, or a citizenship category such as US Citizen, Green Card, or EAD.
+- Do not put a country such as United States into Address, City, State, or Postal.
+- First name and last name are different fields. Do not put the full name into both.
+- Do not treat willing_to_relocate as an answer to a hybrid, in-office, or onsite question.
 - If the materials do not support an answer, set unknown to true and leave answer empty.
 JSON shape:
 {"answers":[{"question":"...","answer":"...","unknown":false}]}

@@ -41,6 +41,26 @@ def country_code_label(phone: str, location: str = "") -> str:
     return ""
 
 
+def split_person_name(full_name: str) -> tuple[str, str]:
+    parts = [part for part in str(full_name or "").split() if part]
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return parts[0], " ".join(parts[1:])
+
+
+def _country_only_location(location: str) -> bool:
+    return location.strip().lower() in {
+        "united states",
+        "united states of america",
+        "usa",
+        "us",
+        "u.s.",
+        "u.s.a.",
+    }
+
+
 def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
     hay = (label or "").lower()
     profile = usable_apply_profile(profile)
@@ -52,12 +72,33 @@ def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
         return national or phone
     if "email" in hay or "e-mail" in hay:
         return str(profile.get("email") or "")
-    if any(token in hay for token in ("full name", "first name", "last name")) or hay.strip() in {"name", "your name"}:
-        return str(profile.get("full_name") or "")
+    full_name = str(profile.get("full_name") or "")
+    if "first name" in hay or "firstname" in hay or hay.strip() in {"first", "given name"}:
+        return split_person_name(full_name)[0]
+    if "last name" in hay or "lastname" in hay or "surname" in hay or hay.strip() in {"last", "family name"}:
+        return split_person_name(full_name)[1]
+    if any(token in hay for token in ("full name", "your name")) or hay.strip() in {"name"}:
+        return full_name
     if "linkedin" in hay:
         return str(profile.get("linkedin_url") or "")
-    if "city" in hay or "location" in hay:
-        return str(profile.get("location") or "")
+    location = str(profile.get("location") or "").strip()
+    if any(token in hay for token in ("postal", "zip", "postcode")):
+        return str(profile.get("postal") or profile.get("zip") or "")
+    if re.search(r"\bstate\b", hay) and "united states" not in hay:
+        return str(profile.get("state") or "")
+    if any(token in hay for token in ("address", "street")):
+        return str(profile.get("address") or "")
+    if re.search(r"\bcity\b", hay):
+        city = str(profile.get("city") or "").strip()
+        if city:
+            return city
+        if location and not _country_only_location(location):
+            return location.split(",")[0].strip()
+        return ""
+    if re.search(r"\bcountry\b", hay):
+        return location if _country_only_location(location) else str(profile.get("country") or "")
+    if "location" in hay:
+        return "" if _country_only_location(location) else location
     return ""
 
 
