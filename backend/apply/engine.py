@@ -529,12 +529,134 @@ class ApplyEngine:
                     return None
         return wall
 
-    def _visible_captcha_challenge(self, page: Page) -> bool:
-        body = ""
+    def _page_body_text(self, page: Page) -> str:
         try:
-            body = (page.inner_text("body") or "").lower()
+            return (page.inner_text("body") or "").lower()
         except Exception:
-            body = ""
+            return ""
+
+    def _captcha_expired(self, page: Page) -> bool:
+        body = self._page_body_text(page)
+        return any(
+            token in body
+            for token in (
+                "verification expired",
+                "check the checkbox again",
+                "captcha expired",
+                "the captcha has expired",
+            )
+        )
+
+    def _captcha_response_present(self, page: Page) -> bool:
+        selectors = (
+            "textarea[name='g-recaptcha-response']",
+            "#g-recaptcha-response",
+            "textarea[name='h-captcha-response']",
+            "[name='h-captcha-response']",
+            "textarea[name='cf-turnstile-response']",
+            "[name='cf-turnstile-response']",
+        )
+        for sel in selectors:
+            loc = page.locator(sel)
+            try:
+                count = loc.count()
+            except Exception:
+                continue
+            for i in range(count):
+                node = loc.nth(i)
+                value = ""
+                try:
+                    value = node.input_value()
+                except Exception:
+                    try:
+                        value = node.get_attribute("value") or ""
+                    except Exception:
+                        value = ""
+                if str(value or "").strip():
+                    return True
+        try:
+            token = page.evaluate(
+                """() => {
+                  const nodes = document.querySelectorAll(
+                    'textarea[name="g-recaptcha-response"], #g-recaptcha-response, textarea[name="h-captcha-response"], [name="h-captcha-response"], textarea[name="cf-turnstile-response"], [name="cf-turnstile-response"]'
+                  );
+                  for (const node of nodes) {
+                    const value = String(node.value || node.textContent || '').trim();
+                    if (value) return value;
+                  }
+                  return '';
+                }"""
+            )
+        except Exception:
+            token = ""
+        return bool(str(token or "").strip())
+
+    def _captcha_checkbox_checked(self, page: Page) -> bool:
+        selectors = (
+            "#recaptcha-anchor[aria-checked='true']",
+            ".recaptcha-checkbox-checked",
+            "#checkbox[aria-checked='true']",
+            "[role='checkbox'][aria-checked='true']",
+        )
+        for frame in page.frames:
+            url = (frame.url or "").lower()
+            title = ""
+            try:
+                title = (frame.name or "").lower()
+            except Exception:
+                title = ""
+            if not any(token in f"{url} {title}" for token in ("recaptcha", "hcaptcha", "captcha")):
+                continue
+            for sel in selectors:
+                try:
+                    if frame.locator(sel).count():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _captcha_solved(self, page: Page) -> bool:
+        if self._captcha_expired(page):
+            return False
+        return self._captcha_response_present(page) or self._captcha_checkbox_checked(page)
+
+    def _captcha_challenge_open(self, page: Page) -> bool:
+        selectors = (
+            "iframe[src*='recaptcha']",
+            "iframe[src*='hcaptcha']",
+            "iframe[src*='captcha']",
+            "iframe[title*='captcha']",
+            "iframe[title*='recaptcha']",
+        )
+        for sel in selectors:
+            loc = page.locator(sel)
+            try:
+                count = loc.count()
+            except Exception:
+                continue
+            for i in range(count):
+                node = loc.nth(i)
+                try:
+                    if not node.is_visible():
+                        continue
+                    title = (node.get_attribute("title") or "").lower()
+                    if "challenge" not in title or "expires" in title:
+                        continue
+                    box = node.bounding_box() or {}
+                    width = float(box.get("width") or 0)
+                    height = float(box.get("height") or 0)
+                    if width >= 80 and height >= 80:
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _visible_captcha_challenge(self, page: Page) -> bool:
+        if self._captcha_expired(page):
+            return True
+        if self._captcha_solved(page):
+            return False
+        body = self._page_body_text(page)
         if any(
             token in body
             for token in (
@@ -594,6 +716,7 @@ class ApplyEngine:
         return f"{html}\n{text}"
 
     def _wait_if_wall(self, page: Page) -> None:
+        resumed_captcha = False
         while not self._stop_event.is_set():
             wall = detect_wall(self._page_text(page), page.url)
             # If the application form is already present, do not treat footer sign-in as a wall.
@@ -601,8 +724,14 @@ class ApplyEngine:
                 if wall in {"signin", "signup"} and page.locator("input[type='password']").count() == 0:
                     wall = None
             if wall == "captcha":
-                if not self._visible_captcha_challenge(page):
+                if self._captcha_expired(page) or self._captcha_challenge_open(page):
+                    wall = "captcha"
+                elif not self._visible_captcha_challenge(page):
                     wall = "signin" if page.locator("input[type='password']").count() else None
+                elif resumed_captcha and self._has_application_form(page):
+                    # The checkbox label stays on the form after it is solved.
+                    # Resume means the user finished that check, so filling can start.
+                    wall = None
             wall = self._linkedin_wall(page, wall)
             if not wall:
                 return
@@ -635,6 +764,8 @@ class ApplyEngine:
             self._drain_user_actions(page)
             if self._stop_event.is_set():
                 return
+            if wall == "captcha":
+                resumed_captcha = True
             self._set(status="checking", wall=None, message="Checking whether the wall is cleared")
             page.wait_for_timeout(800)
 
