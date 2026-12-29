@@ -172,6 +172,36 @@ def test_easy_apply_url_and_contact_mapping():
     ENGINE._answers.pop(citizen_question, None)
 
 
+def test_ashby_apply_for_this_job_control_is_recognized():
+    from playwright.sync_api import sync_playwright
+
+    html = """
+    <html><body>
+      <a role="tab" href="/application">Application</a>
+      <a href="/application">Apply for this Job</a>
+      <button type="button">Apply for this Job</button>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        button = ENGINE._visible_apply_button(page)
+        assert button is not None
+        assert "apply for this job" in ((button.inner_text() or "").lower())
+        page.set_content(
+            """
+            <html><body>
+              <input id="_systemfield_name" />
+              <input id="_systemfield_email" type="email" />
+              <input id="_systemfield_resume" type="file" />
+            </body></html>
+            """
+        )
+        assert ENGINE._has_application_form(page)
+        browser.close()
+
+
 def test_live_preview_screenshot_keeps_the_viewport():
     from PIL import Image
     from playwright.sync_api import sync_playwright

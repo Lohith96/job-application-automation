@@ -132,7 +132,12 @@ COMPANY_POSTING_HTML = """
 <body>
   <h1>Senior Cloud Engineer</h1>
   <p>Apply on this company site.</p>
-  <a href="/company-apply">Apply now</a>
+  <nav>
+    <a role="tab" href="/company-posting">Overview</a>
+    <a role="tab" href="/company-apply">Application</a>
+  </nav>
+  <a href="/company-apply">Apply for this Job</a>
+  <button type="button" onclick="location.href='/company-apply'">Apply for this Job</button>
 </body></html>
 """
 
