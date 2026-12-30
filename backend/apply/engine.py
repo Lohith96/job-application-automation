@@ -35,7 +35,7 @@ from .answers import question_caution, load_answers, normalize_question, remembe
 from . import employment, workday
 from .chat import ApplicationChat
 from .recovery import PortalRecovery
-from .address import is_country_label, country_option, address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
+from .address import OWNED_OPTIONS, is_country_label, country_option, address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
 from .steps import NEXT, controls, final_control, click_next, navigation_status, step_signature, application_frames
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
@@ -1176,7 +1176,11 @@ class ApplyEngine:
             label = el.evaluate(
                 """e => {
                   const clean = (text) => String(text || '').replace(/\\s+/g, ' ').replace(/\\*+$/g, '').trim();
-                  const generic = (text) => /^(type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
+                  const generic = (text) => /^((?:search|select|textbox)(?:\\.{3}|…)?|type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
+                  if (e.closest('[data-testid="phone_number-code"]')) return 'Country phone code';
+                  const refs = (e.getAttribute('aria-labelledby') || '').split(/\\s+/);
+                  const linked = clean(refs.map(id => e.ownerDocument.getElementById(id)?.textContent || '').join(' '));
+                  if (linked && !generic(linked)) return linked;
                   const id = e.id;
                   if (id) {
                     const lab = document.querySelector(`label[for="${CSS.escape(id)}"]`);
@@ -2131,15 +2135,16 @@ class ApplyEngine:
                           return rect.width > 0 && rect.height > 0;
                         });
                       };
-                      const genericPrompt = (text) => /^(type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
+                      const genericPrompt = (text) => /^((?:search|select|textbox)(?:\\.{3}|…)?|type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
                       const labelFor = (el) => {
+                        if (el.closest('[data-testid="phone_number-code"]')) return 'Country phone code';
                         const wd = el.closest('[data-automation-id^="formField-"]');
                         const ownLabel = wd && wd.querySelector('label,legend');
                         if (ownLabel && !el.matches('input[type=radio]') && clean(ownLabel.innerText))
                           return clean(ownLabel.innerText);
                         if (el.matches('select,[role=combobox],[aria-autocomplete]')) {
                           const name = clean(el.getAttribute('aria-label'));
-                          if (name) return name;
+                          if (name && !el.hasAttribute('aria-labelledby') && !genericPrompt(name)) return name;
                           const wrapper = el.closest('label');
                           if (wrapper) {
                             const copy = wrapper.cloneNode(true);
@@ -2151,14 +2156,14 @@ class ApplyEngine:
                         if (labelledBy) {
                           const text = labelledBy.split(/\\s+/).map((id) => {
                             const node = document.getElementById(id);
-                            return node ? node.innerText : '';
+                            return node ? node.textContent : '';
                           }).join(' ');
                           if (clean(text) && !optionOnly(text) && !genericPrompt(text)) return clean(text);
                         }
-                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element, .ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"], .resumator-field-wrapper');
+                        const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-testid="field"], [data-test-form-element], .fb-dash-form-element, .jobs-easy-apply-form-element, .ashby-application-form-field-entry, [class*="fieldEntry"], [class*="field-entry"], .resumator-field-wrapper');
                         const placeholder = clean(el.getAttribute('placeholder') || '');
                         const groupedInputs = group ? group.querySelectorAll('input:not([type="hidden"]), textarea, select') : [];
-                        if (placeholder && groupedInputs.length > 1) return placeholder;
+                        if (placeholder && !genericPrompt(placeholder) && groupedInputs.length > 1) return placeholder;
                         const identName = `${el.getAttribute('name') || ''} ${el.id || ''}`.toLowerCase();
                         if (identName.includes('disability_signature')) return 'Disability signature';
                         if (identName.includes('disability_date')) return 'Disability date';
@@ -2212,6 +2217,7 @@ class ApplyEngine:
                         if (/this field is required/i.test(hay)) return true;
                         if (isOptional(el)) return false;
                         if (el.required || el.getAttribute('aria-required') === 'true') return true;
+                        if (el.getAttribute('aria-required') === 'false') return false;
                         if (requiredMark(el)) return true;
                         return /\\*/.test(hay);
                       };
@@ -2351,6 +2357,7 @@ class ApplyEngine:
                           value: (blankValue(value) || (tag === 'select' && blankValue(rawValue))) ? '' : String(value || '').trim(),
                           options,
                           required: isRequired(el),
+                          optional: el.getAttribute('aria-required') === 'false' && !isRequired(el),
                         });
                       }
                       const seenYesNo = new Set();
@@ -2412,7 +2419,7 @@ class ApplyEngine:
                     elif not matches and (key or in_application_form(page, item)):
                         prepared.append(item)
                     continue
-                if key in existing:
+                if key and key in existing:
                     if item.get("managed_choice"):
                         existing[key].update(item)
                     if item["required"]:
@@ -2516,7 +2523,7 @@ class ApplyEngine:
                 label=label,
             ) or "YYYY-MM-DD"
         else:
-            item["format"] = str(item.get("format") or placeholder or "")
+            item["format"] = str(item.get("format") or ("" if kind == "select" else placeholder))
         item["input_type"] = input_type
         return item
 
@@ -2769,6 +2776,10 @@ class ApplyEngine:
             return choice_matches(field, wanted)
         if current == wanted or current.casefold() == wanted.casefold():
             return True
+        if re.fullmatch(r"(?:mobile |home |work )?phone(?: number)?", str(field.get("label") or ""), re.I):
+            digits = re.sub(r"[ ().-]", "", current)
+            if digits.isdigit() and len(digits) >= 7 and digits == re.sub(r"[ ().-]", "", wanted):
+                return True
         if self._numeric_answer_matches(field, current, wanted):
             return True
         if self._equivalent_choice_answer(field, current, wanted):
@@ -2796,7 +2807,7 @@ class ApplyEngine:
         if listed:
             return listed
         key = normalize_question(str(field.get("label") or ""))
-        if key and key in self._choice_options:
+        if key and key in self._choice_options and not field.get("searchable"):
             return list(self._choice_options[key])
         options: list[str] = []
         if field.get("frame_key"):
@@ -2839,6 +2850,17 @@ class ApplyEngine:
         try:
             control.click(timeout=3000)
             page.wait_for_timeout(200)
+            for _ in range(10):
+                owned = control.evaluate("el => (" + OWNED_OPTIONS + ").call(el)")
+                if owned is None:
+                    break
+                if owned:
+                    page.keyboard.press("Escape")
+                    return owned
+                page.wait_for_timeout(100)
+            else:
+                page.keyboard.press("Escape")
+                return []
             options = []
             loc = self._field_scope(page, field).locator("[role='option'], [role='menuitem'], [role='listboxoption']")
             for item in loc.all():
@@ -2901,6 +2923,9 @@ class ApplyEngine:
             return ""
         if is_country_label(field.get("label", "")):
             return country_option(answer, options)
+        # A partial match in a filtered component menu can change the answer.
+        if field.get("managed_choice") and not address_key(field.get("label", "")):
+            return self._listed_option(answer, options)
         mapped = choose_option(answer, options)
         if mapped:
             return mapped
@@ -2933,10 +2958,12 @@ class ApplyEngine:
             else:
                 control.click(timeout=3000)
                 page.wait_for_timeout(200)
+                ids = (control.get_attribute("aria-controls") or control.get_attribute("aria-owns") or "").split()
                 matches = [
                     item
                     for item in self._field_scope(page, field).locator("[role='option'], [role='menuitem'], [role='listboxoption']").all()
                     if item.is_visible() and " ".join((item.inner_text() or "").split()).casefold() == option.casefold()
+                    and (not ids or item.evaluate("(el, ids) => ids.some(id => el.getRootNode().getElementById(id)?.contains(el))", ids))
                 ]
                 if len(matches) != 1:
                     try:
@@ -3068,6 +3095,9 @@ class ApplyEngine:
                     continue
                 option.click(timeout=2000)
                 page.wait_for_timeout(350)
+                if field.get("label", "").casefold() == "location":
+                    handle.evaluate("el => el.blur()")
+                    page.wait_for_timeout(180)
                 return handle.evaluate("""(el,value)=>el.isConnected && el.value.trim()===value &&
                     el.getAttribute('aria-expanded')!=='true' && el.getAttribute('aria-invalid')!=='true'""", chosen)
             if handle.input_value() == value:
@@ -3089,7 +3119,8 @@ class ApplyEngine:
             return bool(str(field.get("value") or "").strip())
         if self._field_holds_intended_value(field, value):
             return True
-        if field.get("searchable") and not field.get("managed_choice"):
+        if field.get("searchable") and (not field.get("managed_choice") or
+                (field.get("role") == "textbox" and field.get("label", "").casefold() == "location")):
             return self._fill_searchable(page, field, value)
         if field.get("workday"):
             filled = workday.fill_field(page, field, value)
@@ -3715,6 +3746,8 @@ class ApplyEngine:
         )
         if self._question_caution(label):
             return ""
+        if label == "Country phone code" and re.fullmatch(r"\+\d+ [A-Z]{2}", str(field.get("value") or "")) and not self._saved_answer_differs(field):
+            return field["value"]
         if label.casefold() in {"phone device type", "phone extension", "phone number extension"}:
             return str(self._answers.get(label) or remembered_answer(label) or "")
         key = address_key(label)
@@ -3769,7 +3802,8 @@ class ApplyEngine:
             if not label:
                 continue
             if (field.get("optional") and not field.get("required")
-                    and not self._field_rejected(page, field) and not self._saved_answer_differs(field)):
+                    and not self._field_rejected(page, field)
+                    and (not field.get("value") or not self._saved_answer_differs(field))):
                 continue
             if resume_step and self._resume_choice_field(field):
                 continue
@@ -3807,6 +3841,8 @@ class ApplyEngine:
         return not (option_matches(current, mapped) or option_matches(current, known) or current.lower() == known.lower())
 
     def _saved_choice_missing(self, field: dict[str, Any]) -> bool:
+        if field.get("optional") and not field.get("required"):
+            return False
         if str(field.get("kind") or "") not in {"radio", "select"}:
             return False
         label = str(field.get("label") or "").strip()

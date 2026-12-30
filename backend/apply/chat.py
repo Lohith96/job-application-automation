@@ -192,6 +192,34 @@ class ApplicationChat:
         fields = [f for f in self.engine._read_easy_apply_fields(page) if eligible(f)]
         return (state.session_id, state.status, page.url, fields)
 
+    def dropdown_report(self, page, message):
+        engine = self.engine
+        fields = self.inspect(page)[3]
+        choices = [f for f in fields if f["kind"] == "select"]
+        named = [choices[i] for i in mentioned_fields(message, choices)]
+        missing = [f for f in choices if f.get("required") and not engine._easy_apply_field_answered(f)]
+        targets = named or missing
+        lines = []
+        if not targets:
+            lines.append("No unanswered required dropdowns are visible.")
+        for field in targets[:4]:
+            label = field["label"]
+            options = engine._read_page_choice_options(page, field)
+            status = "required" if field.get("required") else "optional"
+            if options:
+                detail = " · ".join(options[:12])
+                if len(options) > 12:
+                    detail += " …"
+            else:
+                detail = "Type a search term to load matches." if field.get("searchable") else "No options loaded."
+            lines.append(f"{label} ({status}) — {detail}")
+        if not named:
+            optional = [f["label"] for f in choices if not f.get("required") and not f.get("value")]
+            if optional:
+                lines.append("You can leave these blank — " + ", ".join(optional) + ".")
+        lines.append(navigation_status(page))
+        return {"reply": " ".join(lines)}
+
     def ask(self, session_id, message="", token="", remember=False):
         if not self.lock.acquire(blocking=False):
             raise ValueError("Finish the previous request first.")
@@ -298,6 +326,10 @@ class ApplicationChat:
                     result = engine.run_on_page(repair)
                     if result:
                         return result
+                if not BLOCKED.search(message) and re.search(r"\b(?:dropdowns?|drop[- ]downs?|options)\b", message, re.I) and not re.search(
+                    r"\b(?:choose|set|change|update|select|pick|fill|enter)\b", message, re.I
+                ):
+                    return engine.run_on_page(lambda page: self.dropdown_report(page, message))
                 def inspect_step(page):
                     snapshot = self.inspect(page)
                     return snapshot, engine._address_blocker(page, snapshot[3]) or navigation_status(page)
@@ -325,7 +357,9 @@ class ApplicationChat:
                     plans = [{"index": index, "value": value}]
                     use_saved = True
             provider = engine._ai_provider()
-            if message.lower().rstrip("?.") == "what is missing":
+            if re.search(r"\b(?:what (?:is missing|are you waiting for|is your [qw]uestion)|are you waiting|what do you need)\b", message, re.I):
+                if state.status == "questions" and state.questions:
+                    return {"reply": "I’m waiting for your answers to " + " · ".join(state.questions)}
                 return {"reply": "Required fields still empty: " + ", ".join(missing) if missing
                         else navigation}
             asked = mentioned_fields(message, fields)
