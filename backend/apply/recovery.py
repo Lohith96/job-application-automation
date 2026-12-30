@@ -35,6 +35,21 @@ CONTROL = """el => {
 }"""
 
 
+# Text in view and where it sits. Typed values are not text nodes, and lists of choices are left out.
+NEARBY_TEXT = """() => {
+    const out = [], walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode() && out.length < 80) {
+        const text = walk.currentNode.textContent.replace(/\\s+/g, ' ').trim(), el = walk.currentNode.parentElement;
+        if (!text || text.length > 80 || el.closest('script,style,noscript,select,option,textarea,button,nav,header,footer,[role=listbox],[role=combobox],[contenteditable=true]')) continue;
+        const range = document.createRange(); range.selectNodeContents(walk.currentNode);
+        const box = range.getBoundingClientRect();
+        if (!box.width || box.bottom < 0 || box.top > innerHeight || getComputedStyle(el).visibility !== 'visible') continue;
+        out.push({text, box: {x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height)}});
+    }
+    return out;
+}"""
+
+
 def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
@@ -105,7 +120,7 @@ class PortalRecovery:
                     continue
             if meta["required"] or "*" in meta["hint"]:
                 pending.append((el, meta, key))
-        if not pending or engine._ai_provider() != "openai_api" or not load_config().get("visual_recovery", True):
+        if not pending or not engine._ai_provider().endswith("_api") or not load_config().get("visual_recovery", True):
             return changed
         # Scroll to the first unresolved field. Only ask about controls in view.
         pending[0][0].scroll_into_view_if_needed(timeout=1500)
@@ -121,17 +136,13 @@ class PortalRecovery:
         if engine._stop_event.is_set() or page.url != url or engine._visible_wall(page):
             return changed
         self.seen.add(signature)
-        engine._set(message="Checking unresolved fields in the browser image", decision="OpenAI · visual recovery")
-        prompt = ("Identify only unambiguous blank applicant contact fields by their visible labels. "
-                  "Omit optional, sensitive, unrelated or uncertain fields. Never give answers. "
-                  'Return JSON {"fields":[{"index":0,"label":"City"}]}. Allowed labels and '
-                  "control rectangles in viewport pixels: " + json.dumps([LABELS, visible]))
+        engine._set(message="Checking unlabelled fields", decision="AI · reading the text around unlabelled fields")
+        payload = {"labels": LABELS, "visible_text": page.evaluate(NEARBY_TEXT),
+                   "fields": [{"index": i, "box": box, "hint": pending[i][1]["hint"]} for i, box in visible.items()]}
         try:
-            image = page.screenshot(type="jpeg", quality=75, scale="css", timeout=4000,
-                mask=[page.locator("input:visible,textarea:visible,select:visible,[contenteditable=true],iframe:visible,[role=combobox]:visible")])
-            result = AIAdapter("openai_api").inspect_form(prompt, image)
+            result = AIAdapter(engine._ai_provider()).inspect_form(payload)
         except Exception as exc:
-            self.last_issue = f"Visual recovery unavailable ({type(exc).__name__})."
+            self.last_issue = f"Field recovery unavailable ({type(exc).__name__})."
             engine._set(decision=self.last_issue)
             return changed
         actions = result.get("fields") if isinstance(result, dict) else None
@@ -146,7 +157,7 @@ class PortalRecovery:
             if self._apply(engine, page, url, el, meta, label, profile):
                 if sum(k == key for _, _, k in entries) == 1:
                     self.remember(key, label)
-                engine._set(decision="Verified visual recovery · " + label)
+                engine._set(decision="Verified field recovery · " + label)
                 changed = True
         return changed
 

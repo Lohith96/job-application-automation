@@ -370,7 +370,7 @@ class ApplicationChat:
                     return result
                 else:
                     if state.status in {"review", "paused"}:
-                        context = {"request": message, "navigation": result["reply"], "fields": [],
+                        context = {"task": "application_chat", "request": message, "navigation": result["reply"], "fields": [],
                                    "status": state.status, "missing": []}
                         advice = AIAdapter(engine._ai_provider()).complete_json(PROMPT + "\nINPUT:\n" + json.dumps(context))
                         if advice.get("reply"):
@@ -495,7 +495,7 @@ class ApplicationChat:
                 if state.status == "questions":
                     return {"reply": summary + " Save the answers if the page is still waiting, then continue without approving submission."}
             if not plans and provider.endswith("_api"):
-                context = {"request": message, "status": state.status, "missing": missing, "navigation": navigation,
+                context = {"task": "application_chat", "request": message, "status": state.status, "missing": missing, "navigation": navigation,
                            "fields": [{"index": i, "label": f["label"], "required": bool(f.get("required")),
                                        "options": f.get("options", [])[:50]}
                                       for i, f in enumerate(fields)]}

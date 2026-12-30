@@ -162,7 +162,7 @@ Direct commands work offline. For free-form requests, configure an API provider 
 
 **Apply with AI** starts the agent for the selected job. It checks required answers, retries delayed controls, refreshes dropdown choices, and checks that the form advanced. After you complete sign-in or verification, it continues when the application form is visible on two consecutive checks. Use **Resume** if the site does not expose a recognizable form.
 
-- **Visual recovery** is on by default with the OpenAI API. Turn it off in Settings under AI provider. For unresolved contact fields, the app can send a viewport screenshot to the configured OpenAI model. It masks standard inputs and embedded frames, but other visible text may contain personal information. API charges apply. The model identifies a field from an allowed list. The app uses your profile for its value and verifies the result. Vision is limited to eight distinct attempts per application.
+- **Unlabelled contact fields**: with an API provider, the app can ask the AI to name a field from the text around it. It sends that text only, never a screenshot, and your details are removed first. The app fills the value from your profile. Limited to eight attempts per application. Turn it off in Settings.
 - **Portal memory** stores hashed site and field identifiers, verified contact field types and dropdown methods in `data/portal_strategies.json`. This file contains no answer values or screenshots. To reset it, close Studio and remove that file. A new application uses the current profile and answers.
 - **When the agent pauses**, check the named field or verification request. A missing answer, an ambiguous control, or a page that still fails validation may require your input. The final submit action requires **Approve and submit**.
 
@@ -221,6 +221,19 @@ REAL_RESUME_PATH=/path/to/your_resume.docx pytest -q
 ```
 
 ## Privacy
+
+Every AI request passes through one guard ([`backend/ai/privacy.py`](backend/ai/privacy.py)), including the copy/paste prompts. It sends only listed fields and stops a request it does not recognise.
+
+| Never sent to the AI | Sent to the AI |
+| --- | --- |
+| Name, email, phone, address, LinkedIn and website | Job description and your work summary, bullets and skills, with names of employers and schools replaced by tokens |
+| Work authorization, sponsorship, salary, relocation and other profile values | Application questions, their options and button captions |
+| Your saved answers and what is typed in a form | Whether each field is filled or empty |
+| Resume file, header, employer names, dates and schools | Wording of questions you answered before, without the answers |
+| Screenshots | Your chat message, with everything except common words and field names replaced by tokens |
+
+The app puts tokens such as `[EMPLOYER_1]` back on your computer. Your work bullets are needed to tailor a resume, so avoid writing private facts in them.
+
 
 - Personal resumes, `profile.json`, `.env`, SQLite databases, and browser profiles stay local and are gitignored.
 - The committed fixture is an anonymized sample (`fixtures/sample_resume.docx`).

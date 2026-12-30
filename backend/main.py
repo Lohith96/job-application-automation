@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .ai.adapter import AIError, PasteRequired, available_providers, get_adapter
+from .ai.privacy import guard, restore
 from .ai.payload import (
     build_tailor_payload,
     extract_json_object,
@@ -156,7 +157,7 @@ def _refresh_suggestions(job_id: str, slots: dict[str, Any], jd_text: str) -> di
         )
     except PasteRequired:
         update_job(job_id, suggestions_json={})
-        return {"mode": "paste", "prompt": suggestion_prompt(slots, jd_text, parsed.payload_slots())}
+        return {"mode": "paste", "prompt": guard(suggestion_prompt(slots, jd_text, parsed.payload_slots()))[0]}
     except (AIError, ValueError, TailorError) as exc:
         update_job(job_id, suggestions_json={"changes": [], "extra_points": [], "optional_points": []})
         return {"mode": "error", "detail": str(exc), "changes": [], "extra_points": [], "optional_points": []}
@@ -640,7 +641,7 @@ def approve_jd(job_id: str, manual: bool = False) -> dict[str, Any]:
 def paste_tailor(job_id: str, body: PasteRequest) -> dict[str, Any]:
     job = require_job(job_id)
     try:
-        pasted = extract_json_object(body.json_text)
+        pasted = extract_json_object(restore(body.json_text))
     except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(
             400,
@@ -747,7 +748,7 @@ def paste_suggestions(job_id: str, body: PasteRequest) -> dict[str, Any]:
     if not tailored.exists():
         raise HTTPException(400, "Tailor the resume before pasting suggestions")
     try:
-        pasted = extract_json_object(body.json_text)
+        pasted = extract_json_object(restore(body.json_text))
     except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(400, "Paste the suggestions JSON reply, starting with {\"changes\":.") from exc
     allowed = {slot.id for slot in parse_resume(current_resume_path()).slots}
