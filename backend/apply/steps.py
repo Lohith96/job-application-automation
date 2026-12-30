@@ -23,6 +23,7 @@ _BUTTONS = ("button:visible, [role=button]:visible, input[type=button]:visible, 
 APPLY_TO_JOB = re.compile(r"^apply to (?:this |the )?(?:job|position|role)$", re.I)
 BACK = re.compile(r"^(?:back|previous)$", re.I)
 BACK_STEP = re.compile(r"^[\s←‹<«]*(?:go )?(?:back|previous)(?: (?:to )?(?:the )?(?:previous )?(?:step|page|section))?$", re.I)
+SAVE = re.compile(r"^save$", re.I)
 REVIEW_APPLY = re.compile(r"^apply$", re.I)
 REVIEW_CLOSE = re.compile(r"^close$", re.I)
 
@@ -156,6 +157,8 @@ def safe_buttons(page):
         except BrowserError:
             continue
         for index, caption in enumerate(captions):
+            if SAVE.fullmatch(caption or "") and saving_submits(page) is not None:
+                continue
             if caption and len(caption) <= 60 and _words(caption) and not UNSAFE.search(caption):
                 found.append((caption, buttons.nth(index)))
     return found
@@ -200,6 +203,18 @@ def review_apply_control(page):
     return apply_buttons[0]
 
 
+def saving_submits(page):
+    """Avature and similar sites send the whole application with a plain “Save” on the last step."""
+    buttons = controls(page, SAVE)
+    if len(buttons) != 1 or controls(page, NEXT):
+        return None
+    return buttons[0] if buttons[0].evaluate(r"""el => {
+        if (el.type !== 'submit' || !el.form) return false;
+        const last = /\bstep (\d+) of \1\b/i.test(document.body.innerText || '');
+        return last || !!el.form.querySelector('input[type=file][required],input[type=file][aria-required=true]');
+    }""") else None
+
+
 def last_step_apply(page):
     """“Apply to Job” starts an application on a job page and submits it beside Back on a filled-in step."""
     buttons = controls(page, APPLY_TO_JOB)
@@ -222,7 +237,7 @@ def final_control(page):
         return buttons[0]
     if last := last_step_apply(page):
         return last
-    return review_apply_control(page)
+    return review_apply_control(page) or saving_submits(page)
 
 
 def application_frames(page):

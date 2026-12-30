@@ -11,8 +11,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urljoin
 
-from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
+from playwright.sync_api import BrowserContext, Error as BrowserError, Page, Playwright, sync_playwright
 
 from ..ai.adapter import AIAdapter, AIError, PasteRequired, configured_model
 from ..ai.privacy import shape as privacy_shape, work_history
@@ -66,6 +67,11 @@ def linkedin_job_id(url: str) -> str:
         return match.group(1)
     match = re.search(r"[?&]currentJobId=(\d+)", url or "")
     return match.group(1) if match else ""
+
+DIALOG = "[role=dialog]:visible, [aria-modal=true]:visible, dialog[open]"
+# Ways past an optional sign-in that never create an account.
+GUEST = re.compile(r"(?:apply |continue |proceed )?without (?:a |my )?(?:resume|résumé|cv)|(?:apply|continue|proceed) as (?:a )?guest"
+                   r"|(?:apply|continue|proceed) without (?:an |creating an )?account|(?:apply|continue) without (?:signing|logging) in|apply manually", re.I)
 
 WALL_PATTERNS = {
     "signin": [
@@ -201,6 +207,7 @@ class ApplyEngine:
         self._resume_sent = ""
         self._consent_notified = False
         self._awaiting_form = False
+        self._guest_tried: set[str] = set()
         self._submit_attempted = False
         self._start_args: dict[str, Any] = {}
 
@@ -281,6 +288,7 @@ class ApplyEngine:
         self._resume_sent = ""
         self._consent_notified = False
         self._awaiting_form = False
+        self._guest_tried: set[str] = set()
         self._submit_attempted = False
         self._start_args = {"job_id": job_id, "apply_url": apply_url, "resume_path": resume_path,
                             "jd_text": jd_text, "headless": headless}
@@ -933,6 +941,8 @@ class ApplyEngine:
             wall = self._linkedin_wall(page, wall)
             if not wall:
                 return
+            if wall in {"signin", "signup"} and self._continue_as_guest(page):
+                continue
             shot = DATA_DIR / "screenshots" / f"{self.state.job_id}_wall.png"
             shot.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -1687,7 +1697,7 @@ class ApplyEngine:
         except Exception:
             return [page]
 
-    def _wait_for_handoff_page(self, page: Page, before: list[Page], timeout_ms: int = 12000) -> Page:
+    def _wait_for_handoff_page(self, page: Page, before: list[Page], timeout_ms: int = 12000, start: str = "") -> Page:
         deadline = time.time() + (timeout_ms / 1000.0)
         while time.time() < deadline:
             pages = self._open_pages(page)
@@ -1705,7 +1715,7 @@ class ApplyEngine:
             except Exception:
                 return self._follow_apply_page(page, before)
             current = page.url or ""
-            if current and not is_linkedin_url(current) and "offsite-job" not in current:
+            if current and current != start and not is_linkedin_url(current) and "offsite-job" not in current:
                 return page
             page.wait_for_timeout(250)
         return self._follow_apply_page(page, before)
@@ -1716,58 +1726,107 @@ class ApplyEngine:
             return page
         self._set(status="opening", message="Clicking Continue to open the company job posting")
         log_apply_event(self.state.job_id, "continue", page.url or "")
-        before = self._open_pages(page)
-        clicked = False
+        before, start = self._open_pages(page), page.url or ""
         try:
-            with page.expect_popup(timeout=8000) as popup_info:
-                btn.click()
-                clicked = True
-            nxt = popup_info.value
-            try:
-                nxt.wait_for_load_state("domcontentloaded", timeout=30000)
-            except Exception:
-                pass
-            try:
-                nxt.bring_to_front()
-            except Exception:
-                pass
-            self._page = nxt
-            if self._shared_linkedin:
-                SESSION._page = nxt
-                SESSION._set(page_url=nxt.url)
-            log_apply_event(self.state.job_id, "company_posting", nxt.url or "")
-            self._save_apply_links(nxt.url or "")
-            return nxt
+            btn.click(timeout=5000)
         except Exception:
-            if not clicked:
-                try:
-                    btn.click()
-                except Exception:
-                    pass
-            self._pace()
-            nxt = self._wait_for_handoff_page(page, before)
-            log_apply_event(self.state.job_id, "company_posting", nxt.url or "")
-            self._save_apply_links(nxt.url or "")
-            return nxt
+            pass
+        # The posting opens in a new tab or in this one. Follow whichever comes first.
+        nxt = self._wait_for_handoff_page(page, before, start=start)
+        for _ in range(20):
+            if (nxt.url or "about:blank") != "about:blank":
+                break
+            nxt.wait_for_timeout(250)
+        if self._shared_linkedin:
+            SESSION._set(page_url=nxt.url)
+        log_apply_event(self.state.job_id, "company_posting", nxt.url or "")
+        self._save_apply_links(nxt.url or "")
+        return nxt
 
     def _dismiss_cookie_banner(self, page: Page) -> None:
-        body = self._page_body(page).lower()
-        if "cookie" not in body:
+        """Answer a cookie banner, declining when it offers that. Some sites ignore every click until then."""
+        try:
+            choice = page.evaluate_handle(r"""() => {
+                const text = e => String(e.innerText || '').replace(/\s+/g, ' ').trim();
+                const banner = e => {
+                    for (let n = e.parentElement, up = 0; n && n !== document.body && up < 7; n = n.parentElement, up++)
+                        if (/cookie/i.test(text(n))) return text(n).length < 2500;
+                    return false;
+                };
+                const buttons = [...document.querySelectorAll('button,[role=button]')].filter(e => e.getClientRects().length && banner(e));
+                for (const want of [/^(reject|decline|refuse|deny)( all)?( cookies)?$|^(only |use )?(strictly )?(necessary|essential)( cookies)?( only)?$/i,
+                                    /^(accept|allow)( all)?( cookies)?$|^(i agree|got it|ok)$/i]) {
+                    const hit = buttons.find(e => want.test(text(e)));
+                    if (hit) return hit;
+                }
+                return null;
+            }""").as_element()
+            if choice is None:
+                return
+            choice.click(timeout=3000)
+            page.wait_for_timeout(800)  # Many sites reload after the choice.
+            page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except BrowserError:
             return
-        for sel in (
-            "button:has-text('Accept')",
-            "button:has-text('Accept all')",
-            "button:has-text('I agree')",
-            "button:has-text('Allow all')",
-        ):
-            loc = page.locator(sel)
+
+    def _follow_dead_link(self, page: Page, href: str, start: str, before: list[Page], dialogs: int) -> None:
+        """Open a link's own address when clicking it did nothing."""
+        target = urljoin(start, href or "")
+        if (not href or href.startswith("#") or not target.startswith(("http://", "https://")) or is_linkedin_url(start)
+                or target.split("#")[0] == start.split("#")[0]):
+            return
+        for _ in range(8):
+            if (self._stop_event.is_set() or page.is_closed() or page.url != start
+                    or any(item not in before for item in self._open_pages(page)) or page.locator(DIALOG).count() > dialogs):
+                return
+            page.wait_for_timeout(250)
+        self._safe_log("dead_link", target)
+        try:
+            page.goto(target, wait_until="domcontentloaded", timeout=30000)
+        except BrowserError:
+            return
+
+    def _continue_as_guest(self, page: Page) -> bool:
+        """Take the route a sign-in page offers to people without an account. It never creates one."""
+        start = page.url or ""
+        if is_linkedin_url(start) or start in self._guest_tried:
+            return False
+        # The page may still be reloading after a cookie choice, which can swallow the first attempt.
+        for attempt in range(3):
             try:
-                if loc.count() and loc.first.is_visible():
-                    loc.first.click()
-                    page.wait_for_timeout(300)
-                    return
-            except Exception:
-                continue
+                page.wait_for_load_state("load", timeout=10000)
+                if self._stop_event.is_set():
+                    return False
+                if attempt and not self._visible_wall(page):
+                    return True
+                route = next((item for item in page.locator("a:visible, button:visible, [role=button]:visible").all()
+                              if GUEST.fullmatch(" ".join((item.inner_text() or "").split()))), None)
+                if route is None:
+                    break
+                if not attempt:
+                    self._set(status="opening", message="Continuing without an account")
+                    self._safe_log("guest_route", start)
+                href = route.get_attribute("href") or ""
+                target = urljoin(start, href)
+                if href and not href.startswith("#") and target.startswith(("http://", "https://")):
+                    page.goto(target, wait_until="domcontentloaded", timeout=30000)
+                else:
+                    route.click(timeout=5000)
+                page.wait_for_timeout(1000)
+                if page.url != start or not page.locator("input[type=password]:visible").count():
+                    return True
+            except BrowserError:
+                page.wait_for_timeout(700)
+        self._guest_tried.add(start)
+        return False
+
+    def _reach_form(self, page: Page) -> Page:
+        """From an employer's job page, click Apply and pass an optional sign-in."""
+        self._dismiss_cookie_banner(page)
+        page = self._click_apply_button(page)
+        self._capture_live(page)
+        self._wait_if_wall(page)
+        return page
 
     def _click_apply_button(self, page: Page) -> Page:
         if self._has_application_form(page) or self._easy_apply_open(page) or final_control(page) is not None:
@@ -1777,13 +1836,22 @@ class ApplyEngine:
             return page
         self._set(status="opening", message="Clicking Apply to start the application")
         log_apply_event(self.state.job_id, "apply_click", page.url or "")
-        before = self._open_pages(page)
-        try:
-            btn.click()
-        except Exception:
+        before, start = self._open_pages(page), page.url or ""
+        href, dialogs = btn.get_attribute("href") or "", page.locator(DIALOG).count()
+        for _ in range(5):
+            # Once the Continue popup is open it covers Apply, so another click could only time out.
+            if self._share_profile_continue(page) is not None:
+                return page
+            try:
+                btn.click(timeout=1500)
+                break
+            except Exception:
+                continue
+        else:
             return page
         self._pace()
         page.wait_for_timeout(600)
+        self._follow_dead_link(page, href, start, before, dialogs)
         pages = self._open_pages(page)
         newcomers = [item for item in pages if item not in before]
         if newcomers:
@@ -2233,6 +2301,21 @@ class ApplyEngine:
             return False, "I tried the upload, but the page does not show the resume yet. Check the browser."
         return False, "I don't see a resume upload on the current page."
 
+    def _open_form_page(self, page: Page) -> Page | None:
+        """The open tab that shows the application form, made current."""
+        for candidate in [page, *reversed(self._open_pages(page))]:
+            if candidate.is_closed() or is_linkedin_url(candidate.url or ""):
+                continue
+            if self._resume_sent or self._has_application_form(candidate) or final_control(candidate) is not None:
+                if candidate is not page:
+                    self._page = candidate
+                    if self._shared_linkedin:
+                        SESSION._page = candidate
+                        SESSION._set(page_url=candidate.url)
+                self._wait_if_wall(candidate)
+                return candidate
+        return None
+
     def _wait_for_form(self, page: Page) -> Page:
         """Stay paused and reachable from chat until an application form is on screen."""
         self._awaiting_form = True
@@ -2247,17 +2330,13 @@ class ApplyEngine:
                 if self._stop_event.is_set():
                     break
                 # The user may have opened the form in another tab.
-                for candidate in [page, *reversed(self._open_pages(page))]:
-                    if candidate.is_closed() or is_linkedin_url(candidate.url or ""):
-                        continue
-                    if self._resume_sent or self._has_application_form(candidate) or final_control(candidate) is not None:
-                        if candidate is not page:
-                            self._page = candidate
-                            if self._shared_linkedin:
-                                SESSION._page = candidate
-                                SESSION._set(page_url=candidate.url)
-                        self._wait_if_wall(candidate)
-                        return candidate
+                if found := self._open_form_page(page):
+                    return found
+                page = self._reach_form(self._page if self._page and not self._page.is_closed() else page)
+                if self._stop_event.is_set():
+                    break
+                if found := self._open_form_page(page):
+                    return found
         finally:
             self._awaiting_form = False
         return page
@@ -2290,6 +2369,10 @@ class ApplyEngine:
         self._dismiss_cookie_banner(page)
         if workday.is_workday_page(page) and not self._has_application_form(page):
             page = self._open_workday_application(page)
+        if not is_linkedin_url(page.url or "") and not self._has_application_form(page) and self._visible_apply_button(page) is not None:
+            page = self._reach_form(page)
+            if self._stop_event.is_set():
+                return page
         if not self._has_application_form(page):
             page = self._follow_model_actions(
                 page,
@@ -5330,8 +5413,11 @@ class ApplyEngine:
             for i in range(loc.count()):
                 item = loc.nth(i)
                 if item.is_visible():
+                    before, start, dialogs = self._open_pages(page), page.url or "", page.locator(DIALOG).count()
+                    href = item.evaluate("e => e.closest('a')?.getAttribute('href') || ''")
                     item.click()
                     self._pace()
+                    self._follow_dead_link(page, href, start, before, dialogs)
                     return True
         except Exception:
             return False
@@ -5621,7 +5707,10 @@ class ApplyEngine:
             self._wait_if_wall(page)
             if self._stop_event.is_set():
                 return
-            self._consult_page(page, "Open the application form for this job. Do not leave this job posting. Do not submit an application.")
+            # A LinkedIn job with a visible Apply button needs no AI. Letting it click too would open the popup twice.
+            # A page that only asks for the resume is handled by the upload step below.
+            if not (is_linkedin_url(page.url or "") and self._visible_apply_button(page) is not None) and not self._resume_gate(page):
+                self._consult_page(page, "Open the application form for this job. Do not leave this job posting. Do not submit an application.")
             # LinkedIn offsite Apply opens Share your profile. Click Continue and
             # follow the company posting instead of treating the job page as the form.
             page = self._open_application(page)

@@ -15,7 +15,7 @@ from backend.apply.chat import wants_proceed, wants_upload
 from backend.apply.engine import ENGINE, ApplyEngine
 from backend.db import init_db, upsert_job
 from backend.main import app as studio
-from backend.settings_store import save_profile
+from backend.settings_store import save_config, save_profile
 
 # The drop zone markup is copied from a live Ladders application (hidden input, no <form>).
 DROP_ZONE = """
@@ -174,7 +174,9 @@ def test_rejected_upload_can_be_retried_from_chat(run, site):
     assert len(site.uploads) == 1
 
 
-def test_unticked_agreement_is_left_to_the_user(run, site):
+@pytest.mark.parametrize("provider", ["paste", "mock"])
+def test_unticked_agreement_is_left_to_the_user(run, site, provider):
+    save_config({"ai_provider": provider})
     run.start(site.url + "?terms=off")
     state = run.wait("paused", "error")
     assert "not ticked" in state["message"]

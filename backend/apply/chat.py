@@ -19,7 +19,8 @@ BLOCKED = re.compile(r"password|passcode|one.time code|captcha|signature|certify
 SUBMIT = re.compile(r"\b(?:submit(?:\s+(?:my |the |this )?application)?|approve(?:\s+(?:the |this )?submission)?|send (?:the |my )?application)\b", re.I)
 APPLY = re.compile(
     r"(?:(?:please|can you|could you) )?(?:apply(?: now)?|continue (?:the |this )?application)"
-    r"|.*\b(?:right[- ]?click|click|press|tap) (?:on )?(?:the )?apply(?: now)?(?: button)?",
+    r"|.*\b(?:right[- ]?click|click|press|tap) (?:on )?(?:the |that |this )?apply(?: now)?(?: button)?"
+    r"(?: (?:there|here|now|then|again|please|for me|(?:on|in) (?:the|this|that) (?:page|site|website|browser|window)))*",
     re.I,
 )
 CONTINUE = re.compile(
@@ -392,7 +393,11 @@ class ApplicationChat:
                     return handled
             if (not token and state.status == "paused" and engine._awaiting_form and not BLOCKED.search(message)
                     and (wants_proceed(message) or wants_apply(message) or wants_continue(message))):
-                return engine.run_on_page(lambda page: self.release(state, "Rechecking this page for the application form."))
+                def recheck(page):
+                    if wants_apply(message) and engine._visible_apply_button(page) is None and not engine._has_application_form(page):
+                        return {"reply": "I don't see an Apply button on this page. Open the job's page in the browser, then ask me again."}
+                    return self.release(state, "Clicking Apply on this page." if wants_apply(message) else "Rechecking this page for the application form.")
+                return engine.run_on_page(recheck)
             if not token and wants_submit(message):
                 return {"reply": "I can't submit or approve this application. Only you can approve submission."}
             if (not token and not BLOCKED.search(message) and (wants_apply(message) or wants_continue(message) or wants_click(message)) and
