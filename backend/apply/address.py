@@ -19,7 +19,7 @@ def address_key(label):
     return ""
 
 
-def address_fields(page, *, include_choices=False):
+def address_fields(page, *, include_choices=False, include_text=False):
     """Use the accessibility tree to reach inputs missing from querySelectorAll."""
     try:
         client = page.context.new_cdp_session(page)
@@ -43,13 +43,16 @@ def address_fields(page, *, include_choices=False):
         if props.get("autocomplete") in {"list", "both"}:
             choice = True
         generic = include_choices and choice and not region and bool(label)
-        if not (key or generic) or not node.get("backendDOMNodeId") or props.get("hidden"):
+        text_field = include_text and not choice and role in {"textbox", "spinbutton"} and bool(label)
+        if not (key or generic or text_field) or not node.get("backendDOMNodeId") or props.get("hidden"):
             continue
-        if not region and not generic and (choice or props.get("disabled") or props.get("readonly")):
+        if not region and not generic and not text_field and (choice or props.get("disabled") or props.get("readonly")):
+            continue
+        if text_field and (props.get("disabled") or props.get("readonly") or re.search(r"\b(search|password)\b", label, re.I)):
             continue
         required = bool(props.get("required") or "*" in raw or "(required)" in raw.lower())
         value = str(node.get("value", {}).get("value") or "").strip()
-        if choice and value.lower() in {"not selected", "select", "select...", "please select"}:
+        if value.lower() in {"not selected", "select", "select...", "please select", "no data", "no selection"}:
             value = ""
         result.append(dict(kind="select" if choice else "text", label=label, name="", required=required,
                            optional=not required, value=value, expanded=bool(props.get("expanded")),
@@ -60,9 +63,12 @@ def address_fields(page, *, include_choices=False):
 
 def fill_address(page, field, value):
     """Only write to a unique, still-visible input with the same accessible name."""
-    matches = [f for f in address_fields(page) if f["label"] == field["label"]]
-    if len(matches) != 1 or matches[0]["address_node"] != field["address_node"]:
+    matches = [f for f in address_fields(page, include_text=True) if f["label"] == field["label"]]
+    if field.get("address_node") and not matches:
+        matches = [f for f in address_fields(page, include_text=True) if f["address_node"] == field["address_node"]]
+    if len(matches) != 1 or matches[0]["address_node"] != field.get("address_node", matches[0]["address_node"]):
         return False
+    field = matches[0]
     client = page.context.new_cdp_session(page)
     try:
         obj = client.send("DOM.resolveNode", {"backendNodeId": field["address_node"]})
@@ -195,7 +201,7 @@ def _read_open_options(page):
     try:
         return page.evaluate("""() => {
             const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
-            const skip = (text) => !text || /^(select|select one|please select|no selection)$/i.test(text);
+            const skip = (text) => !text || /^(select|select one|please select|no selection|no data)$/i.test(text);
             const visible = (el) => {
                 const style = window.getComputedStyle(el);
                 if (style.display === 'none' || style.visibility === 'hidden') return false;
@@ -258,7 +264,7 @@ def choice_options(page, field, hint=""):
                 if role not in {"option", "menuitem", "listboxoption"}:
                     continue
                 text = str(node.get("name", {}).get("value") or "").strip()
-                if text and text not in options and text.lower() not in {"select", "select one", "please select", "no selection"}:
+                if text and text not in options and text.lower() not in {"select", "select one", "please select", "no selection", "no data"}:
                     options.append(text)
             for text in _read_open_options(page):
                 if text not in options:
