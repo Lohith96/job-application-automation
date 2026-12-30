@@ -34,7 +34,7 @@ from ..settings_store import load_config, load_profile
 from .answers import load_answers, normalize_question, remember_answers, remembered_answer
 from . import workday
 from .chat import ApplicationChat
-from .address import address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form
+from .address import address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
 from .steps import NEXT, controls, final_control, click_next, navigation_status
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
@@ -2537,7 +2537,7 @@ class ApplyEngine:
         options: list[str] = []
         if field.get("workday") == "dropdown":
             options = list(workday.dropdown_options(page, str(field.get("wd_key") or "")) or [])
-        elif field.get("managed_choice") or field.get("address_node"):
+        elif field.get("managed_choice") or field.get("address_node") or address_key(str(field.get("label") or "")) in {"country", "state"}:
             options = list(choice_options(page, field) or [])
         if not options:
             options = self._open_and_read_choice_options(page, field)
@@ -2546,7 +2546,7 @@ class ApplyEngine:
             text = str(option).strip()
             if text and text not in cleaned and text.lower() not in {"select", "select one", "please select"}:
                 cleaned.append(text)
-        if key:
+        if key and cleaned:
             self._choice_options[key] = cleaned
         field["options"] = cleaned
         return cleaned
@@ -2619,6 +2619,18 @@ class ApplyEngine:
 
     def _resolve_choice_option(self, page: Page, field: dict[str, Any], answer: str) -> str:
         options = self._read_page_choice_options(page, field)
+        if not options and answer:
+            options = list(choice_options(page, field, hint=answer) or [])
+            cleaned = []
+            for option in options:
+                text = str(option).strip()
+                if text and text not in cleaned and text.lower() not in {"select", "select one", "please select", "no selection"}:
+                    cleaned.append(text)
+            options = cleaned
+            key = normalize_question(str(field.get("label") or ""))
+            if key and options:
+                self._choice_options[key] = options
+            field["options"] = options
         if not options:
             return ""
         mapped = choose_option(answer, options)
@@ -2636,7 +2648,9 @@ class ApplyEngine:
                 country_field = next((item for item in address_fields(page) if address_key(item["label"]) == "country"), None)
                 if country_field:
                     mapped_country = choose_option(country, self._read_page_choice_options(page, country_field)) or country
-            return select_region(page, address_key(field["label"]), option, mapped_country)
+            selected = select_region(page, address_key(field["label"]), option, mapped_country)
+            if selected:
+                return True
         control = self._find_field_control(page, field)
         if control is None:
             return False
@@ -3535,10 +3549,9 @@ class ApplyEngine:
 
     def _complete_regions(self, page, profile):
         for key in ("country", "state"):
-            fields = [f for f in address_fields(page) if address_key(f["label"]) == key and f.get("managed_choice")]
-            if len(fields) != 1:
+            field = _region(page, key)
+            if not field or not field.get("managed_choice"):
                 continue
-            field = fields[0]
             value = self._known_easy_apply_answer(field, profile) or field["value"]
             if choice_matches(field, value):
                 continue
