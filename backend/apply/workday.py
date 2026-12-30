@@ -67,7 +67,7 @@ def read_fields(page: Page) -> list[dict[str, Any]]:
               const fields = [];
               let nextKey = 0;
               const visible = (el) => {
-                if (!el) return false;
+                if (!el || el.closest('[data-agent-employment]')) return false;
                 const style = window.getComputedStyle(el);
                 if (style.display === 'none' || style.visibility === 'hidden') return false;
                 const rect = el.getBoundingClientRect();
@@ -211,7 +211,7 @@ def _close_dropdown(page: Page, button: Any) -> None:
 
 def dropdown_options(page: Page, key: str) -> list[str]:
     button = page.locator(f"[data-wd-key='{key}']")
-    if not button.count():
+    if not button.count() or button.first.is_disabled():
         return []
     try:
         button.first.click(timeout=3000)

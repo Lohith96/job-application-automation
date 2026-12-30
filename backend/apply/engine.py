@@ -32,7 +32,7 @@ from ..paths import DATA_DIR, headed_context_options
 from ..resume_docx import parse_resume
 from ..settings_store import load_config, load_profile
 from .answers import load_answers, normalize_question, remember_answers, remembered_answer
-from . import workday
+from . import employment, workday
 from .chat import ApplicationChat
 from .recovery import PortalRecovery
 from .address import is_country_label, country_option, address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
@@ -1243,6 +1243,7 @@ class ApplyEngine:
             return bool(
                 el.evaluate(
                     """e => {
+                      if (e.closest('[data-agent-employment]')) return true;
                       const hay = [
                         e.getAttribute('placeholder') || '',
                         e.getAttribute('aria-label') || '',
@@ -2206,6 +2207,7 @@ class ApplyEngine:
                       for (const el of root.querySelectorAll('input, textarea, select')) {
                         const typ = (el.getAttribute('type') || el.tagName.toLowerCase()).toLowerCase();
                         if (['hidden', 'submit', 'button', 'file', 'password'].includes(typ)) continue;
+                        if (el.closest('[data-agent-employment]')) continue;
                         if (el.closest('[data-automation-id="dateInputWrapper"], [data-automation-id="multiSelectContainer"], [data-uxi-widget-type="multiselect"]')) continue;
                         if (!visibleEnough(el)) continue;
                         if (el.closest('header, nav, footer, [role="banner"]')) continue;
@@ -2463,7 +2465,7 @@ class ApplyEngine:
             item = self._with_question_format(field)
             if item.get("workday") == "dropdown" and not str(item.get("value") or "").strip():
                 cache_key = normalize_question(str(item.get("label") or ""))
-                if cache_key not in self._wd_options:
+                if not self._wd_options.get(cache_key) or address_key(item.get("label", "")) == "state":
                     self._wd_options[cache_key] = workday.dropdown_options(page, str(item.get("wd_key") or ""))
                 item["options"] = list(self._wd_options.get(cache_key) or [])
             items.append(item)
@@ -3678,6 +3680,8 @@ class ApplyEngine:
             )
             if part
         )
+        if label.casefold() in {"phone device type", "phone extension", "phone number extension"}:
+            return str(self._answers.get(label) or remembered_answer(label) or "")
         key = address_key(label)
         if key:
             saved = self._known_answer(label, profile) or self._known_answer(key, profile)
@@ -4868,10 +4872,61 @@ class ApplyEngine:
         except Exception:
             return False
 
+    def _repair_workday_contact(self, page, *, requested=False):
+        profile = load_apply_profile(self._resume_path)
+        expected = {}
+        # A country change can destroy and recreate the rest of the address.
+        for country_pass in (True, False):
+            fields = self._read_easy_apply_fields(page)
+            for field in fields:
+                label = field["label"]
+                key = address_key(label)
+                if (key == "country") != country_pass or self._is_skipped(label):
+                    continue
+                if not key and label.casefold() not in {
+                    "first name", "last name", "given name", "family name",
+                    "phone number", "email", "email address", "phone device type",
+                }:
+                    continue
+                if sum(f["label"] == label for f in fields) != 1:
+                    continue
+                value = self._known_easy_apply_answer(field, profile)
+                if not value:
+                    continue
+                expected[label] = value
+                if not self._field_holds_intended_value(field, value):
+                    self._fill_easy_apply_field_once(page, field, value)
+                    if country_pass:
+                        page.wait_for_timeout(400)
+                        self._wd_options.clear()
+        live = {f["label"]: f for f in self._read_easy_apply_fields(page)}
+        failed = [label for label, value in expected.items()
+                  if label not in live or not self._field_holds_intended_value(live[label], value)]
+        if failed:
+            return "Check these Workday fields. I couldn't verify " + ", ".join(failed)
+        if requested and not expected:
+            return "I couldn't match contact fields to saved answers on this page."
+        return ""
+
+    def _repair_workday_page(self, page, *, requested=False):
+        if workday.step_title(page).casefold() == "my information":
+            return self._repair_workday_contact(page, requested=requested)
+        return employment.reconcile(page, self._employment_history())
+
+    def _employment_history(self):
+        try:
+            return employment.jobs_from_resume(parse_resume(self._resume_path).full_text)
+        except Exception:
+            return []
+
     def _workday_start_choice(self, page: Page) -> None:
         autofill = page.locator(workday.AUTOFILL_WITH_RESUME)
         manual = page.locator(workday.APPLY_MANUALLY)
         if not self._is_visible(autofill) and not self._is_visible(manual):
+            return
+        # Avoid Workday splitting consulting assignments into separate employers.
+        if self._is_visible(manual) and self._employment_history():
+            manual.first.click(timeout=4000)
             return
         if self._is_visible(autofill):
             try:
@@ -4949,7 +5004,13 @@ class ApplyEngine:
                 already = False
             if has_file and not already:
                 self._upload_resume(page, self._resume_path)
-            self._fill_profile(page)
+            reason = self._repair_workday_page(page)
+            if reason:
+                self._pause_for_manual(page, reason)
+                if self._stop_event.is_set():
+                    return
+            if workday.step_title(page).casefold() != "my information":
+                self._fill_profile(page)
             self._complete_application_fields(page)
             self._pause_for_unanswered_required(page)
             if self._stop_event.is_set():

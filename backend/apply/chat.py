@@ -7,6 +7,7 @@ from threading import Lock
 
 from ..ai.adapter import AIAdapter
 from .answers import remember_answers
+from . import workday
 from .address import address_key, choice_matches
 from .steps import click_next, final_control, requests_next, navigation_status
 
@@ -271,6 +272,32 @@ class ApplicationChat:
                         raise ValueError("This preview expired. Ask for the correction again.")
                     return engine.run_on_page(lambda page: self.apply(page, proposal, remember))
                 self.pending = None
+                if not BLOCKED.search(message) and re.search(
+                    r"\b(?:fix|repair|correct|refill|rebuild|restore)\b.*\b(?:workday|work experience|employment history|employers?|client rows|my information|contact details)\b",
+                    message, re.I,
+                ) and not re.search(r"\b(?:don't|do not|never|except|skip)\b", message, re.I):
+                    def repair(page):
+                        if not workday.is_workday_page(page):
+                            return None
+                        if engine.state is not state or engine._visible_wall(page) or workday.is_review_step(page):
+                            return {"reply": "Open an editable Workday step before requesting a repair."}
+                        self.inspect(page)
+                        contact = workday.step_title(page).casefold() == "my information"
+                        if not contact and not page.locator('[data-automation-id="workExperienceSection"]:visible, [data-agent-employment]:visible, input[data-automation-id="jobTitle"]:visible').count():
+                            return {"reply": "Open My Information or Work Experience to repair those fields."}
+                        issue = engine._repair_workday_page(page, requested=True)
+                        engine._capture_live(page)
+                        if issue:
+                            return {"reply": issue}
+                        if not contact and not page.locator('[data-agent-employment]:visible').count():
+                            return {"reply": "I couldn't identify the employer rows on this step."}
+                        what = "saved contact fields" if contact else "employer rows against the résumé"
+                        missing = engine._unanswered_required_fields(page)
+                        detail = " Still required: " + ", ".join(f["label"] for f in missing) if missing else ""
+                        return {"reply": f"Checked and verified {what}." + detail}
+                    result = engine.run_on_page(repair)
+                    if result:
+                        return result
                 def inspect_step(page):
                     snapshot = self.inspect(page)
                     return snapshot, engine._address_blocker(page, snapshot[3]) or navigation_status(page)
@@ -384,7 +411,7 @@ class ApplicationChat:
             engine._set(review={**engine.state.review, "fields": engine._form_fields(page), "screenshot": ""})
         verified = len(matches) == 1 and (
             choice_matches(matches[0], value) if field.get("managed_choice")
-            else matches[0].get("value") == value
+            else engine._field_holds_intended_value(matches[0], value)
         )
         if updated[:3] != current[:3] or not verified:
             raise ValueError("I couldn't verify the edit. Check the live browser before continuing.")

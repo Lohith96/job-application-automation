@@ -50,7 +50,7 @@ export default function ApplyChat({ state, provider, onUpdate }) {
       </div>
       <small className="muted">Job {state.job_id} · {state.status} · {provider?.endsWith("_api") ? "AI + local commands" : "Local commands"}</small>
       <div className="chat-log" role="log" ref={log}>
-        <p>{auth ? "Finished signing in? Type “continue” to recheck the browser. Keep passwords and codes out of chat." : "Ask me to check the form, correct a field or click Next. Only you can approve submission."}</p>
+        <p>{auth ? "Finished signing in? Type “continue” to recheck the browser. Keep passwords and codes out of chat." : "Ask me to check the form, correct a field or click Next. On Workday, type “Fix my information” or “Fix work experience” to recheck saved details. Only you can approve submission."}</p>
         {messages.map((item, i) => <p key={i} className={item.user ? "chat-you" : ""}>{item.text}</p>)}
         {pending && <p>Waiting for the application browser…</p>}
       </div>
