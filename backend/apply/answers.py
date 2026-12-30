@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..paths import DATA_DIR, ensure_data_dirs
+from .questions import agreement
 
 
 def answers_path() -> Path:
@@ -52,6 +53,8 @@ def question_caution(question: str, saved: dict[str, str]) -> str:
     text = normalize_question(question).replace("’", "'")
     if re.search(r"\b(?:captcha|prove you are human|verify (?:you are|you're) human|attention check|to show you (?:read|are paying attention))\b", text):
         return "This looks like a personal verification. Read the employer’s instructions and answer it yourself."
+    if agreement(question):
+        return "This is an agreement or a statement made in your name, so only you can answer it."
     if re.search(r"\b(?:without|unless|except|cannot|unable|ineligible|not|never)\b|n't\b", text):
         if re.search(r"\b(?:are|will|would|do|can|have|is|did|select|confirm|which|must|able|require)\b", text):
             return "Check the wording carefully. A negative or exception can reverse the meaning of your answer."

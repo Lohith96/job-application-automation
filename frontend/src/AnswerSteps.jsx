@@ -3,7 +3,7 @@ import { api } from "./api.js";
 
 export default function AnswerSteps({state, answers, setAnswers, onDone, busy, questionRef, explain}) {
   const [index, setIndex] = useState(0);
-  const [remember, setRemember] = useState(false);
+  const [remember, setRemember] = useState(true);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
   const questions = state.questions;
@@ -12,6 +12,9 @@ export default function AnswerSteps({state, answers, setAnswers, onDone, busy, q
   const field = state.question_fields?.find(f => f.question === label) || {};
   const options = field.options || [];
   const value = answers[label];
+  const many = field.kind === "checkboxes";
+  const picked = many && value ? value.split("; ") : [];
+  const slider = field.input_type === "range" ? (field.format || "").split(" to ") : null;
   const valid = q => answers[q] === null || Boolean(answers[q]?.trim());
   const disabled = sending || busy;
 
@@ -70,7 +73,12 @@ export default function AnswerSteps({state, answers, setAnswers, onDone, busy, q
       <strong>{label}</strong>
       <small className="muted">{field.required ? "Required" : "Optional"}{field.format ? " · " + field.format : ""}</small>
       {field.reason && <p className="question-reason">{field.reason}</p>}
-      {value === null ? <span>Skipped for this application</span> : options.length > 8 ?
+      {value === null ? <span>Skipped for this application</span> : many ?
+        <div className="answer-choices" role="group" aria-label={label}>{options.map(o =>
+          <label className="choice" key={o}><input type="checkbox" checked={picked.includes(o)}
+            onChange={e => change(options.filter(x => x === o ? e.target.checked : picked.includes(x)).join("; "))}/> {o}</label>
+        )}</div> : slider ?
+          <input type="number" min={slider[0]} max={slider[1]} aria-label={label} value={value || ""} onChange={e => change(e.target.value)}/> : options.length > 8 ?
         <select aria-label={label} value={value || ""} onChange={e => change(e.target.value)}>
           <option value="">Choose an answer</option>
           {options.map(o => <option key={o}>{o}</option>)}

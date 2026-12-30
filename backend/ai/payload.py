@@ -46,6 +46,19 @@ JSON shape:
 {"answers":[{"question":"...","answer":"...","unknown":false}]}
 """
 
+SAVED_QUESTION_PROMPT = """You match new job application questions to questions the candidate already answered.
+Rules:
+- Return JSON only, no markdown.
+- Match only when the two questions ask for the same fact, so that one answer is correct for both.
+- Copy question and saved_question exactly from the input. Leave out a question that has no match.
+- Different skills, tools, places, employers, dates, time periods, amounts or units are not a match.
+- Work authorization, sponsorship and citizenship are three different facts.
+- If the same answer would mean the opposite, it is not a match. When unsure, leave it out.
+- Never write an answer.
+JSON shape:
+{"matches":[{"question":"...","saved_question":"..."}]}
+"""
+
 APPLY_ERROR_PROMPT = """You decide the next Apply step after a job application page failed or returned an error.
 Rules:
 - Return JSON only, no markdown.
@@ -88,7 +101,7 @@ Rules:
 - Do not invent location, work authorization, hybrid willingness, gender, race, veteran status, or disability.
 - If a required answer is not in those materials, use ask_user and name that field.
 - If fields were just filled, use verify.
-- If the current step is complete and Next is listed, return click with target Next. A future Review label in a progress indicator is not the current page. Only use review when the final submission control is visible.
+- If the current step is complete and Next is listed, return click with target Next. If the button has another caption, such as Save & Go to Next Section, return that exact caption. A future Review label in a progress indicator is not the current page. Only use review when the final submission control is visible.
 - Sign-in, 2FA, and CAPTCHA are not yours to complete. Use wait.
 - A date field must keep that control's format.
 JSON shape:

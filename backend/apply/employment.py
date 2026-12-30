@@ -102,7 +102,7 @@ def _control(row, name):
 
 def _sync(row, job, write):
     def set_text(control, value):
-        if control.input_value().strip() != value:
+        if ' '.join(control.input_value().split()).casefold() != ' '.join(value.split()).casefold():
             if not write:
                 raise ValueError
             control.fill(value, timeout=2000)

@@ -3,8 +3,25 @@ import re
 from dataclasses import dataclass
 from playwright.sync_api import Error as BrowserError
 
-NEXT = re.compile(r"^(?:next(?: step| page)?|continue|save (?:and|&) continue|continue to next step|review your application)$", re.I)
-FINAL = re.compile(r"^(?:submit(?: (?:my |the )?application)?|send application)$", re.I)
+# Shared with the page scripts below, so it must also be valid JavaScript.
+_ARROW = r"[\s→›»>]*"
+_NEXT_SOURCE = (
+    r"^(?:(?:save(?: changes| progress)? (?:and|&|\+) )?"
+    r"(?:(?:(?:go|move|continue|proceed|advance) (?:on )?(?:to )?(?:the )?)?next(?: step| page| section| question)?|continue|proceed)"
+    r"|(?:continue|proceed) to (?:the )?review|review (?:your |my )?application)" + _ARROW + "$"
+)
+NEXT = re.compile(_NEXT_SOURCE, re.I)
+FINAL = re.compile(r"^(?:(?:(?:save|finish) (?:and|&|\+) )?submit(?: (?:my |the |your )?application)?|send (?:my |the )?application"
+                   r"|(?:finish|complete) (?:my |the |your )?application)" + _ARROW + "$", re.I)
+# Never clicked by caption, whoever suggests it: submission, agreements, payment, leaving or undoing.
+UNSAFE = re.compile(
+    r"\b(?:submit|send|finish|complete|agree|accept|consent|certify|confirm|pay|payment|purchase|buy|apply|"
+    r"sign|log ?in|log ?out|register|create (?:an )?account|delete|remove|withdraw|cancel|back|previous|exit|quit|close|share|"
+    r"upload|browse|for later)\b", re.I)
+_BUTTONS = ("button:visible, [role=button]:visible, input[type=button]:visible, input[type=submit]:visible, "
+            "a[href]:visible, ui5-button:visible, .sapMBtn:visible")
+APPLY_TO_JOB = re.compile(r"^apply to (?:this |the )?(?:job|position|role)$", re.I)
+BACK = re.compile(r"^(?:back|previous)$", re.I)
 REVIEW_APPLY = re.compile(r"^apply$", re.I)
 REVIEW_CLOSE = re.compile(r"^close$", re.I)
 
@@ -35,11 +52,12 @@ class AccessibleNext:
             # original node, so a changed footer cannot turn Next into Submit.
             result = client.send("Runtime.callFunctionOn", {
                 "objectId": node["object"]["objectId"],
-                "functionDeclaration": """function() {
+                "arguments": [{"value": _NEXT_SOURCE}],
+                "functionDeclaration": """function(pattern) {
                     if (!this.isConnected || this.disabled || this.closest('[aria-disabled=true]')) return false;
                     if (!this.matches('button, [role=button], input[type=button], input[type=submit]')) return false;
                     const caption = (this.innerText || this.value || this.textContent || '').trim();
-                    if (!/^(?:next( step| page)?|continue|save (and|&) continue|continue to next step|review your application)$/i.test(caption) || /submit|finish/i.test(this.ariaLabel || '')) return false;
+                    if (!new RegExp(pattern, 'i').test(caption) || /submit|finish/i.test(this.ariaLabel || '')) return false;
                     this.scrollIntoView({block:'nearest'});
                     const r = this.getBoundingClientRect();
                     const x = r.x + r.width/2, y = r.y + r.height/2;
@@ -121,6 +139,43 @@ def controls(page, pattern):
     return accessible_next(page) if not matches and pattern is NEXT else matches
 
 
+def _words(text):
+    return " ".join(re.sub(r"[^\w\s]", " ", str(text or "").replace("&", " and ").replace("+", " and ")).casefold().split())
+
+
+def safe_buttons(page):
+    """Visible buttons that may be clicked by name, as (caption, locator) pairs."""
+    found = []
+    for frame in [*page.frames[:1], *application_frames(page)]:
+        try:
+            buttons = frame.locator(_BUTTONS)
+            captions = buttons.evaluate_all("""els => els.map(e =>
+                e.closest('nav,header,footer,[role=navigation],[role=banner]') || e.disabled || e.closest('[aria-disabled=true]') ? '' :
+                (e.innerText || e.value || e.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim())""")
+        except BrowserError:
+            continue
+        for index, caption in enumerate(captions):
+            if caption and len(caption) <= 60 and _words(caption) and not UNSAFE.search(caption):
+                found.append((caption, buttons.nth(index)))
+    return found
+
+
+def named_button(page, caption):
+    """The one safe button with this caption, ignoring case and punctuation."""
+    wanted = _words(caption)
+    if not wanted or UNSAFE.search(caption):
+        return None
+    matches = [button for text, button in safe_buttons(page) if _words(text) == wanted]
+    return matches[0] if len(matches) == 1 else None
+
+
+def mentioned_button(page, message):
+    """The caption of a button the user named inside a sentence. The longest match wins."""
+    said = f" {_words(message)} "
+    captions = {text for text, _ in safe_buttons(page) if f" {_words(text)} " in said}
+    return max(captions, key=len, default="")
+
+
 def review_apply_control(page):
     """SuccessFactors review uses Apply beside Close. That is the final control, not a start-application button."""
     if controls(page, NEXT):
@@ -144,12 +199,28 @@ def review_apply_control(page):
     return apply_buttons[0]
 
 
+def last_step_apply(page):
+    """“Apply to Job” starts an application on a job page and submits it beside Back on a filled-in step."""
+    buttons = controls(page, APPLY_TO_JOB)
+    if len(buttons) != 1 or len(controls(page, BACK)) != 1:
+        return None
+    fields = page.locator("input:not([type=hidden]):not([type=search]):visible, select:visible, textarea:visible")
+    if fields.count():
+        return buttons[0]
+    # Every answer may already be saved as text. Then the two buttons share one footer.
+    footer = """el => [el.parentElement, el.parentElement?.parentElement].some(box => box && box !== document.body &&
+        [...box.querySelectorAll('button,[role=button]')].some(b => /^(back|previous)$/i.test(b.innerText.trim())))"""
+    return buttons[0] if buttons[0].evaluate(footer) else None
+
+
 def final_control(page):
     if controls(page, NEXT):
         return None
     buttons = controls(page, FINAL)
     if len(buttons) == 1:
         return buttons[0]
+    if last := last_step_apply(page):
+        return last
     return review_apply_control(page)
 
 
@@ -172,6 +243,39 @@ def application_frames(page):
             continue
 
 
+class Step(tuple):
+    """Headings and inputs of a step, plus its wording for steps that show saved answers as plain text."""
+    wording = frozenset()
+
+    def __eq__(self, other):
+        if not tuple.__eq__(self, other):
+            return False
+        gone, new = self.wording - getattr(other, "wording", frozenset()), getattr(other, "wording", frozenset()) - self.wording
+        # One changed line is a status or a message. A step replaces its content.
+        return min(len(gone), len(new)) < 2 or 5 * len(gone) < len(self.wording)
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = tuple.__hash__
+
+
+def _wording(page):
+    try:
+        return frozenset(page.main_frame.evaluate(r"""() => {
+            const lines = [], walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            while (walk.nextNode()) {
+                const text = walk.currentNode.data.replace(/\s+/g, ' ').trim(), el = walk.currentNode.parentElement;
+                if (!/[a-z]{2}|\d{3}/i.test(text) || !el.getClientRects().length) continue;
+                if (el.closest('script,style,noscript,button,select,textarea,nav,header,footer,[role=alert],[role=status],[role=progressbar],[aria-live],.error')) continue;
+                lines.push(text.slice(0, 120));
+            }
+            return lines.slice(0, 400);
+        }"""))
+    except BrowserError:
+        return frozenset()
+
+
 def step_signature(page):
     # Mutable labels, validation messages and analytics frames aren't steps.
     signature = []
@@ -188,7 +292,9 @@ def step_signature(page):
         except BrowserError:
             if not frame.is_detached():
                 raise
-    return tuple(signature)
+    step = Step(signature)
+    step.wording = _wording(page)
+    return step
 
 
 def validation_blocker(page):
@@ -210,10 +316,14 @@ def validation_blocker(page):
     return ""
 
 
-def click_next(page):
+def click_next(page, caption=""):
+    """Click the step's Next button, or the safe button named by caption, and verify the step changed."""
+    named = named_button(page, caption) if caption and not NEXT.fullmatch(caption.strip()) else None
+    if named:
+        return _click_named(page, caption, named)
     buttons = controls(page, NEXT)
     if len(buttons) != 1:
-        return False, "I couldn't identify one visible Next button. I left the page unchanged."
+        return False, "I couldn't identify one visible Next button. I left the page unchanged." + button_hint(page)
     button = buttons[0]
     if not button.is_enabled():
         return False, "Next is disabled. Check required fields and the resume upload."
@@ -232,22 +342,43 @@ def click_next(page):
                 button = refreshed[0]
             try:
                 handle = button.element_handle(timeout=1500)
-                if handle and handle.evaluate(r"""el => {
+                if handle and handle.evaluate(r"""(el, pattern) => {
                     const aria = el.getAttribute('aria-label') || '';
                     const text = (el.innerText || el.value || el.textContent || '').trim();
                     const label = text || aria || el.title;
                     if (!/^next/i.test(label) && (!el.matches('button,[role=button],input[type=button],input[type=submit]') ||
                         el.closest('nav,header,[role=navigation],[role=tablist]'))) return false;
                     if (/submit|send application|finish|agree|consent|confirm|payment/i.test(aria + ' ' + label)) return false;
-                    return el.isConnected && /^(?:next( step| page)?|continue|save (and|&) continue|continue to next step|review your application)$/i.test(label.trim()) &&
+                    return el.isConnected && new RegExp(pattern, 'i').test(label.trim()) &&
                         !el.closest('[disabled],[aria-disabled=true]');
-                }"""):
+                }""", _NEXT_SOURCE):
                     break
             except BrowserError:
                 continue
         else:
             return False, "Next changed or became disabled. Check required fields and open dropdowns."
         handle.click(timeout=4000)
+    return _await_step(page, before)
+
+
+def _click_named(page, caption, button):
+    before = step_signature(page)
+    try:
+        button.click(timeout=4000)
+    except BrowserError:
+        return False, f"I found “{caption}” but could not click it. Check for a dialog covering the page."
+    advanced, note = _await_step(page, before)
+    if not advanced and "did not advance" in note:
+        note = f"“{caption}” was clicked but the page did not change steps."
+    return advanced, note
+
+
+def button_hint(page):
+    captions = list(dict.fromkeys(text for text, _ in safe_buttons(page)))[:6]
+    return " Buttons I can use here: " + ", ".join(f"“{text}”" for text in captions) + ". Tell me which one to click." if captions else ""
+
+
+def _await_step(page, before):
     for _ in range(24):
         page.wait_for_timeout(250)
         try:
@@ -280,4 +411,4 @@ def navigation_status(page):
         if not final.is_enabled():
             return "The final submission button is disabled. Check required fields and uploads."
         return "The site shows a submission button. Check the live form before approving."
-    return "I can't see Next or a final submission button. Check for a dialog or a loading screen."
+    return "I can't see Next or a final submission button. Check for a dialog or a loading screen." + button_hint(page)

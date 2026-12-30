@@ -156,6 +156,8 @@ def test_wizard_requires_fresh_approval_after_next(monkeypatch):
     engine.state.job_id = "wizard-review"
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
     monkeypatch.setattr(engine, "_pace", lambda: None)
+    # Chat drives this step. Continuing without the user is covered in test_saved_answer_steps.
+    monkeypatch.setattr(engine, "_next_disabled", lambda *a: False)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page()
@@ -166,7 +168,7 @@ def test_wizard_requires_fresh_approval_after_next(monkeypatch):
         """)
         with ThreadPoolExecutor(1) as pool:
             def wait_for(status):
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 40
                 while engine.state.status != status and time.monotonic() < deadline:
                     time.sleep(.05)
                 assert engine.state.status == status

@@ -104,7 +104,9 @@ def test_assistant_ui_to_browser_follow_up(monkeypatch):
             assert form.locator("[name=percent]").input_value() == "25%"
             assert not errors
             assert form.title() != "Submitted"
-            assert load_answers() == saved
+            # Answers are kept for later applications unless the user unticks the box.
+            kept = {key: value for key, value in load_answers().items() if saved.get(key) != value}
+            assert kept == {"are you willing to travel": "Yes", "what percentage are you willing to travel": "25%"}
             browser.close()
     finally:
         server.should_exit = True

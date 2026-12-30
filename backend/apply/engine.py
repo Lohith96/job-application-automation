@@ -21,6 +21,7 @@ from ..ai.payload import (
     APPLY_ERROR_PROMPT,
     APPLY_PAGE_PROMPT,
     APPLY_QUESTIONS_PROMPT,
+    SAVED_QUESTION_PROMPT,
     APPLY_REPAIR_PROMPT,
     APPLY_VERIFY_PROMPT,
     clean_jd_text,
@@ -32,11 +33,11 @@ from ..paths import DATA_DIR, headed_context_options
 from ..resume_docx import parse_resume
 from ..settings_store import load_config, load_profile
 from .answers import question_caution, load_answers, normalize_question, remember_answers, remembered_answer
-from . import employment, workday
+from . import employment, prefill, questions, resume_gate, reuse, workday
 from .chat import ApplicationChat
 from .recovery import PortalRecovery
 from .address import OWNED_OPTIONS, is_country_label, country_option, address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
-from .steps import NEXT, controls, final_control, click_next, navigation_status, step_signature, application_frames
+from .steps import NEXT, controls, final_control, click_next, named_button, navigation_status, step_signature, application_frames
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
     choose_option,
@@ -174,6 +175,8 @@ class ApplyEngine:
         self._jd: str = ""
         self._answers: dict[str, str] = {}
         self._skipped: set[str] = set()
+        self._rejected: set[str] = set()
+        self._reworded: dict[str, str] = {}
         self._field_frames = {}
         self._review_approved = False
         self._review_edits: dict[str, str] = {}
@@ -193,6 +196,11 @@ class ApplyEngine:
         self._choice_options: dict[str, list[str]] = {}
         self._repairing = False
         self._repair_tries: dict[str, int] = {}
+        self._resume_sent = ""
+        self._consent_notified = False
+        self._awaiting_form = False
+        self._submit_attempted = False
+        self._start_args: dict[str, Any] = {}
 
     def run_on_page(self, fn: Callable[[Page], Any], timeout: float = 30.0) -> Any:
         """Run a callback on the Playwright thread while a session is paused or active."""
@@ -247,6 +255,7 @@ class ApplyEngine:
         jd_text: str,
         answers: dict[str, str] | None = None,
         headless: bool | None = None,
+        session_id: str = "",
     ) -> dict[str, Any]:
         cfg = load_config()
         cap = int(cfg.get("apply_daily_cap") or 25)
@@ -267,8 +276,16 @@ class ApplyEngine:
         self._apply_url = apply_url
         self._resume_path = resume_path
         self._jd = jd_text
+        self._resume_sent = ""
+        self._consent_notified = False
+        self._awaiting_form = False
+        self._submit_attempted = False
+        self._start_args = {"job_id": job_id, "apply_url": apply_url, "resume_path": resume_path,
+                            "jd_text": jd_text, "headless": headless}
         self._answers = answers or {}
         self._skipped.clear()
+        self._rejected.clear()
+        self._reworded.clear()
         self._field_frames.clear()
         self._verify_asked = {}
         self._wd_options = {}
@@ -291,6 +308,8 @@ class ApplyEngine:
             job_id=job_id,
             message=launching,
         )
+        if session_id:
+            self.state.session_id = session_id
         self._apply_done.clear()
         if self._shared_linkedin:
             SESSION.enqueue(lambda: self._run_shared(headless=not headed))
@@ -302,6 +321,21 @@ class ApplyEngine:
                 daemon=True,
             )
             self._thread.start()
+        return self.snapshot()
+
+    def restart(self) -> dict[str, Any]:
+        """Run a failed application again in the same chat session, keeping the answers given so far."""
+        if self.state.status != "error" or not self._start_args:
+            raise ValueError("There is no stopped application to restart.")
+        if self._submit_attempted:
+            raise ValueError("This application may already have been submitted. Check the employer's page before applying again.")
+        chat = self.chat
+        try:
+            # The browser panel and the request being handled belong to this session.
+            self.start(**self._start_args, answers=dict(self._answers), session_id=self.state.session_id)
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        self.chat = chat
         return self.snapshot()
 
     def _apply_running(self) -> bool:
@@ -336,7 +370,12 @@ class ApplyEngine:
                 raise RuntimeError("These questions changed. Review the current step.")
             for item in self.state.question_fields:
                 value = cleaned.get(item["question"])
-                if value and item.get("options") and value not in item["options"]:
+                if value and item.get("input_type") == "range" and not questions.slider_number(value, item.get("format")):
+                    raise RuntimeError(f"Enter one number from {item.get('format')} for " + item["question"])
+                if value and item.get("kind") == "checkboxes":
+                    if not questions.chosen_options(value, item["options"]):
+                        raise RuntimeError("Choose from the listed options for " + item["question"])
+                elif value and item.get("options") and value not in item["options"]:
                     raise RuntimeError("Choose one of the listed options for " + item["question"])
         if not skip.issubset(self.state.questions) or skip.intersection(cleaned):
             raise RuntimeError("The questions changed. Check the current fields.")
@@ -349,7 +388,9 @@ class ApplyEngine:
         self._skipped.update(map(normalize_question, skip))
         self._skipped.difference_update(map(normalize_question, cleaned))
         if cleaned and remember:
-            remember_answers(cleaned if question_id else {k: v for k, v in cleaned.items() if self.chat.temporary.get(k) != v})
+            # Agreements belong to one application and are asked every time.
+            cleaned_saved = {k: v for k, v in cleaned.items() if not questions.agreement(k)}
+            remember_answers(cleaned_saved if question_id else {k: v for k, v in cleaned_saved.items() if self.chat.temporary.get(k) != v})
         if not remember:
             self.chat.temporary.update(cleaned)
         self._answers.update(cleaned)
@@ -999,7 +1040,16 @@ class ApplyEngine:
                     continue
                 if el.get_attribute("role") == "combobox" or el.get_attribute("aria-autocomplete") in {"list", "both"}:
                     continue
-                value = profile_value_for_field(hay, profile) or None
+                current = str(el.input_value() or "").strip()
+                shown = el.evaluate("e => e.selectedOptions?.[0]?.label || ''").strip() if tag == "select" else current
+                key = prefill.contact_key(label_text or self._question_label(el), el.get_attribute("aria-label"),
+                                          el.get_attribute("placeholder"), el.get_attribute("name"), el.get_attribute("id"))
+                # A filled control that isn't clearly the applicant's own detail stays as the site left it.
+                filled = bool(current) and not self._placeholder_answer(shown or current)
+                if filled and not re.search(r"salary|compensation|notice", hay) and (
+                        not key or el.evaluate(prefill.HISTORY_JS) or self._contact_label_repeats(page, el)):
+                    continue
+                value = (self._known_answer(label_text, profile) if key and label_text else "") or profile_value_for_field(hay, profile) or None
                 if not value:
                     for keys, candidate in mapping:
                         if "country" in hay and "code" in hay:
@@ -1008,13 +1058,16 @@ class ApplyEngine:
                             value = str(candidate)
                             break
                 if value:
-                    current = ""
-                    try:
-                        current = str(el.input_value() or "").strip()
-                    except Exception:
-                        current = ""
-                    if current and (current == str(value).strip() or option_matches(current, str(value))):
-                        continue
+                    if filled:
+                        if current == str(value).strip():
+                            continue
+                        same = (prefill.same_value(key, current, value) or prefill.same_value(key, shown, value)) if key else (
+                            option_matches(current, str(value)) or self._numeric_answer_matches({"label": hay}, current, str(value)))
+                        # Keep a correct value unless the site itself rejects how it is written.
+                        if same and el.evaluate("e => e.validity.valid && e.getAttribute('aria-invalid') !== 'true'"):
+                            continue
+                        name = " ".join((label_text or el.get_attribute("aria-label") or key).split()).strip(" *:")
+                        self._set(message=f"Correcting {name[:60]}: the site's value does not match your profile")
                     if tag == "select":
                         try:
                             el.select_option(label=value)
@@ -1037,6 +1090,42 @@ class ApplyEngine:
                     sel.select_option(label=re.compile(sponsorship, re.I))
             except Exception:
                 pass
+
+    def _contact_label_repeats(self, page: Page, el: Any) -> bool:
+        """Two controls with one label can't both be trusted to describe the applicant."""
+        label = normalize_question(self._question_label(el))
+        return bool(label) and sum(normalize_question(str(f.get("label") or "")) == label
+                                   for f in self._read_easy_apply_fields(page)) > 1
+
+    def _form_values(self, page: Page) -> tuple[list[str], bool]:
+        values: list[str] = []
+        busy = False
+        for frame in [*page.frames[:1], *application_frames(page)]:
+            try:
+                state = frame.evaluate(prefill.STATE_JS)
+            except Exception:
+                continue
+            values += state["values"]
+            busy = busy or state["busy"]
+        return values, busy
+
+    def _wait_for_autofill(self, page: Page, before: list[str], timeout: float = 25) -> None:
+        """Let the site finish filling the form from the resume, so its values are checked and not raced."""
+        start = changed_at = time.time()
+        last = before
+        while time.time() - start < timeout and not self._stop_event.is_set():
+            page.wait_for_timeout(300)
+            values, busy = self._form_values(page)
+            now = time.time()
+            if values != last or busy:
+                last, changed_at = values, now
+            # Allow longer for a parser that has not written anything yet.
+            elif now - changed_at >= (1.2 if values != before else 2.5):
+                break
+        filled = sum(1 for value in last if value.strip() and value != "false") - sum(
+            1 for value in before if value.strip() and value != "false")
+        if filled > 0:
+            self._set(message=f"The site filled {filled} field{'s' if filled != 1 else ''} from the resume. Checking them against your profile")
 
     def _easy_apply_resume_step(self, page: Page) -> bool:
         if not self._easy_apply_open(page) or self._easy_apply_review_ready(page):
@@ -1108,8 +1197,9 @@ class ApplyEngine:
             target = self._resume_file_input(scope) or self._resume_file_input(page)
         if target is None:
             return
+        before, _ = self._form_values(page)
         target.set_input_files(resume_path)
-        page.wait_for_timeout(1500)
+        self._wait_for_autofill(page, before)
         if easy:
             self._select_approved_resume(page, resume_path)
         self._capture_live(page)
@@ -1215,7 +1305,64 @@ class ApplyEngine:
         related = self._related_saved_answer(question)
         if related:
             return related
-        return self._profile_answer(question, profile)
+        return self._reworded_answer(question) or self._profile_answer(question, profile)
+
+    def _usable_saved_answers(self) -> dict[str, str]:
+        saved = {**load_answers(), **{normalize_question(key): str(value) for key, value in self._answers.items()}}
+        return {key: value.strip() for key, value in saved.items()
+                if value.strip() and not self._placeholder_answer(value) and reuse.reusable(key) and not address_key(key)}
+
+    def _reworded_answer(self, question: str) -> str:
+        """The user's own answer to the same question asked in other words."""
+        key = normalize_question(question)
+        if not key or address_key(question) or prefill.contact_key(question):
+            return ""
+        saved = self._usable_saved_answers()
+        if key in self._reworded:
+            return saved.get(self._reworded[key], "")
+        match = reuse.saved_match(question, saved)
+        if not match:
+            return ""
+        self._note_reuse(question, match[0])
+        return match[1]
+
+    def _note_reuse(self, question: str, old: str) -> None:
+        self._reworded[normalize_question(question)] = normalize_question(old)
+        self._set(decision=f"Reused your saved answer to “{old[:70]}” for “{question[:70]}”")
+        self._safe_log("answer_reused", f"{question[:120]} <- {old[:120]}")
+
+    def _fill_reworded(self, page: Page, fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Let the AI pair new wording with a saved question. It sees no answers and cannot supply one."""
+        saved = self._usable_saved_answers()
+        fresh = []
+        for field in fields:
+            label = str(field.get("label") or "")
+            key = normalize_question(label)
+            if (key and key not in self._reworded and key not in saved and reuse.reusable(label) and not self._is_skipped(label)
+                    and not address_key(label) and not prefill.contact_key(label) and not self._question_caution(label)
+                    and any(reuse.compatible(label, old, answer) for old, answer in saved.items())):
+                fresh.append(label)
+        if not fresh or self._ai_provider() in {"paste", ""}:
+            return fields
+        payload = {"task": "match_saved_questions", "questions": fresh, "saved_questions": list(saved)}
+        try:
+            data = extract_json_object(AIAdapter(self._ai_provider()).complete(SAVED_QUESTION_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)))
+        except Exception:
+            data = {}
+        pairs = {}
+        for item in (data.get("matches") if isinstance(data, dict) else None) or []:
+            if isinstance(item, dict):
+                pairs[normalize_question(str(item.get("question") or ""))] = normalize_question(str(item.get("saved_question") or ""))
+        for label in fresh:
+            old = pairs.get(normalize_question(label), "")
+            if old in saved and reuse.compatible(label, old, saved[old]):
+                self._note_reuse(label, old)
+            else:
+                self._reworded[normalize_question(label)] = ""
+        profile = load_apply_profile(self._resume_path)
+        return [field for field in fields if not (
+            self._reworded.get(normalize_question(str(field.get("label") or ""))) and
+            (known := self._known_easy_apply_answer(field, profile)) and self._fill_easy_apply_field(page, field, known))]
 
     def _related_saved_answer(self, question: str) -> str:
         wanted = normalize_question(question)
@@ -1385,8 +1532,20 @@ class ApplyEngine:
                     continue
         except Exception:
             return False
-        return filled >= 1 or any(frame.locator("form input:visible,form select:visible,form textarea:visible").count()
-                                  for frame in application_frames(page))
+        if filled >= 1 or any(frame.locator("form input:visible,form select:visible,form textarea:visible").count()
+                              for frame in application_frames(page)):
+            return True
+        return self._resume_gate(page) is not None or self._question_step(page)
+
+    def _question_step(self, page: Page) -> bool:
+        """A later step of an application can hold only questions, with no contact or resume field."""
+        try:
+            if is_linkedin_url(page.url or "") or not (len(controls(page, NEXT)) == 1 or final_control(page) is not None):
+                return False
+            labels = {str(field.get("label") or "").strip() for field in self._read_easy_apply_fields(page)}
+            return sum(label.endswith("?") for label in labels) >= 2
+        except Exception:
+            return False
 
     def _share_profile_continue(self, page: Page) -> Any | None:
         if self._easy_apply_open(page):
@@ -1862,6 +2021,19 @@ class ApplyEngine:
             buttons = controls(page, NEXT)
             if len(buttons) != 1 or not buttons[0].is_enabled():
                 note = navigation_status(page)
+                if buttons or attempt or self._ai_provider() in {"mock", "paste"}:
+                    continue
+                # An unfamiliar caption: let the AI pick from the buttons that are really on the page.
+                decision = self._ask_model_for_page(page, goal + " Choose the visible button that moves to the next section. Never submit.")
+                target = str(decision.get("target") or "")
+                if (decision.get("action") != "click" or self._stop_event.is_set() or self._visible_wall(page)
+                        or named_button(page, target) is None):
+                    continue
+                self._set(decision=f"AI chose {target[:60]}")
+                advanced, note = click_next(page, target)
+                self._capture_live(page)
+                if advanced:
+                    return True, note
                 continue
             if not attempt and self._ai_provider() not in {"mock", "paste"}:
                 decision = self._ask_model_for_page(page, goal + " Check for missing information. Never submit.")
@@ -1880,6 +2052,7 @@ class ApplyEngine:
             if self._unanswered_required_fields(page) or self._address_blocker(page):
                 continue
             self._set(decision="Verified application step · Next")
+            seen = len(questions.ALL_NEEDED.findall(self._page_body(page)))
             try:
                 advanced, note = click_next(page)
             except Exception as exc:
@@ -1887,7 +2060,10 @@ class ApplyEngine:
                 continue
             self._capture_live(page)
             if advanced:
+                self._rejected.clear()
                 return True, note
+            if needed := self._note_blank_rejection(page, seen):
+                return False, needed
             if "was clicked" in note:
                 # Wait for a slow transition. Only re-click after a verifiable correction.
                 page.wait_for_timeout(700)
@@ -1938,6 +2114,150 @@ class ApplyEngine:
             self._pause_for_manual(page, note, wizard=True)
         if not self._stop_event.is_set():
             self._wait_if_wall(page)
+
+    def _resume_gate(self, page: Page) -> dict[str, Any] | None:
+        """A first step that asks only for a resume. A posting with its own Apply button isn't one."""
+        if is_linkedin_url(page.url or ""):
+            return None
+        gate = resume_gate.find(page)
+        if (not gate or workday.is_workday_page(page) or self._resume_start(page)
+                or self._easy_apply_open(page) or self._visible_apply_button(page) is not None):
+            return None
+        return gate
+
+    def _consent_notice(self, gate: dict[str, Any]) -> str:
+        """Point out an unticked agreement once. The app never ticks it; the user decides."""
+        unticked = resume_gate.pending_consent(gate)
+        if not unticked or self._consent_notified:
+            return ""
+        self._consent_notified = True
+        return (f"This site shows an agreement next to the resume upload that is not ticked: “{unticked[0]}” "
+                "Tick it in the browser if you agree. Then type “continue” and I will upload the resume.")
+
+    def _send_resume_to_gate(self, page: Page, gate: dict[str, Any]) -> str:
+        """Attach the approved resume once. Returns a problem to report, or an empty string."""
+        if not Path(self._resume_path).is_file():
+            return "The approved resume file is missing. Approve the resume again."
+        notice = "Uploading the approved resume to start this application"
+        if terms := resume_gate.accepted_consent(gate):
+            notice += f". This site states: {terms[0]}"
+        self._set(message=notice)
+        name = resume_gate.attach(page, gate, self._resume_path)
+        if not name:
+            return "I could not open this site's file picker. Add the resume in the browser, then type “continue”."
+        self._resume_sent = name
+        self._safe_log("resume_upload", f"{name} · {page.url}")
+        return ""
+
+    def _after_gate_ready(self, page: Page) -> bool:
+        if self._resume_gate(page):
+            return False
+        return bool(final_control(page) is not None or controls(page, NEXT)
+                    or any(f.get("kind") != "checkbox" for f in self._read_easy_apply_fields(page)))
+
+    def _wait_after_gate(self, page: Page, timeout: float = 45) -> str:
+        """Wait for the site to read the resume. Returns a problem, or an empty string once it moved on."""
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self._stop_event.is_set():
+            if self._visible_wall(page) or self._after_gate_ready(page):
+                return ""
+            gate = self._resume_gate(page)
+            if gate:
+                if final_control(page) is not None and resume_gate.shows_file(gate, self._resume_sent):
+                    return ""
+                if error := resume_gate.upload_error(gate):
+                    self._resume_sent = ""
+                    return f"The site did not accept the resume: {error}"
+                buttons = controls(page, NEXT)
+                if len(buttons) == 1 and buttons[0].is_enabled() and resume_gate.shows_file(gate, self._resume_sent):
+                    advanced, note = self._next_step(page, "The approved resume is attached. Continue to the next step.")
+                    # The site can leave the resume step without the change being recognised.
+                    return "" if advanced or self._after_gate_ready(page) else note
+            page.wait_for_timeout(500)
+        if self._stop_event.is_set():
+            return ""
+        return "I uploaded the resume but the site has not shown the next step. Check the browser, then type “continue”."
+
+    def _advance_resume_gate(self, page: Page) -> bool:
+        """Upload the resume on a resume-only step and wait for the questions behind it."""
+        # Chat may already have sent the resume, leaving only a parsing screen.
+        if not self._resume_sent and not self._resume_gate(page):
+            return False
+        while not self._stop_event.is_set():
+            self._wait_if_wall(page)
+            gate = self._resume_gate(page)
+            if self._stop_event.is_set() or not gate:
+                break
+            self._set(status="uploading", message="This application starts with a resume upload")
+            self._capture_live(page)
+            if not self._resume_sent and (notice := self._consent_notice(gate)):
+                self._pause_for_manual(page, notice, wizard=True)
+                continue
+            note = "" if self._resume_sent else self._send_resume_to_gate(page, gate)
+            if not note:
+                note = self._wait_after_gate(page)
+            self._capture_live(page)
+            if note and not self._stop_event.is_set():
+                self._pause_for_manual(page, note, wizard=True)
+            elif not self._visible_wall(page):
+                break
+        if not self._stop_event.is_set() and not self._after_gate_ready(page):
+            # The drop zone is gone but a parsing screen may still be showing.
+            if note := self._wait_after_gate(page):
+                self._pause_for_manual(page, note, wizard=True)
+        if not self._stop_event.is_set():
+            self._wait_for_autofill(page, [])
+        return True
+
+    def upload_from_chat(self, page: Page) -> tuple[bool, str]:
+        """Upload the approved resume because the user asked for it. Returns (uploaded, reply)."""
+        if self._signin_prompt(page) or page.locator("input[type=password]:visible").count():
+            return False, "This page is showing a sign-in form with a password. Sign in there, then type “continue”."
+        name = Path(self._resume_path).name
+        gate = self._resume_gate(page)
+        if gate:
+            if notice := self._consent_notice(gate):
+                return False, notice
+            problem = self._send_resume_to_gate(page, gate)
+            self._capture_live(page)
+            return (False, problem) if problem else (True, f"Uploaded {self._resume_sent}. Continuing the application.")
+        if self._easy_apply_open(page) or self._resume_file_input(page) is not None:
+            if not Path(self._resume_path).is_file():
+                return False, "The approved resume file is missing. Approve the resume again."
+            self._upload_resume(page, self._resume_path)
+            if self._approved_resume_selected(page, self._resume_path):
+                return True, f"Uploaded {name}."
+            return False, "I tried the upload, but the page does not show the resume yet. Check the browser."
+        return False, "I don't see a resume upload on the current page."
+
+    def _wait_for_form(self, page: Page) -> Page:
+        """Stay paused and reachable from chat until an application form is on screen."""
+        self._awaiting_form = True
+        try:
+            while not self._stop_event.is_set():
+                self._pause_for_manual(
+                    page,
+                    "I can't find the application form on this page. Open it in the browser window, "
+                    "then type “continue”. If it only asks for a resume, type “upload my resume”.",
+                    wizard=True,
+                )
+                if self._stop_event.is_set():
+                    break
+                # The user may have opened the form in another tab.
+                for candidate in [page, *reversed(self._open_pages(page))]:
+                    if candidate.is_closed() or is_linkedin_url(candidate.url or ""):
+                        continue
+                    if self._resume_sent or self._has_application_form(candidate) or final_control(candidate) is not None:
+                        if candidate is not page:
+                            self._page = candidate
+                            if self._shared_linkedin:
+                                SESSION._page = candidate
+                                SESSION._set(page_url=candidate.url)
+                        self._wait_if_wall(candidate)
+                        return candidate
+        finally:
+            self._awaiting_form = False
+        return page
 
     def _open_application(self, page: Page) -> Page:
         page = self._restore_original_linkedin_job(page)
@@ -2005,10 +2325,9 @@ class ApplyEngine:
                 and not self._has_application_form(page)
                 and page.locator("input[type='password']:visible").count() == 0
             ):
-                raise RuntimeError(
-                    "The company application form did not open. "
-                    "Check the employer’s website for a sign-in screen or a new application tab."
-                )
+                page = self._wait_for_form(page)
+                if self._stop_event.is_set():
+                    return page
         started_id = linkedin_job_id(self._apply_url)
         current_id = linkedin_job_id(page.url or "")
         if started_id and current_id and started_id != current_id:
@@ -2113,13 +2432,26 @@ class ApplyEngine:
             self._field_frames[key] = frame
             for item in self._read_scope_fields(page, frame.locator("body"), embedded=True):
                 fields.append({**item, "frame_key": key})
+        labels = [normalize_question(str(item.get("label") or "")) for item in fields]
+        for item, label in zip(fields, labels):
+            if labels.count(label) > 1:
+                item["repeated"] = True
         return fields
+
+    @staticmethod
+    def _contact_field(field: dict[str, Any]) -> str:
+        """The applicant detail a plain text field holds, or '' when it must not be judged as one."""
+        if (field.get("review") or field.get("history") or field.get("repeated") or field.get("managed_choice")
+                or field.get("searchable") or field.get("workday") or str(field.get("kind") or "") != "text"):
+            return ""
+        return prefill.contact_key(field.get("label"))
 
     def _read_scope_fields(self, page, root, embedded=False):
         try:
             fields = list(
                 root.evaluate(
                     """root => {
+                      const inHistory = HISTORY_CHECK;
                       const fields = [];
                       const seenRadio = new Set();
                       const clean = (text) => String(text || '').replace(/\\s+/g, ' ').replace(/this field is required/ig, '').replace(/\\*+$/g, '').trim();
@@ -2136,6 +2468,17 @@ class ApplyEngine:
                         });
                       };
                       const genericPrompt = (text) => /^((?:search|select|textbox)(?:\\.{3}|…)?|type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
+                      QUESTION_TITLES
+                      const untitled = new Set();
+                      const titled = (el, node) => { untitled.add(el); return clean(node.innerText); };
+                      root.querySelectorAll('[data-studio-key]').forEach((el) => el.removeAttribute('data-studio-key'));
+                      const keys = {};
+                      const keyFor = (els, label) => {
+                        keys[label] = (keys[label] || 0) + 1;
+                        const key = `${label.slice(0, 120)}#${keys[label]}`;
+                        els.forEach((el) => el.setAttribute('data-studio-key', key));
+                        return key;
+                      };
                       const labelFor = (el) => {
                         if (el.closest('[data-testid="phone_number-code"]')) return 'Country phone code';
                         const wd = el.closest('[data-automation-id^="formField-"]');
@@ -2170,6 +2513,8 @@ class ApplyEngine:
                         if (group) {
                           const legend = group.querySelector('legend, [role="heading"], h3, h4, .fb-dash-form-element__label, label.fb-dash-form-element__label, .resumator-label');
                           if (legend && clean(legend.innerText) && !optionOnly(legend.innerText) && !genericPrompt(legend.innerText)) return clean(legend.innerText);
+                          const outside = el.type === 'radio' && choiceHost(el) === group && questionNode(el);
+                          if (outside) return titled(el, outside);
                           const first = clean((group.innerText || '').split('\\n')[0]);
                           if (first && !optionOnly(first) && !genericPrompt(first) && first.length < 240) return first;
                           const question = [...group.querySelectorAll('span, p, legend, label, h3, h4')]
@@ -2177,12 +2522,18 @@ class ApplyEngine:
                             .find((text) => text && !optionOnly(text) && !genericPrompt(text) && text.length > 2);
                           if (question) return question;
                         }
+                        const asked = el.type === 'radio' && questionNode(el);
+                        if (asked) return titled(el, asked);
                         if (el.id) {
                           const lab = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
                           if (lab && clean(lab.innerText) && !optionOnly(lab.innerText) && !genericPrompt(lab.innerText)) return clean(lab.innerText);
                         }
                         const parent = el.closest('label');
                         if (parent && clean(parent.innerText) && !optionOnly(parent.innerText) && !genericPrompt(parent.innerText)) return clean(parent.innerText);
+                        const own = clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '');
+                        const vague = !own || genericPrompt(own) || /^[mdy\\W]+$/i.test(own) || (el.type === 'range' && genericSlider(own));
+                        const above = el.type !== 'checkbox' && (vague ? questionNode(el) : titleNode(group || el, [el], 1));
+                        if (above) return titled(el, above);
                         let node = (group || el).previousElementSibling;
                         while (node) {
                           const text = clean(node.innerText);
@@ -2213,7 +2564,7 @@ class ApplyEngine:
                         return after.includes('*');
                       };
                       const isRequired = (el) => {
-                        const hay = nearbyText(el);
+                        const hay = nearbyText(el) + (untitled.has(el) && /\\*\\s*$/.test((questionNode(el) || {}).innerText || '') ? ' *' : '');
                         if (/this field is required/i.test(hay)) return true;
                         if (isOptional(el)) return false;
                         if (el.required || el.getAttribute('aria-required') === 'true') return true;
@@ -2240,11 +2591,13 @@ class ApplyEngine:
                         const ident = `${el.getAttribute('name') || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
                         if (ident.includes('recaptcha') || ident.includes('captcha')) continue;
                         if (typ === 'radio') {
-                          const name = el.getAttribute('name') || labelFor(el);
+                          const host = el.name ? null : choiceHost(el);
+                          const name = el.getAttribute('name') || host || labelFor(el);
                           if (seenRadio.has(name)) continue;
                           seenRadio.add(name);
                           const radios = el.name
                             ? [...root.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)]
+                            : host ? [...host.querySelectorAll('input[type="radio"]')]
                             : [...root.querySelectorAll('input[type="radio"]')].filter((item) => labelFor(item) === labelFor(el));
                           const optionText = (item) => {
                             const short = (text) => {
@@ -2299,10 +2652,13 @@ class ApplyEngine:
                             return !!host;
                           };
                           const checked = radios.find(isChecked);
+                          const question = labelFor(el);
                           fields.push({
                             kind: 'radio',
                             name: el.getAttribute('name') || '',
-                            label: labelFor(el),
+                            label: question,
+                            node_key: keyFor(radios, question),
+                            untitled: untitled.has(el),
                             value: checked ? optionText(checked) : '',
                             options,
                             nearby: clean((el.closest('fieldset, [role="radiogroup"], div') && el.closest('fieldset, [role="radiogroup"], div').innerText) || (el.parentElement && el.parentElement.innerText) || '').slice(0, 180),
@@ -2317,10 +2673,28 @@ class ApplyEngine:
                             if (['yes|no','no|yes','full-time|part-time','part-time|full-time'].includes(options.join('|').toLowerCase())) continue;
                           }
                           if (yesNoGroupFor(el)) continue;
+                          const host = grid ? null : choiceHost(el);
+                          const title = host && questionNode(el);
+                          if (title) {
+                            // One question with several boxes to tick.
+                            if (seenRadio.has(host)) continue;
+                            seenRadio.add(host);
+                            const boxes = [...host.querySelectorAll('input[type=checkbox]')];
+                            const text = (box) => clean(box.labels?.[0]?.innerText || box.getAttribute('aria-label') || box.value);
+                            const label = titled(el, title);
+                            fields.push({
+                              kind: 'checkboxes', name: '', label, node_key: keyFor(boxes, label), untitled: true,
+                              value: boxes.filter((box) => box.checked).map(text).join('; '),
+                              options: boxes.map(text), required: boxes.some(isRequired), optional: isOptional(el),
+                            });
+                            continue;
+                          }
+                          const wording = labelFor(el);
                           fields.push({
                             kind: 'checkbox',
                             name: el.getAttribute('name') || '',
-                            label: labelFor(el),
+                            label: wording,
+                            node_key: keyFor([el], wording),
                             value: el.checked ? 'Yes' : '',
                             options: ['Yes', 'No'],
                             required: isRequired(el),
@@ -2342,6 +2716,22 @@ class ApplyEngine:
                         const placeholder = clean(el.getAttribute('placeholder') || '');
                         const pattern = clean(el.getAttribute('pattern') || '');
                         const label = labelFor(el);
+                        if (inputType === 'range') {
+                          // A slider always shows a number, so an untouched one is not an answer.
+                          const min = el.min || '0', max = el.max || '100';
+                          el.studioLabel = label;
+                          if (!el.studioWatched) {
+                            el.studioWatched = true;
+                            el.addEventListener('input', () => { el.studioAnswered = el.studioLabel; });
+                          }
+                          const start = [Number(min), (Number(min) + Number(max)) / 2].includes(Number(el.value));
+                          fields.push({
+                            kind: 'text', input_type: 'range', name: el.name || '', label, node_key: keyFor([el], label), untitled: true,
+                            value: start && el.studioAnswered !== label ? '' : el.value, options: [], format: `${min} to ${max}`,
+                            required: isRequired(el), optional: isOptional(el),
+                          });
+                          continue;
+                        }
                         const dateHay = `${inputType} ${placeholder} ${pattern} ${label} ${el.getAttribute('name') || ''}`.toLowerCase();
                         const isDate = ['date', 'datetime-local', 'month', 'week'].includes(inputType)
                           || /\\b(date|calendar|mm\\/dd\\/yyyy|yyyy-mm-dd)\\b/.test(dateHay);
@@ -2352,12 +2742,15 @@ class ApplyEngine:
                           expanded: combo && el.getAttribute('aria-expanded') === 'true',
                           name: el.getAttribute('name') || '',
                           label,
+                          node_key: keyFor([el], label),
+                          untitled: untitled.has(el),
                           placeholder,
                           pattern,
                           value: (blankValue(value) || (tag === 'select' && blankValue(rawValue))) ? '' : String(value || '').trim(),
                           options,
                           required: isRequired(el),
                           optional: el.getAttribute('aria-required') === 'false' && !isRequired(el),
+                          history: inHistory(el),
                         });
                       }
                       const seenYesNo = new Set();
@@ -2389,7 +2782,7 @@ class ApplyEngine:
                         });
                       }
                       return fields;
-                    }"""
+                    }""".replace("HISTORY_CHECK", prefill.HISTORY_JS).replace("QUESTION_TITLES", questions.TITLE_JS)
                 )
                 or []
             )
@@ -2505,7 +2898,7 @@ class ApplyEngine:
 
     def _with_question_format(self, field: dict[str, Any]) -> dict[str, Any]:
         item = dict(field)
-        if item.get("workday"):
+        if item.get("workday") or item.get("input_type") == "range" or item.get("kind") == "checkboxes":
             item["format"] = str(item.get("format") or "")
             item["input_type"] = str(item.get("input_type") or "")
             return item
@@ -2670,7 +3063,12 @@ class ApplyEngine:
                 return True
         return False
 
+    def _refused_blank(self, field: dict[str, Any]) -> bool:
+        return not str(field.get("value") or "").strip() and normalize_question(str(field.get("label") or "")) in self._rejected
+
     def _field_must_be_answered(self, field: dict[str, Any]) -> bool:
+        if self._refused_blank(field):
+            return True
         if field.get("optional"):
             return False
         if field.get("yesno"):
@@ -2772,6 +3170,11 @@ class ApplyEngine:
         wanted = str(value or "").strip()
         if not wanted or not current or field.get("expanded") or self._placeholder_answer(current):
             return False
+        if field.get("input_type") == "range":
+            return self._typed_answer(field, wanted) == self._typed_answer(field, current) != ""
+        if field.get("kind") == "checkboxes":
+            options = list(field.get("options") or [])
+            return bool(options) and set(questions.chosen_options(wanted, options)) == set(current.split("; "))
         if is_country_label(field.get("label", "")):
             return choice_matches(field, wanted)
         if current == wanted or current.casefold() == wanted.casefold():
@@ -2780,6 +3183,9 @@ class ApplyEngine:
             digits = re.sub(r"[ ().-]", "", current)
             if digits.isdigit() and len(digits) >= 7 and digits == re.sub(r"[ ().-]", "", wanted):
                 return True
+        key = prefill.contact_key(field.get("label"))
+        if key and (str(field.get("kind") or "text") == "text" or key == "state") and prefill.same_value(key, current, wanted):
+            return True
         if self._numeric_answer_matches(field, current, wanted):
             return True
         if self._equivalent_choice_answer(field, current, wanted):
@@ -2995,7 +3401,7 @@ class ApplyEngine:
         if field.get("managed_choice") or self._is_choice_field(field) or not value or self._repairing or self._ai_provider() in {"paste", ""}:
             return result
         kind = str(field.get("kind") or "")
-        if kind in {"radio", "checkbox"}:
+        if kind in {"radio", "checkbox", "checkboxes"} or field.get("input_type") == "range":
             return result
         error = self._field_error_text(page, field)
         format_problem = bool(error) or kind == "date" or bool(str(field.get("pattern") or "").strip())
@@ -3009,6 +3415,11 @@ class ApplyEngine:
         text = str(value or "").strip()
         if not text or self._placeholder_answer(text):
             return ""
+        if field.get("input_type") == "range":
+            return questions.slider_number(text, field.get("format"))
+        options = self._listed_choice_options(field)
+        if text in options:
+            return text
         label = " ".join(
             str(field.get(key) or "")
             for key in ("label", "placeholder", "name")
@@ -3017,6 +3428,8 @@ class ApplyEngine:
             match = re.search(r"\d+", text.replace(",", ""))
             return match.group(0) if match else ""
         if "salary" in label or "compensation" in label:
+            if options and (listed := questions.amount_option(text, options)):
+                return listed
             match = re.search(r"\d[\d,]*", text)
             return match.group(0).replace(",", "") if match else ""
         return text
@@ -3026,11 +3439,7 @@ class ApplyEngine:
         if not any(token in label for token in ("notice", "salary", "compensation")):
             return False
 
-        def number(text: str):
-            match = re.search(r"\d+(?:\.\d+)?", str(text or "").replace(",", ""))
-            return float(match.group(0)) if match else None
-
-        left, right = number(current), number(known)
+        left, right = questions.amount(current), questions.amount(known)
         return left is not None and right is not None and left == right
 
     def _equivalent_choice_answer(self, field: dict[str, Any], current: str, known: str) -> bool:
@@ -3118,7 +3527,10 @@ class ApplyEngine:
         if field.get("review"):
             return bool(str(field.get("value") or "").strip())
         if self._field_holds_intended_value(field, value):
-            return True
+            current = str(field.get("value") or "").strip()
+            # Same meaning, but the site rejects how it is written: enter our own version.
+            if current == value.strip() or not self._contact_field(field) or not self._field_error_text(page, field):
+                return True
         if field.get("searchable") and (not field.get("managed_choice") or
                 (field.get("role") == "textbox" and field.get("label", "").casefold() == "location")):
             return self._fill_searchable(page, field, value)
@@ -3152,12 +3564,24 @@ class ApplyEngine:
         label = str(field.get("label") or "")
         kind = str(field.get("kind") or "text")
         name = str(field.get("name") or "")
+        keyed = root.locator(questions.selector(field)) if field.get("node_key") else None
         try:
+            if keyed is not None and (field.get("input_type") == "range" or kind == "checkboxes"):
+                if kind == "checkboxes":
+                    wanted = questions.chosen_options(value, list(field.get("options") or []))
+                    done = bool(wanted) and questions.tick_options(keyed, wanted)
+                else:
+                    done = keyed.count() == 1 and questions.set_slider(keyed.first, value)
+                page.wait_for_timeout(200)
+                self._capture_live(page)
+                self._pace()
+                return done
             if field.get("yesno") or self._yesno_field(page, field):
                 return self._fill_yesno_field(page, field, value)
             if kind == "radio":
                 option = choose_option(value, list(field.get("options") or [])) or value
-                radios = root.locator("input[type='radio']")
+                # Unnamed groups all offer the same Yes and No, so stay inside this question.
+                radios = keyed if keyed is not None and keyed.count() else root.locator("input[type='radio']")
                 matched = None
                 for i in range(radios.count()):
                     radio = radios.nth(i)
@@ -3193,6 +3617,8 @@ class ApplyEngine:
                     if option_matches(hay, option):
                         matched = radio
                         break
+                if matched is None and field.get("untitled"):
+                    return False
                 if matched is None:
                     clicked_choice = False
                     try:
@@ -3254,7 +3680,7 @@ class ApplyEngine:
                         except Exception:
                             pass
                 page.wait_for_timeout(200)
-                if not self._radio_accepted(matched):
+                if not self._radio_accepted(matched) and not field.get("untitled"):
                     try:
                         option_text = root.get_by_text(re.compile(rf"^\s*{re.escape(option)}\s*$", re.I))
                         if option_text.count():
@@ -3266,7 +3692,10 @@ class ApplyEngine:
                 self._pace()
                 return self._radio_accepted(matched) or self._question_radio_accepted(page, field, option)
             if kind == "checkbox":
-                box = root.locator(f"input[type='checkbox'][name='{name}']").first if name else root.locator("input[type='checkbox']").first
+                if keyed is not None and keyed.count():
+                    box = keyed.first
+                else:
+                    box = root.locator(f"input[type='checkbox'][name='{name}']").first if name else root.locator("input[type='checkbox']").first
                 wanted_on = value.strip().lower() in {"yes", "true", "y", "1"}
                 if wanted_on:
                     box.check()
@@ -3275,9 +3704,9 @@ class ApplyEngine:
                 self._capture_live(page)
                 self._pace()
                 return bool(box.is_checked()) if wanted_on else not bool(box.is_checked())
-            target = None
+            target = keyed.first if field.get("untitled") and keyed.count() == 1 else None
             loc = root.locator("input, textarea, select")
-            for i in range(loc.count()):
+            for i in range(loc.count() if target is None else 0):
                 el = loc.nth(i)
                 try:
                     current_label = self._question_label(el)
@@ -3353,6 +3782,9 @@ class ApplyEngine:
             combos = root.locator("input[role=combobox]:visible, input[aria-autocomplete=list]:visible")
             matches = [item for item in combos.all() if self._question_label(item) == label]
             return matches[0] if len(matches) == 1 else None
+        if field.get("untitled"):
+            keyed = root.locator(questions.selector(field))
+            return keyed.first if keyed.count() else None
         loc = root.locator("input, textarea, select, button")
         try:
             count = loc.count()
@@ -3570,6 +4002,7 @@ class ApplyEngine:
         return question_caution(label, load_answers())
 
     def _fill_pending_with_model(self, page: Page, pending_fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        pending_fields = self._fill_reworded(page, pending_fields)
         askable = []
         held: list[dict[str, Any]] = []
         for field in pending_fields:
@@ -3581,7 +4014,7 @@ class ApplyEngine:
             if address_key(label) or self._question_caution(label):
                 held.append(field)
                 continue
-            if (self._demographic_field(field) or self._willingness_field(field) or self._citizenship_choice_field(field)) and not saved:
+            if (questions.personal_choice(label) or self._demographic_field(field) or self._willingness_field(field) or self._citizenship_choice_field(field)) and not saved:
                 held.append(field)
                 continue
             askable.append(field)
@@ -3616,6 +4049,8 @@ class ApplyEngine:
                 pending = [q for q in pending if normalize_question(q) not in done]
         details = []
         live_fields = self._read_easy_apply_fields(page)
+        order = {normalize_question(str(field.get("label") or "")): index for index, field in reversed(list(enumerate(live_fields)))}
+        pending = sorted(pending, key=lambda question: order.get(normalize_question(question), len(order)))
         live_by_label = {
             normalize_question(str(field.get("label") or "")): field
             for field in live_fields
@@ -3623,7 +4058,8 @@ class ApplyEngine:
         for question in pending:
             field = dict(live_by_label.get(normalize_question(question)) or by_label.get(normalize_question(question), {}))
             required = self._field_must_be_answered(field) or self._field_rejected(page, field)
-            if not required and (self._is_skipped(question) or field.get("optional")):
+            # Every blank question is the user's to answer or skip, required or not.
+            if not required and self._is_skipped(question):
                 continue
             if self._is_choice_field(field) and not self._listed_choice_options(field):
                 field["options"] = self._read_page_choice_options(page, field)
@@ -3631,7 +4067,8 @@ class ApplyEngine:
             details.append(
                 {
                     "question": question,
-                    "reason": self._question_caution(question),
+                    "reason": "The site did not accept this step while this question was blank."
+                    if normalize_question(question) in self._rejected else self._question_caution(question),
                     "required": required,
                     "kind": inspected.get("kind") or "text",
                     "options": inspected.get("options") or [],
@@ -3703,7 +4140,7 @@ class ApplyEngine:
 
     def _unsupported_model_answer(self, field: dict[str, Any], answer: str) -> bool:
         text = str(answer or "").strip()
-        if not text:
+        if not text or questions.agreement(field.get("label")) or questions.personal_choice(field.get("label")):
             return True
         if self._demographic_field(field) or self._willingness_field(field) or self._citizenship_choice_field(field):
             return True
@@ -3718,6 +4155,10 @@ class ApplyEngine:
 
     def _easy_apply_field_answered(self, field: dict[str, Any]) -> bool:
         current = str(field.get("value") or "").strip()
+        if field.get("kind") == "checkbox" and not current and not self._field_must_be_answered(field):
+            # An unticked box is the answer once the user said no.
+            return any(normalize_question(key) == normalize_question(str(field.get("label") or ""))
+                       and str(value).strip().lower() in {"no", "false", "n", "0"} for key, value in self._answers.items())
         if self._placeholder_answer(current) or field.get("expanded"):
             return False
         if self._demographic_field(field) and self._decline_answer(current):
@@ -3770,7 +4211,7 @@ class ApplyEngine:
         if known and options:
             if key == "country":
                 return country_option(known, options) or known
-            mapped = choose_option(known, options)
+            mapped = choose_option(known, options) or reuse.fit(known, options)
             if mapped:
                 known = mapped
             elif "year" in label.lower() and "experience" in label.lower() and re.search(r"\d", known):
@@ -3803,7 +4244,7 @@ class ApplyEngine:
                 continue
             if (field.get("optional") and not field.get("required")
                     and not self._field_rejected(page, field)
-                    and (not field.get("value") or not self._saved_answer_differs(field))):
+                    and (field.get("value") or field.get("repeated")) and not self._saved_answer_differs(field)):
                 continue
             if resume_step and self._resume_choice_field(field):
                 continue
@@ -3822,17 +4263,26 @@ class ApplyEngine:
 
     def _saved_answer_differs(self, field: dict[str, Any]) -> bool:
         label = str(field.get("label") or "").strip()
+        filled = str(field.get("value") or "").strip()
+        if field.get("history") and filled and not self._placeholder_answer(filled) and prefill.contact_key(label):
+            return False
         known = str(self._answers.get(label) or "").strip() or remembered_answer(label) or self._related_saved_answer(label)
         if not known:
             for key, value in self._answers.items():
                 if normalize_question(key) == normalize_question(label) and str(value).strip() and not self._placeholder_answer(str(value)):
                     known = str(value).strip()
                     break
+        contact = self._contact_field(field)
+        if not known and contact and filled and not self._is_skipped(label):
+            # The site may have parsed a contact detail wrongly from the resume.
+            known = profile_value_for_field(label, load_apply_profile(self._resume_path))
         if not known or self._placeholder_answer(known):
             return False
-        current = str(field.get("value") or "").strip()
+        current = filled
         if not current or self._placeholder_answer(current):
             return True
+        if contact:
+            return not prefill.same_value(contact, current, known)
         if self._field_holds_intended_value(field, known) or self._equivalent_choice_answer(field, current, known):
             return False
         if field.get("managed_choice") or address_key(label) == "country":
@@ -3858,12 +4308,25 @@ class ApplyEngine:
         optional = bool(field.get("optional")) or "optional" in label.lower() or not field.get("required")
         if not optional:
             return False
+        if questions.worth_asking(label):
+            return self._easy_apply_field_answered(field)
         known = self._known_answer(label, load_apply_profile(self._resume_path))
         if known and known.strip().lower() in {"yes", "true", "y", "1"}:
             return False
         return True
 
+    def _note_blank_rejection(self, page: Page, seen: int) -> str:
+        """The site refused the step without naming a field: every blank question is needed after all."""
+        if len(questions.ALL_NEEDED.findall(self._page_body(page))) <= seen:
+            return ""
+        blank = [str(f.get("label")) for f in self._read_easy_apply_fields(page)
+                 if f.get("label") and not str(f.get("value") or "").strip()]
+        self._rejected = set(map(normalize_question, blank))
+        return "The site needs an answer to every question on this step: " + ", ".join(blank[:6]) + "." if blank else ""
+
     def _field_rejected(self, page: Page, field: dict[str, Any]) -> bool:
+        if self._refused_blank(field):
+            return True
         if field.get("frame_key"):
             root = self._field_scope(page, field)
             if root is None:
@@ -4106,6 +4569,8 @@ class ApplyEngine:
             return auth
         if self._willingness_field(q):
             return ""
+        if "relocat" in q and "expense" in q:
+            return ""
         if "relocat" in q:
             return str(profile.get("relocation_preferences") or "")
         if "salary" in q or "compensation" in q:
@@ -4164,7 +4629,9 @@ class ApplyEngine:
         if not self._review_edits:
             return
         managed = {f["label"]: f for f in self._read_easy_apply_fields(page)
-                   if f.get("managed_choice") or f.get("frame_key") or f.get("searchable")}
+                   if f.get("managed_choice") or f.get("frame_key") or f.get("searchable")
+                   or ((f.get("untitled") or f.get("kind") in {"radio", "checkbox"})
+                       and self._review_edits.get(f["label"], f["value"]) != f["value"])}
         failed = set()
         for label, field in managed.items():
             if label not in self._review_edits:
@@ -4206,12 +4673,38 @@ class ApplyEngine:
         )
         self._review_edits = {}
 
+    def _step_moved(self, page: Page, before: Any, seconds: float) -> bool:
+        deadline = time.time() + seconds
+        while time.time() < deadline and not self._stop_event.is_set():
+            page.wait_for_timeout(500)
+            if step_signature(page) != before:
+                return True
+        return False
+
+    def _ask_rejected_answers(self, page: Page) -> bool:
+        """Ask for the answers the site is refusing, instead of stopping at Next."""
+        refused = [field for field in self._read_easy_apply_fields(page)
+                   if field.get("label") and not field.get("review") and self._field_error_text(page, field)]
+        if not refused:
+            return False
+        self._pause_for_questions(page, [str(field["label"]) for field in refused], refused)
+        if not self._stop_event.is_set():
+            self._fill_saved_answers(page, refused)
+        return True
+
     def _wait_for_review(self, page: Page) -> None:
-        advances = 0
+        advances = stalls = 0
         while not self._stop_event.is_set():
             self._review_approved = False
+            advanced = False
             if final_control(page) is None:
                 self._capture_live(page)
+                if not self._resume_sent and self._advance_resume_gate(page):
+                    if self._stop_event.is_set():
+                        return
+                    self._fill_profile(page)
+                    self._complete_application_fields(page)
+                    continue
                 if self._unanswered_required_fields(page):
                     self._pause_for_unanswered_required(page)
                     if self._stop_event.is_set():
@@ -4224,11 +4717,24 @@ class ApplyEngine:
                     advanced, note = False, "Repeated steps detected. Check the current page."
                 else:
                     advanced, note = self._next_step(page, "Check the visible fields. Continue only if the required answers are complete.")
+                if self._stop_event.is_set():
+                    return
                 if advanced:
                     advances += 1
+                    stalls = 0
                 else:
-                    advances = 0
-                    self._pause_for_manual(page, note, wizard=True)
+                    if self._rejected and self._unanswered_required_fields(page):
+                        advances = 0
+                        continue
+                    if advances < 20 and stalls < 2:
+                        # Next is the app's job. Give a slow site time, then try again.
+                        stalls += 1
+                        self._set(message="The site has not moved on yet. Trying again")
+                        self._step_moved(page, step_signature(page), 3 * stalls)
+                    elif not (advances < 20 and self._ask_rejected_answers(page)):
+                        self._pause_for_manual(page, note, wizard=True)
+                    if stalls >= 2:
+                        advances = 0
             else:
                 self._review_once(page)
                 if self._review_approved or self._stop_event.is_set():
@@ -4236,7 +4742,10 @@ class ApplyEngine:
             if self._stop_event.is_set():
                 return
             self._wait_if_wall(page)
-            if not self._stop_event.is_set() and final_control(page) is None:
+            # The last step can hold questions too. Ask them before the first review.
+            if not self._stop_event.is_set() and (
+                final_control(page) is None or (advanced and self._unanswered_easy_apply_fields(page))
+            ):
                 self._fill_profile(page)
                 self._complete_application_fields(page)
 
@@ -4315,6 +4824,7 @@ class ApplyEngine:
         if button is None or not self._review_approved:
             raise RuntimeError("The final submission control or approval is missing.")
         self._review_approved = False
+        self._submit_attempted = True
         button.click(timeout=5000)
         self._pace()
 
@@ -4341,8 +4851,16 @@ class ApplyEngine:
                 "application received",
                 "has been submitted",
                 "successfully submitted",
+                "is processing your application",
             )
-        )
+        ) or bool(re.search(r"/post-apply(?:/|$)", (page.url or "").split("?")[0]))
+
+    def _wait_for_confirmation(self, page: Page) -> None:
+        """Some sites show the result only after a delayed redirect."""
+        for _ in range(12):
+            page.wait_for_timeout(500)
+            if self._stop_event.is_set() or self._application_succeeded(page) or self._page_problem(page):
+                return
 
     def _ai_provider(self) -> str:
         return str(load_config().get("ai_provider") or "paste")
@@ -4523,6 +5041,8 @@ class ApplyEngine:
                 continue
             if not field:
                 continue
+            if (field.get("history") or field.get("repeated")) and str(field.get("value") or "").strip() and prefill.contact_key(label):
+                continue
             expected = self._safe_verified_value(field, str(item.get("expected") or ""))
             if field.get("managed_choice") and choice_matches(field, expected):
                 continue
@@ -4667,7 +5187,7 @@ class ApplyEngine:
             if self._is_skipped(label):
                 return False
             live = self._read_easy_apply_fields(page)
-            chosen = [field for field in live if normalize_question(str(field.get("label") or "")) == normalize_question(label)]
+            chosen = questions.named_question(live, label)
             if len(chosen) == 1:
                 field = chosen[0]
                 if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
@@ -5055,12 +5575,37 @@ class ApplyEngine:
         self._workday_start_choice(page)
         return page
 
+    @staticmethod
+    def _next_disabled(page: Page, unknown: bool = False) -> bool:
+        """One visible Next that cannot be clicked. Returns unknown when there is no single Next."""
+        try:
+            buttons = controls(page, NEXT)
+            return not buttons[0].is_enabled() if len(buttons) == 1 else unknown
+        except Exception:
+            return unknown
+
+    def _moved_on(self, page: Page, before: Any) -> bool:
+        """The step changed while paused, and the user is not typing in it."""
+        try:
+            typing = page.evaluate("() => !!document.activeElement?.matches('input:not([type=button]):not([type=submit]),textarea,select')")
+            return (not typing and not self._visible_wall(page) and step_signature(page) != before
+                    and bool(final_control(page) is not None or controls(page, NEXT)))
+        except Exception:
+            return False
+
     def _pause_for_manual(self, page: Page, message: str, *, wizard: bool = False) -> None:
         self._resume_event.clear()
         self._set(status="paused", wall="wizard" if wizard else "manual", message=message)
+        before = step_signature(page) if wizard else None
+        waiting = wizard and self._next_disabled(page)
+        checked = time.time()
         while not self._resume_event.is_set() and not self._stop_event.is_set():
             self._drain_user_actions(page)
             self._idle_capture(page)
+            if wizard and time.time() - checked > 2 and not self._resume_event.is_set():
+                checked = time.time()
+                if self._moved_on(page, before) or (waiting and not self._next_disabled(page, True)):
+                    break
             self._resume_event.wait(0.4)
         self._resume_event.clear()
         if not self._stop_event.is_set():
@@ -5181,8 +5726,10 @@ class ApplyEngine:
             resume_wizard = self._resume_start(page)
             if resume_wizard:
                 self._advance_resume_start(page)
-                if self._stop_event.is_set():
-                    return
+            else:
+                resume_wizard = self._advance_resume_gate(page) or bool(self._resume_sent)
+            if self._stop_event.is_set():
+                return
             self._consult_page(page, "The application page responded. Decide the next Apply step. Do not submit.")
             if self._stop_event.is_set():
                 return
@@ -5200,12 +5747,13 @@ class ApplyEngine:
                 self._set(status="filling", message="Reading the Easy Apply page")
                 self._run_easy_apply(page)
             else:
-                self._set(status="filling", message="Filling profile fields in the visible browser")
-                self._fill_profile(page)
-                self._capture_live(page)
+                # Upload first: many sites fill the form from the resume and would overwrite earlier typing.
                 if not resume_wizard:
                     self._set(status="uploading", message="Uploading tailored resume")
                     self._upload_resume(page, self._resume_path)
+                self._set(status="filling", message="Checking profile fields in the visible browser")
+                self._fill_profile(page)
+                self._capture_live(page)
                 self._set(status="filling", message="Checking application questions")
                 self._complete_application_fields(page)
             self._verify_filled_fields(page)
@@ -5237,8 +5785,18 @@ class ApplyEngine:
             if self._unanswered_required_fields(page):
                 raise RuntimeError("Required application questions are still unanswered.")
             self._set(status="submitting", message="Submitting application in the visible browser")
+            seen = len(questions.ALL_NEEDED.findall(self._page_body(page)))
             self._submit(page)
-            page.wait_for_timeout(1000)
+            self._wait_for_confirmation(page)
+            while not self._application_succeeded(page) and self._note_blank_rejection(page, seen):
+                # Nothing was sent. Ask for the blank questions, then review and approve again.
+                self._wait_for_review(page)
+                if self._stop_event.is_set():
+                    return
+                self._rejected.clear()
+                self._set(status="submitting", message="Submitting application in the visible browser")
+                self._submit(page)
+                self._wait_for_confirmation(page)
             if not self._application_succeeded(page):
                 problem = self._page_problem(page) or self._confirmation(page) or "The application was not confirmed."
                 log_apply_event(job_id, "form_error", problem[:500])
@@ -5248,7 +5806,7 @@ class ApplyEngine:
                         return
                     self._set(status="submitting", message="Submitting application in the visible browser")
                     self._submit(page)
-                    page.wait_for_timeout(1000)
+                    self._wait_for_confirmation(page)
                 if not self._application_succeeded(page):
                     problem = self._page_problem(page) or "The application form still shows an error."
                     raise RuntimeError(problem[:500])

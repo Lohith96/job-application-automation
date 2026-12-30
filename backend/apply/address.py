@@ -5,7 +5,7 @@ from playwright.sync_api import Error as BrowserError
 
 def address_key(label):
     text = re.sub(r"[*:]+|\((?:required|optional)\)", "", label.lower()).strip()
-    text = re.sub(r"[-_/\s]+", " ", text)
+    text = re.sub(r"^(?:home|current|mailing|residential) ", "", re.sub(r"[-_/\s]+", " ", text))
     for key, pattern in (
         ("address2", r"(?:street )?address ?(?:line ?)?2|apt|apartment|suite"),
         ("address", r"(?:street )?address(?: ?(?:line ?)?1)?|street"),
