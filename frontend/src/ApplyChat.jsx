@@ -95,7 +95,7 @@ export default function ApplyChat({ state, provider, onUpdate, answers, setAnswe
             <input aria-label="Correction request" placeholder={asking ? "Type an option, “answer …”, “skip” or “why”" : auth ? "I signed in, continue" : failed ? "Try again" : "Set city to Philadelphia"} value={draft} maxLength={1500} onChange={e => setDraft(e.target.value)} />
             <button className="btn" disabled={pending || !draft.trim()}>Send</button>
           </form>
-          {provider?.endsWith("_api") && <small className="muted">AI requests share your message, field labels and options with {provider}. Keep credentials out of chat.</small>}
+          {provider?.endsWith("_api") && <small className="muted">Your details and answers are removed before anything goes to {provider}. Keep passwords out of chat.</small>}
           {paused && !auth && <button className="btn secondary" disabled={pending} onClick={async () => {
             try { onUpdate({state: await api.applyResume()}); }
             catch (error) { setMessages(prev => [...prev, {text: error.message}]); }

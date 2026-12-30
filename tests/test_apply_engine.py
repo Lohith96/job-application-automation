@@ -1519,11 +1519,8 @@ def test_page_decision_and_field_verify_use_saved_answers():
             page.fill("#first", full_name)
             page.fill("#last", full_name)
             page.fill("#city", "United States")
-            verified = ENGINE._ask_model_to_verify(page)
-            by_label = {item["label"]: item for item in verified.get("fields") or []}
-            assert by_label["First name"]["ok"] is False
-            assert by_label["Last name"]["ok"] is False
-            assert by_label["City"]["ok"] is False
+            bad = {field["label"] for field in ENGINE._locally_invalid_fields(page)}
+            assert {"First name", "Last name", "City"} <= bad
             ENGINE._verify_filled_fields(page)
             assert page.input_value("#first") == first
             assert page.input_value("#last") == last
@@ -1768,11 +1765,7 @@ def test_saved_dropdown_answers_are_selected_and_filled_fields_are_left_alone(mo
 
     def fake_complete(self, prompt):
         asked.append(prompt)
-        if "choose_portal_option" in prompt and "Not a veteran" in prompt:
-            return json.dumps({"option": "No Military Service", "reason": "The given answer matches No Military Service."})
-        if "choose_portal_option" in prompt and "Invent a status" in prompt:
-            return json.dumps({"option": "Combat Veteran", "reason": "invented"})
-        return json.dumps({"option": "", "reason": "No listed option matches the given answer."})
+        return json.dumps({"synonyms": {"No Military Service": ["Not a veteran"], "Invented option": ["Invent a status"]}})
 
     monkeypatch.setattr(AIAdapter, "complete", fake_complete)
     try:
@@ -1793,7 +1786,8 @@ def test_saved_dropdown_answers_are_selected_and_filled_fields_are_left_alone(mo
             assert page.input_value("#race") == "Asian (Not Hispanic or Latino)"
             assert ENGINE._fill_easy_apply_field(page, veteran, "Not a veteran")
             assert page.input_value("#vet") == "No Military Service"
-            assert any("choose_portal_option" in prompt and "Not a veteran" in prompt for prompt in asked)
+            assert any("choose_portal_option" in prompt for prompt in asked)
+            assert not any("Not a veteran" in prompt for prompt in asked)
             live = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
             assert ENGINE._field_holds_intended_value(live["What is your race/ethnicity"], "Asian")
             assert ENGINE._fill_easy_apply_field(page, live["What is your race/ethnicity"], "Asian")
@@ -1869,11 +1863,7 @@ def test_successfactors_state_dropdown_selects_saved_arizona(monkeypatch):
 
     def fake_complete(self, prompt):
         asked.append(prompt)
-        if "choose_portal_option" in prompt and '"answer": "CO"' in prompt:
-            return json.dumps({"option": "Colorado", "reason": "CO is the listed Colorado option."})
-        if "choose_portal_option" in prompt and "Desert State" in prompt:
-            return json.dumps({"option": "Sonora", "reason": "invented"})
-        return json.dumps({"option": "", "reason": "No listed option matches the given answer."})
+        return json.dumps({"synonyms": {"Colorado": ["CO"], "Sonora": ["Desert State"]}})
 
     monkeypatch.setattr(AIAdapter, "complete", fake_complete)
     try:
@@ -1898,7 +1888,8 @@ def test_successfactors_state_dropdown_selects_saved_arizona(monkeypatch):
             fresh = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
             assert ENGINE._fill_easy_apply_field(page, fresh["State/Province"], "CO")
             assert page.input_value("#state") == "Colorado"
-            assert any("choose_portal_option" in prompt and "CO" in prompt for prompt in asked)
+            assert any("choose_portal_option" in prompt for prompt in asked)
+            assert not any('"CO"' in prompt.split("INPUT:")[1] for prompt in asked)
             page.evaluate("() => { const input = document.getElementById('state'); input.value = ''; input.placeholder = 'Select'; }")
             ENGINE._choice_options = {}
             again = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}

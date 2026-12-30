@@ -207,7 +207,7 @@ def test_completed_steps_advance_without_approval(monkeypatch):
     engine.state.status = "opening"
     engine._resume_path = "Example.docx"
     monkeypatch.setattr(engine, "_ai_provider", lambda: "openai_api")
-    monkeypatch.setattr(engine, "_apply_materials", lambda: {})
+    monkeypatch.setattr(engine, "_private_values", lambda: {})
     decisions = []
     def model(self, prompt):
         assert '"Next"' in prompt

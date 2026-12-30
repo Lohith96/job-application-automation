@@ -1603,14 +1603,14 @@ export default function App() {
                   </option>
                 ))}
               </select>
-              {config.ai_provider === "openai_api" && (
+              {config.ai_provider?.endsWith("_api") && (
                 <>
                   <label className="choice">
                     <input type="checkbox" checked={config.visual_recovery !== false}
                       onChange={e => setConfig({ ...config, visual_recovery: e.target.checked })} />
-                    Use vision to identify missing contact fields
+                    Let the AI name unlabelled contact fields
                   </label>
-                  <small className="muted">If the form reader gets stuck, Studio can send a screenshot to OpenAI. Inputs are masked, but other visible page text may contain personal information. API charges apply.</small>
+                  <small className="muted">Studio sends only the text around the field, with your details removed. It never sends a screenshot. API charges apply.</small>
                 </>
               )}
               <label>

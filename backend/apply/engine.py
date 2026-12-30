@@ -15,6 +15,7 @@ from typing import Any, Callable
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
 from ..ai.adapter import AIAdapter, AIError, PasteRequired, configured_model
+from ..ai.privacy import shape as privacy_shape, work_history
 from ..ai.payload import (
     APPLY_ACTION_PROMPT,
     APPLY_CHOICE_PROMPT,
@@ -23,7 +24,6 @@ from ..ai.payload import (
     APPLY_QUESTIONS_PROMPT,
     SAVED_QUESTION_PROMPT,
     APPLY_REPAIR_PROMPT,
-    APPLY_VERIFY_PROMPT,
     clean_jd_text,
     extract_json_object,
 )
@@ -40,6 +40,7 @@ from .address import OWNED_OPTIONS, is_country_label, country_option, address_ke
 from .steps import NEXT, controls, final_control, click_next, named_button, navigation_status, step_signature, application_frames
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
+    apply_field_format,
     choose_option,
     date_format_for_control,
     format_date_value,
@@ -3294,22 +3295,22 @@ class ApplyEngine:
         return exact[0] if len(exact) == 1 else ""
 
     def _ask_model_for_choice(self, field: dict[str, Any], answer: str, options: list[str]) -> str:
+        """The AI lists other wordings of each option. The answer itself is compared here and never sent."""
         provider = self._ai_provider()
-        if provider in {"paste", ""} or not answer or not options:
+        if provider in {"paste", ""} or not answer or not options or len(options) > 80:
             return ""
-        payload = {
-            "task": "choose_portal_option",
-            "question": str(field.get("label") or ""),
-            "answer": answer,
-            "options": options,
-        }
-        prompt = APPLY_CHOICE_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
+        payload = {"task": "choose_portal_option", "question": str(field.get("label") or ""), "options": options}
         try:
-            raw = AIAdapter(provider).complete(prompt)
-            data = extract_json_object(raw)
-        except (PasteRequired, AIError, ValueError, Exception):
+            data = extract_json_object(AIAdapter(provider).complete(APPLY_CHOICE_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)))
+        except Exception:
             return ""
-        return self._listed_option(str((data or {}).get("option") or ""), options)
+        synonyms = data.get("synonyms")
+        if not isinstance(synonyms, dict):
+            return ""
+        wanted = normalize_question(answer)
+        matches = {str(option) for option, words in synonyms.items() if isinstance(words, list)
+                   and wanted in {normalize_question(str(word)) for word in words}}
+        return self._listed_option(matches.pop(), options) if len(matches) == 1 else ""
 
     def _resolve_choice_option(self, page: Page, field: dict[str, Any], answer: str) -> str:
         options = self._read_page_choice_options(page, field)
@@ -3877,12 +3878,9 @@ class ApplyEngine:
                         "format": field.get("format") or "",
                         "placeholder": field.get("placeholder") or "",
                         "pattern": field.get("pattern") or "",
-                        "options": field.get("options") or [],
                     },
-                    "attempted_value": attempted,
-                    "page_shows": self._field_live_value(page, field),
-                    "error": error,
-                    "url": page.url or "",
+                    "value_shape": privacy_shape(attempted),
+                    "error": error.replace(attempted, "[private]") if attempted else error,
                 }
                 prompt = APPLY_REPAIR_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
                 try:
@@ -3890,7 +3888,7 @@ class ApplyEngine:
                     data = extract_json_object(raw)
                 except (PasteRequired, AIError, ValueError, Exception):
                     return False
-                repaired = str((data or {}).get("value") or "").strip()
+                repaired = apply_field_format(attempted, str((data or {}).get("format") or "").strip())
                 options = [str(option).strip() for option in (field.get("options") or []) if str(option).strip()]
                 known = self._known_value_for_label(str(field.get("label") or ""), field)
                 if (
@@ -3918,19 +3916,12 @@ class ApplyEngine:
             if error:
                 self._repair_field_format(page, field, value, error)
 
-    def _resume_text(self) -> str:
-        try:
-            return parse_resume(self._resume_path).full_text[:5000]
-        except Exception:
-            return ""
-
     def _ask_model_for_answers(self, questions: list[dict[str, Any]]) -> dict[str, str]:
         if not questions:
             return {}
         provider = self._ai_provider()
         if provider == "paste":
             return {}
-        profile = load_apply_profile(self._resume_path)
         payload = {
             "task": "answer_application_questions",
             "questions": [
@@ -3945,28 +3936,8 @@ class ApplyEngine:
                 }
                 for item in questions
             ],
-            "profile": {
-                key: profile.get(key)
-                for key in (
-                    "full_name",
-                    "email",
-                    "phone",
-                    "linkedin_url",
-                    "location",
-                    "work_authorization",
-                    "requires_sponsorship",
-                    "salary_expectation",
-                    "willing_to_relocate",
-                    "relocation_preferences",
-                    "years_of_experience",
-                    "notice_period",
-                    "website",
-                )
-            },
-            "resume": self._resume_text(),
+            "resume": work_history(self._resume_path),
             "jd": clean_jd_text(self._jd),
-            "saved_answers": load_answers(),
-            "current_application_answers_override_older_profile_and_saved_answers": self._answers,
         }
         prompt = APPLY_QUESTIONS_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
         try:
@@ -4865,7 +4836,8 @@ class ApplyEngine:
     def _ai_provider(self) -> str:
         return str(load_config().get("ai_provider") or "paste")
 
-    def _apply_materials(self) -> dict[str, Any]:
+    def _private_values(self) -> dict[str, Any]:
+        """Values the privacy guard looks for and removes from page text. It never sends them."""
         profile = load_apply_profile(self._resume_path)
         return {
             "profile": {
@@ -4890,7 +4862,6 @@ class ApplyEngine:
                     "postal",
                 )
             },
-            "resume": self._resume_text(),
             "saved_answers": {**load_answers(), **self._answers},
             "current_application_answers_override_older_profile_and_saved_answers": self._answers,
         }
@@ -4911,7 +4882,7 @@ class ApplyEngine:
             "controls": snapshot["controls"],
             "fields": snapshot["fields"],
             "field_details": snapshot.get("field_details") or [],
-            **self._apply_materials(),
+            **self._private_values(),
             "jd": clean_jd_text(self._jd),
         }
         prompt = APPLY_PAGE_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
@@ -4931,29 +4902,6 @@ class ApplyEngine:
             return data
         return {}
 
-    def _ask_model_to_verify(self, page: Page) -> dict[str, Any]:
-        provider = self._ai_provider()
-        if provider == "paste":
-            return {}
-        snapshot = self._page_snapshot(page)
-        payload = {
-            "task": "verify_apply_fields",
-            "url": snapshot["url"],
-            "page": snapshot["text"],
-            "fields": snapshot.get("field_details") or [],
-            **self._apply_materials(),
-        }
-        prompt = APPLY_VERIFY_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
-        try:
-            raw = AIAdapter(provider).complete(prompt)
-            data = extract_json_object(raw)
-        except (PasteRequired, AIError, ValueError, Exception):
-            return {}
-        if isinstance(data, dict):
-            self._safe_log("ai_verify", json.dumps(data)[:500])
-            return data
-        return {}
-
     def _known_value_for_label(self, label: str, field: dict[str, Any] | None = None) -> str:
         profile = load_apply_profile(self._resume_path)
         item = field or {"label": label}
@@ -4968,17 +4916,6 @@ class ApplyEngine:
         for key, value in self._answers.items():
             if normalize_question(key) == normalize_question(label) and str(value).strip():
                 return str(value).strip()
-        return ""
-
-    def _safe_verified_value(self, field: dict[str, Any], proposed: str) -> str:
-        known = self._known_value_for_label(str(field.get("label") or ""), field)
-        proposed = str(proposed or "").strip()
-        if self._unsupported_model_answer(field, proposed) and not known:
-            return ""
-        if known and (not proposed or proposed.lower() == known.lower() or option_matches(proposed, known) or option_matches(known, proposed)):
-            return known
-        if known:
-            return known
         return ""
 
     def _clear_field(self, page: Page, field: dict[str, Any]) -> None:
@@ -5025,33 +4962,9 @@ class ApplyEngine:
     def _verify_filled_fields(self, page: Page) -> None:
         if self._stop_event.is_set():
             return
-        self._set(status="filling", message="Asking the AI to verify each filled field")
-        decision = self._ask_model_to_verify(page)
-        live = {
-            normalize_question(str(field.get("label") or "")): field
-            for field in self._read_easy_apply_fields(page)
-        }
+        # Checked on this computer, so the AI never sees the values.
+        self._set(status="filling", message="Checking each filled field")
         mismatches: list[dict[str, Any]] = []
-        for item in decision.get("fields") or []:
-            if not isinstance(item, dict) or item.get("ok", True):
-                continue
-            label = str(item.get("label") or "").strip()
-            field = live.get(normalize_question(label))
-            if self._is_skipped(label):
-                continue
-            if not field:
-                continue
-            if (field.get("history") or field.get("repeated")) and str(field.get("value") or "").strip() and prefill.contact_key(label):
-                continue
-            expected = self._safe_verified_value(field, str(item.get("expected") or ""))
-            if field.get("managed_choice") and choice_matches(field, expected):
-                continue
-            if expected and self._fill_easy_apply_field(page, field, expected):
-                continue
-            if str(field.get("value") or "").strip() and not self._locally_invalid_field(field):
-                self._safe_log("verify_doubt_ignored", label)
-                continue
-            mismatches.append(field)
         local_bad = self._locally_invalid_fields(page)
         for field in local_bad:
             label = str(field.get("label") or "")
@@ -5085,14 +4998,6 @@ class ApplyEngine:
             self._pause_for_questions(page, labels, mismatches)
             if not self._stop_event.is_set():
                 self._fill_saved_answers(page, mismatches)
-                follow = self._ask_model_to_verify(page)
-                still_bad = [
-                    item
-                    for item in (follow.get("fields") or [])
-                    if isinstance(item, dict) and not item.get("ok", True)
-                ]
-                if still_bad:
-                    self._safe_log("verify_retry", json.dumps(still_bad)[:500])
 
     def _locally_invalid_field(self, field: dict[str, Any]) -> bool:
         profile = load_apply_profile(self._resume_path)
@@ -5276,6 +5181,7 @@ class ApplyEngine:
                     "options": field.get("options") or [],
                     "required": bool(field.get("required")),
                     "placeholder": field.get("placeholder") or "",
+                    "app_has_answer": bool(self._known_value_for_label(label, field)),
                 }
             )
         if controls_for_next := controls(page, NEXT):
@@ -5301,6 +5207,8 @@ class ApplyEngine:
             "page": snapshot["text"],
             "controls": snapshot["controls"],
             "fields": snapshot["fields"],
+            "field_details": snapshot["field_details"],
+            **self._private_values(),
         }
         prompt = APPLY_ACTION_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
         try:
@@ -5363,27 +5271,15 @@ class ApplyEngine:
         provider = self._ai_provider()
         if provider == "paste":
             return {}
-        profile = load_apply_profile(self._resume_path)
+        snapshot = self._page_snapshot(page)
         payload = {
             "task": "decide_apply_error",
             "problem": problem[:1500],
-            "page": self._page_body(page)[:4000],
-            "url": page.url or "",
-            "profile": {
-                key: profile.get(key)
-                for key in (
-                    "full_name",
-                    "email",
-                    "phone",
-                    "linkedin_url",
-                    "location",
-                    "work_authorization",
-                    "requires_sponsorship",
-                )
-            },
-            "resume": self._resume_text(),
-            "saved_answers": load_answers(),
-            "current_application_answers_override_older_profile_and_saved_answers": self._answers,
+            "page": snapshot["text"],
+            "url": snapshot["url"],
+            "controls": snapshot["controls"],
+            "field_details": snapshot["field_details"],
+            **self._private_values(),
         }
         prompt = APPLY_ERROR_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
         try:

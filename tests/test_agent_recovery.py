@@ -29,9 +29,9 @@ def test_visual_recovery_then_reuse_without_image(agent, monkeypatch):
     engine, page = agent
     calls = []
 
-    def inspect(self, prompt, image):
-        assert image.startswith(b"\xff\xd8")
-        calls.append(prompt)
+    def inspect(self, payload):
+        assert "Municipality" in [item["text"] for item in payload["visible_text"]]
+        calls.append(payload)
         return {"fields":[{"index":0, "label":"City", "value":"Invented"}]}
 
     monkeypatch.setattr(AIAdapter, "inspect_form", inspect)
@@ -56,14 +56,14 @@ def test_visual_recovery_then_reuse_without_image(agent, monkeypatch):
 
 def test_recovery_stops_for_login_and_rejects_changed_fields(agent, monkeypatch):
     engine, page = agent
-    def inspect(self, prompt, image):
+    def inspect(self, payload):
         page.locator("input").evaluate("e=>e.type='password'")
         return {"fields":[{"index":0, "label":"City"}]}
     monkeypatch.setattr(AIAdapter, "inspect_form", inspect)
     page.set_content('<form><input required name="f"></form>')
     assert not engine.recovery.recover(page, engine, {"city":"Boston"})
     assert page.locator("input").input_value() == ""
-    monkeypatch.setattr(AIAdapter, "inspect_form", lambda *a: pytest.fail("image on login"))
+    monkeypatch.setattr(AIAdapter, "inspect_form", lambda *a: pytest.fail("request on login"))
     assert not engine.recovery.recover(page, engine, {"city":"Boston"})
 
 
@@ -82,14 +82,17 @@ def test_delayed_wizard_continues_until_approval(agent, monkeypatch):
     assert page.title() != "submitted" and not engine._review_approved
 
 
-def test_vision_payload_uses_existing_api(monkeypatch):
+def test_unlabelled_field_request_is_text_only(monkeypatch):
     from backend.ai import adapter
     def post(self, url, headers, json):
-        assert json["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        assert all(isinstance(message["content"], str) for message in json["messages"])
+        assert "image" not in str(json) and "Municipality" in str(json)
         return adapter.httpx.Response(200, json={"choices":[{"message":{"content":'{"fields":[]}'}}]})
     monkeypatch.setenv("OPENAI_API_KEY","test")
     monkeypatch.setattr(adapter.httpx.Client, "post", post)
-    assert AIAdapter("openai_api").inspect_form("classify", b"fixture") == {"fields":[]}
+    box = {"x":1, "y":1, "width":1, "height":1}
+    payload = {"labels":["City"], "fields":[{"index":0, "box":box, "hint":""}], "visible_text":[{"text":"Municipality", "box":box}]}
+    assert AIAdapter("openai_api").inspect_form(payload) == {"fields":[]}
 
 
 def test_agent_recovers_unknown_field_and_proceeds_to_review(agent, monkeypatch):
@@ -99,7 +102,6 @@ def test_agent_recovers_unknown_field_and_proceeds_to_review(agent, monkeypatch)
         <script>document.querySelector("input").oninput=()=>document.querySelector("button").disabled=false</script>""")
     monkeypatch.setattr(AIAdapter, "inspect_form", lambda *args: {"fields":[{"index":0,"label":"City"}]})
     monkeypatch.setattr(engine, "_ask_model_for_answers", lambda *args: {})
-    monkeypatch.setattr(engine, "_ask_model_to_verify", lambda *args: {})
     monkeypatch.setattr(engine, "_pause_for_manual", lambda *a, **kw: pytest.fail("manual pause"))
     monkeypatch.setattr(engine, "_review_once", lambda p: engine._stop_event.set())
     def no_questions(**kw):

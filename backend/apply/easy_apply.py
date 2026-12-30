@@ -281,6 +281,22 @@ def parse_date_value(value: str) -> datetime | None:
     return None
 
 
+def apply_field_format(value: str, fmt: str) -> str:
+    """Rewrite a value in the format a field accepts. Its digits and meaning stay the same."""
+    digits = re.sub(r"\D", "", value or "")
+    if re.fullmatch(r"[YMD]+(?:[/-][YMD]+){1,2}", fmt):
+        return format_date_value(value, fmt)
+    if fmt == "digits":
+        return digits
+    wanted = fmt.count("#")
+    if len(digits) == 11 and wanted == 10 and digits.startswith("1"):
+        digits = digits[1:]
+    if not wanted or len(digits) != wanted or re.search(r"[A-Za-z\d]", fmt):
+        return ""
+    rest = iter(digits)
+    return "".join(next(rest) if char == "#" else char for char in fmt)
+
+
 def format_date_value(value: str, fmt: str) -> str:
     parsed = parse_date_value(value)
     if parsed is None:
