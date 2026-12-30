@@ -21,7 +21,9 @@ export default function ApplyChat({ state, provider, onUpdate, answers, setAnswe
     if (asking) setAnswers({});
     setPreview(null);
   }, [phase]);
-  const commands = auth ? ["Recheck sign-in"] : (state.wall === "wizard" || state.status === "review")
+  const failed = state.status === "error";
+  const commands = failed ? ["Try again"] : auth ? ["Recheck sign-in"] : state.wall === "wizard"
+    ? ["Show fields", "What is missing?", "Upload my resume", "Next"] : state.status === "review"
     ? ["Show fields", "What is missing?", "Next"] : ["Show fields", "What is missing?"];
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
@@ -62,7 +64,7 @@ export default function ApplyChat({ state, provider, onUpdate, answers, setAnswe
         <button className="btn secondary" onClick={() => setOpen(false)}>Minimize</button>
       </div>
       <small className="muted">Job {state.job_id} · {state.status} · {provider?.endsWith("_api") ? "AI + local commands" : "Local commands"}</small>
-      {(auth || paused || state.status === "review") && <small role="status">{state.message}</small>}
+      {(auth || paused || failed || state.status === "review") && <small role="status">{state.message}</small>}
       {asking && <AnswerSteps questionRef={questionRef} explain={text => setMessages(prev => [...prev, {text}])} key={state.question_id} state={state} answers={answers} setAnswers={setAnswers} busy={pending}
         onDone={(next, count) => {
           setMessages(prev => [...prev, {text: "Received " + count + " response" + (count === 1 ? "" : "s") + ". I’ll check for follow-up questions."}]);
@@ -90,7 +92,7 @@ export default function ApplyChat({ state, provider, onUpdate, answers, setAnswe
             {commands.map(text => <button key={text} className="btn secondary" disabled={pending} onClick={() => send(text)}>{text}</button>)}
           </div>}
           <form className="row" onSubmit={e => {e.preventDefault(); send(draft.trim());}}>
-            <input aria-label="Correction request" placeholder={asking ? "Type an option, “answer …”, “skip” or “why”" : auth ? "I signed in, continue" : "Set city to Philadelphia"} value={draft} maxLength={1500} onChange={e => setDraft(e.target.value)} />
+            <input aria-label="Correction request" placeholder={asking ? "Type an option, “answer …”, “skip” or “why”" : auth ? "I signed in, continue" : failed ? "Try again" : "Set city to Philadelphia"} value={draft} maxLength={1500} onChange={e => setDraft(e.target.value)} />
             <button className="btn" disabled={pending || !draft.trim()}>Send</button>
           </form>
           {provider?.endsWith("_api") && <small className="muted">AI requests share your message, field labels and options with {provider}. Keep credentials out of chat.</small>}

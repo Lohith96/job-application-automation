@@ -136,7 +136,9 @@ After **Approve Resume**, **Apply with AI** uses the same visible LinkedIn windo
 - If that shared session is actually signed out, sign-in, sign-up, 2FA, and CAPTCHA still pause the workflow. Complete them in the visible LinkedIn window, then click **Resume after sign-in**.
 - For LinkedIn Easy Apply, the engine reads each step, including Contact info, fills known profile fields, uploads the tailored resume, and clicks Next or Review when the step is complete.
 - Saved answers in `data/apply_answers.json` are reused when they match. A new question that is not already answered from the profile or those saved answers pauses and asks you. The app does not invent an answer.
-- After you answer, the reply is remembered for later applications. A required choice is treated as unanswered until the page actually accepts it.
+- Some sites, such as Ladders, open on a resume drop zone with no form. Apply uploads the approved resume, waits for the next step and continues. If the site says uploading accepts its terms, the activity log shows that text. An agreement that is not already ticked pauses Apply so you can decide.
+- Apply uploads the resume before filling anything. If the site fills the form from it, Apply waits for that to finish, then compares each contact field with your profile. Correct values stay as they are, even when formatted differently. Wrong ones are corrected and listed in the activity log. Filled work history, education and reference fields are not treated as your contact details.
+- After you answer, the reply is remembered for later applications. Untick **Remember these answers for future applications** to keep them out. Studio also reuses an answer when an employer words the same question differently. It asks again when a detail differs, such as the skill, country, number of years or a negative, and when your saved answers disagree. A required choice is treated as unanswered until the page actually accepts it.
 - If a screening question is not already answered by the profile or a saved reply, the app pauses and asks you. Saved answers are reused on later applications.
 - Every application then pauses on a review of the filled fields, answers, resume file, and a screenshot. You can edit a value, then click **Approve and submit**. The application is submitted only after that approval.
 - After submit, the browser stays open on the confirmation page until you click **Close apply browser**.
@@ -147,10 +149,12 @@ After **Approve Resume**, **Apply with AI** uses the same visible LinkedIn windo
 During **Apply with AI**, open **Ask application assistant** in the bottom right. Sending a request pauses active automation at the next browser checkpoint. You can also use the assistant while answering questions or reviewing the application.
 
 - The app advances through completed steps automatically. When it stops for a blocker, **Next application step** retries one visible Next button. You can also type “Can you click on Next?” in chat. A separate approval is required on the final screen.
+- If a site names its button differently, say so: “click Save & Go to Next Section”. When no Next button is recognised, Apply asks the AI to choose from the visible buttons, and the assistant lists the ones it can use. Submit, agreement, payment, upload and Back buttons are never clicked this way.
+- Type **Upload my resume** to attach the approved resume to the current page. If Apply can't find a form, it pauses instead of ending; open the form in the browser and type **continue**. After an error, **Try again** reopens the application and keeps your answers.
 - **Show fields** lists editable controls. **What is missing?** checks for empty required fields.
 - Try **Set first name to Casey** or **Select No for sponsorship**. Use the exact field label if several fields match.
 - The assistant applies explicit edits directly and reads the form again to verify them. Choose **Resume automation** when ready. Final submission still requires **Approve and submit**.
-- When Studio asks for a missing answer, choose **Skip this field** to leave an optional question unanswered. Choose **Skipped · Undo** before continuing to enter an answer instead. Skips apply to matching question labels in this application only. Skipping does not erase existing values or saved answers. If the employer requires an answer, Studio asks for it.
+- Studio asks every question it cannot answer from your saved information, including optional ones. Choose **Skip** to leave an optional question unanswered, or **Undo skip** before continuing to answer it instead. Agreements, relocation and travel are never answered by the AI. If the site refuses a step because a question was blank, Studio asks it again as required. Studio clicks Next itself and retries a slow step. It stops for a question it cannot answer, a sign-in or CAPTCHA, a page it cannot get past after retrying, and the final review. Skips apply to matching question labels in this application only. Skipping does not erase existing values or saved answers. If the employer requires an answer, Studio asks for it.
 
 Direct commands work offline. For free-form requests, configure an API provider in Settings. The assistant sends your message, status, missing field labels, available labels and options to that provider. Keep credentials and sensitive identifiers out of chat. Handle sign-in, verification and agreements in the visible browser.
 
@@ -190,7 +194,7 @@ If the company posting is a Workday page (`myworkdayjobs`, `myworkdaysite`, `wdN
 | --- | --- |
 | Apply pauses for sign-in, 2FA, or CAPTCHA | Finish that step in the visible browser, then click **Resume after sign-in**. |
 | Workday stays on the same step | Read the pause message, fix the field in the browser, then click **Resume**. |
-| A screening question pauses Apply | Answer the question or choose **Skip this field** if optional. Studio remembers saved answers for later applications. |
+| A screening question pauses Apply | Answer the question or choose **Skip** if optional. Studio remembers saved answers for later applications. |
 | Paste mode does not tailor or decide Apply steps | Copy the prompt, run it in a chat UI, and paste the JSON back. Or switch to an API, CLI, or web provider in Settings. |
 | PDF conversion or the 1-page check fails | Install LibreOffice, or on a Mac allow Word when prompted. Tests mock conversion and do not open Word. |
 | The UI looks unstyled after a code change | From `frontend/`, run `npm ci && npm run build`, then restart the app. |
