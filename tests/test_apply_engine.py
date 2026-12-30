@@ -698,7 +698,12 @@ def test_apply_engine_login_wall_fill_upload_confirm(fixture_resume, tmp_path):
     assert "Application submitted" in (final.get("confirmation") or "")
     assert Path(final["screenshot"]).exists()
     saved_answers = load_answers()
-    assert saved_answers
+    # Only user-provided answers are reusable. A generated fit paragraph
+    # belongs to this employer and must never become a saved answer.
+    if asked:
+        assert "I have led AWS and Kubernetes platforms and can support this cloud role." in saved_answers.values()
+    else:
+        assert saved_answers == {}
     assert "full name" not in saved_answers
     assert Path(DATA_DIR / "screenshots" / "apply-1_review.png").exists()
 

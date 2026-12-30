@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import AnswerSteps from "./AnswerSteps.jsx";
 import { api } from "./api.js";
 
-export default function ApplyChat({ state, provider, onUpdate }) {
+export default function ApplyChat({ state, provider, onUpdate, answers, setAnswers }) {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState("");
@@ -9,9 +10,17 @@ export default function ApplyChat({ state, provider, onUpdate }) {
   const [remember, setRemember] = useState(false);
   const [pending, setPending] = useState(false);
   const log = useRef(null);
+  const questionRef = useRef(null);
   const paused = state.status === "paused";
   const auth = paused && !["manual", "chat", "wizard"].includes(state.wall);
   const active = !["idle", "stopped", "applied"].includes(state.status);
+  const asking = state.status === "questions" && state.questions?.length > 0;
+  const phase = asking ? state.question_id : auth ? "auth" : paused ? "paused" : state.status;
+  useEffect(() => {
+    if (asking || paused || state.status === "review") setOpen(true);
+    if (asking) setAnswers({});
+    setPreview(null);
+  }, [phase]);
   const commands = auth ? ["Recheck sign-in"] : (state.wall === "wizard" || state.status === "review")
     ? ["Show fields", "What is missing?", "Next"] : ["Show fields", "What is missing?"];
   useEffect(() => {
@@ -20,6 +29,10 @@ export default function ApplyChat({ state, provider, onUpdate }) {
 
   async function send(message, token = "") {
     if (pending || !active || (!message && !token)) return;
+    if (!token && asking && questionRef.current?.(message)) {
+      setDraft("");
+      return;
+    }
     setPending(true);
     setPreview(null);
     setDraft("");
@@ -39,7 +52,7 @@ export default function ApplyChat({ state, provider, onUpdate }) {
 
   if (!open) return (
     <button className="btn chat-launch" onClick={() => setOpen(true)}>
-      {paused ? "Automation paused · Open chat" : "Ask application assistant"}
+      {asking ? "Answer questions · " + state.questions.length : paused ? "Automation paused · Open chat" : "Ask application assistant"}
     </button>
   );
   return (
@@ -49,8 +62,14 @@ export default function ApplyChat({ state, provider, onUpdate }) {
         <button className="btn secondary" onClick={() => setOpen(false)}>Minimize</button>
       </div>
       <small className="muted">Job {state.job_id} · {state.status} · {provider?.endsWith("_api") ? "AI + local commands" : "Local commands"}</small>
+      {(auth || paused || state.status === "review") && <small role="status">{state.message}</small>}
+      {asking && <AnswerSteps questionRef={questionRef} explain={text => setMessages(prev => [...prev, {text}])} key={state.question_id} state={state} answers={answers} setAnswers={setAnswers} busy={pending}
+        onDone={(next, count) => {
+          setMessages(prev => [...prev, {text: "Received " + count + " response" + (count === 1 ? "" : "s") + ". I’ll check for follow-up questions."}]);
+          onUpdate({state: next});
+        }}/>}
       <div className="chat-log" role="log" ref={log}>
-        <p>{auth ? "Finished signing in? Type “continue” to recheck the browser. Keep passwords and codes out of chat." : "Ask me to check the form, correct a field or click Next. On Workday, type “Fix my information” or “Fix work experience” to recheck saved details. Only you can approve submission."}</p>
+        {!asking && <p>{auth ? "Finished signing in? Type “continue” to recheck the browser. Keep passwords and codes out of chat." : "Ask me to check the form, correct a field or click Next. On Workday, type “Fix my information” or “Fix work experience” to recheck saved details. Only you can approve submission."}</p>}
         {messages.map((item, i) => <p key={i} className={item.user ? "chat-you" : ""}>{item.text}</p>)}
         {pending && <p>Waiting for the application browser…</p>}
       </div>
@@ -67,11 +86,11 @@ export default function ApplyChat({ state, provider, onUpdate }) {
       )}
       {!active ? <small>{state.message}</small> : (!preview || auth) && (
         <>
-          <div className="row">
+          {!asking && <div className="row">
             {commands.map(text => <button key={text} className="btn secondary" disabled={pending} onClick={() => send(text)}>{text}</button>)}
-          </div>
+          </div>}
           <form className="row" onSubmit={e => {e.preventDefault(); send(draft.trim());}}>
-            <input aria-label="Correction request" placeholder={auth ? "I signed in, continue" : "Set city to Philadelphia"} value={draft} maxLength={1500} onChange={e => setDraft(e.target.value)} />
+            <input aria-label="Correction request" placeholder={asking ? "Type an option, “answer …”, “skip” or “why”" : auth ? "I signed in, continue" : "Set city to Philadelphia"} value={draft} maxLength={1500} onChange={e => setDraft(e.target.value)} />
             <button className="btn" disabled={pending || !draft.trim()}>Send</button>
           </form>
           {provider?.endsWith("_api") && <small className="muted">AI requests share your message, field labels and options with {provider}. Keep credentials out of chat.</small>}

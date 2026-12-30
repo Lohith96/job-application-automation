@@ -31,7 +31,7 @@ from ..linkedin_signed import SESSION, is_linkedin_url
 from ..paths import DATA_DIR, headed_context_options
 from ..resume_docx import parse_resume
 from ..settings_store import load_config, load_profile
-from .answers import load_answers, normalize_question, remember_answers, remembered_answer
+from .answers import question_caution, load_answers, normalize_question, remember_answers, remembered_answer
 from . import employment, workday
 from .chat import ApplicationChat
 from .recovery import PortalRecovery
@@ -132,6 +132,7 @@ class ApplyState:
     live_screenshot: str = ""
     live_stamp: int = 0
     decision: str = ""
+    question_id: str = ""
     questions: list[str] = field(default_factory=list)
     question_fields: list[dict[str, Any]] = field(default_factory=list)
     review: dict[str, Any] = field(default_factory=dict)
@@ -150,6 +151,7 @@ class ApplyState:
             "live_stamp": self.live_stamp,
             "decision": self.decision,
             "questions": self.questions,
+            "question_id": self.question_id,
             "question_fields": self.question_fields,
             "review": self.review,
             "events": self.events,
@@ -320,7 +322,7 @@ class ApplyEngine:
     def _is_skipped(self, label: str) -> bool:
         return normalize_question(label or "") in self._skipped
 
-    def submit_answers(self, answers: dict[str, str], skipped: list[str] | None = None) -> dict[str, Any]:
+    def submit_answers(self, answers: dict[str, str], skipped: list[str] | None = None, *, question_id=None, remember=True) -> dict[str, Any]:
         if self.state.status != "questions" or self.chat.lock.locked():
             raise RuntimeError("Wait for pending corrections and application questions.")
         cleaned = {
@@ -329,6 +331,13 @@ class ApplyEngine:
             if str(answer).strip() and not self._placeholder_answer(str(answer))
         }
         skip = set(skipped or [])
+        if question_id is not None:
+            if not question_id or question_id != self.state.question_id or set(cleaned) | skip != set(self.state.questions):
+                raise RuntimeError("These questions changed. Review the current step.")
+            for item in self.state.question_fields:
+                value = cleaned.get(item["question"])
+                if value and item.get("options") and value not in item["options"]:
+                    raise RuntimeError("Choose one of the listed options for " + item["question"])
         if not skip.issubset(self.state.questions) or skip.intersection(cleaned):
             raise RuntimeError("The questions changed. Check the current fields.")
         blocked = [f["question"] for f in self.state.question_fields
@@ -339,16 +348,19 @@ class ApplyEngine:
             raise RuntimeError("Answer or skip each question")
         self._skipped.update(map(normalize_question, skip))
         self._skipped.difference_update(map(normalize_question, cleaned))
-        if cleaned:
-            remember_answers({k: v for k, v in cleaned.items() if self.chat.temporary.get(k) != v})
+        if cleaned and remember:
+            remember_answers(cleaned if question_id else {k: v for k, v in cleaned.items() if self.chat.temporary.get(k) != v})
+        if not remember:
+            self.chat.temporary.update(cleaned)
         self._answers.update(cleaned)
-        self._resume_event.set()
         self._set(
             status="resuming",
-            message="Saved your answers and continuing the application",
+            message="Applying your answers and checking for follow-up questions",
+            question_id="",
             questions=[],
             question_fields=[],
         )
+        self._resume_event.set()
         return self.snapshot()
 
     def approve_review(self, fields: dict[str, str] | None = None) -> dict[str, Any]:
@@ -3521,6 +3533,11 @@ class ApplyEngine:
                 return answer
         return ""
 
+    def _question_caution(self, label):
+        if not label or any(normalize_question(k) == normalize_question(label) and v for k, v in self._answers.items()):
+            return ""
+        return question_caution(label, load_answers())
+
     def _fill_pending_with_model(self, page: Page, pending_fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
         askable = []
         held: list[dict[str, Any]] = []
@@ -3530,7 +3547,7 @@ class ApplyEngine:
                 held.append(field)
                 continue
             saved = str(self._answers.get(label) or "").strip() or remembered_answer(label)
-            if address_key(label):
+            if address_key(label) or self._question_caution(label):
                 held.append(field)
                 continue
             if (self._demographic_field(field) or self._willingness_field(field) or self._citizenship_choice_field(field)) and not saved:
@@ -3550,7 +3567,7 @@ class ApplyEngine:
             if answer and self._fill_easy_apply_field(page, field, answer):
                 label = str(field.get("label") or "")
                 self._answers[label] = answer
-                remember_answers({label: answer})
+                self.chat.temporary[label] = answer
                 continue
             still_pending.append(field)
         return still_pending
@@ -3583,6 +3600,7 @@ class ApplyEngine:
             details.append(
                 {
                     "question": question,
+                    "reason": self._question_caution(question),
                     "required": required,
                     "kind": inspected.get("kind") or "text",
                     "options": inspected.get("options") or [],
@@ -3597,7 +3615,8 @@ class ApplyEngine:
         self._resume_event.clear()
         self._set(
             status="questions",
-            message="Answer or skip each question. Only answers are remembered for later applications.",
+            question_id=secrets.token_urlsafe(16),
+            message="I need your input. Answer in the assistant to continue.",
             questions=pending,
             question_fields=details,
             wall=None,
@@ -3694,6 +3713,8 @@ class ApplyEngine:
             )
             if part
         )
+        if self._question_caution(label):
+            return ""
         if label.casefold() in {"phone device type", "phone extension", "phone number extension"}:
             return str(self._answers.get(label) or remembered_answer(label) or "")
         key = address_key(label)
@@ -4382,6 +4403,8 @@ class ApplyEngine:
     def _known_value_for_label(self, label: str, field: dict[str, Any] | None = None) -> str:
         profile = load_apply_profile(self._resume_path)
         item = field or {"label": label}
+        if self._question_caution(label):
+            return ""
         known = self._known_easy_apply_answer(item, profile)
         if known:
             return known
