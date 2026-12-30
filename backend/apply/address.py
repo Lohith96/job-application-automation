@@ -1,0 +1,338 @@
+"""Address labels and Chromium accessibility fallback for component-based forms."""
+import re
+from playwright.sync_api import Error as BrowserError
+
+
+def address_key(label):
+    text = re.sub(r"[*:]+|\((?:required|optional)\)", "", label.lower()).strip()
+    text = re.sub(r"[-_/\s]+", " ", text)
+    for key, pattern in (
+        ("address2", r"(?:street )?address ?(?:line ?)?2|apt|apartment|suite"),
+        ("address", r"(?:street )?address(?: ?(?:line ?)?1)?|street"),
+        ("city", r"city(?: town)?|town"),
+        ("postal", r"(?:zip )?postal(?: code)?|zip(?: code)?|postcode"),
+        ("state", r"state(?: province)?|province"),
+        ("country", r"country(?: region)?"),
+    ):
+        if re.fullmatch(pattern, text):
+            return key
+    return ""
+
+
+def address_fields(page, *, include_choices=False):
+    """Use the accessibility tree to reach inputs missing from querySelectorAll."""
+    try:
+        client = page.context.new_cdp_session(page)
+        try:
+            nodes = client.send("Accessibility.getFullAXTree")["nodes"]
+        finally:
+            client.detach()
+    except (BrowserError, AttributeError):
+        return []
+    result = []
+    for node in nodes:
+        role = node.get("role", {}).get("value")
+        if node.get("ignored") or role not in {"textbox", "spinbutton", "combobox", "ComboBoxGrouping", "ComboBoxMenuButton"}:
+            continue
+        props = {p["name"]: p["value"].get("value") for p in node.get("properties", [])}
+        raw = node.get("name", {}).get("value", "").strip()
+        label = raw.strip(" *:")
+        key = address_key(label)
+        region = key in {"country", "state"}
+        choice = role not in {"textbox", "spinbutton"} or props.get("hasPopup") == "listbox"
+        if props.get("autocomplete") in {"list", "both"}:
+            choice = True
+        generic = include_choices and choice and not region and bool(label)
+        if not (key or generic) or not node.get("backendDOMNodeId") or props.get("hidden"):
+            continue
+        if not region and not generic and (choice or props.get("disabled") or props.get("readonly")):
+            continue
+        required = bool(props.get("required") or "*" in raw or "(required)" in raw.lower())
+        value = str(node.get("value", {}).get("value") or "").strip()
+        if choice and value.lower() in {"not selected", "select", "select...", "please select"}:
+            value = ""
+        result.append(dict(kind="select" if choice else "text", label=label, name="", required=required,
+                           optional=not required, value=value, expanded=bool(props.get("expanded")),
+                           disabled=bool(props.get("disabled")), managed_choice=choice,
+                           address_node=node["backendDOMNodeId"]))
+    return result
+
+
+def fill_address(page, field, value):
+    """Only write to a unique, still-visible input with the same accessible name."""
+    matches = [f for f in address_fields(page) if f["label"] == field["label"]]
+    if len(matches) != 1 or matches[0]["address_node"] != field["address_node"]:
+        return False
+    client = page.context.new_cdp_session(page)
+    try:
+        obj = client.send("DOM.resolveNode", {"backendNodeId": field["address_node"]})
+        result = client.send("Runtime.callFunctionOn", {
+            "objectId": obj["object"]["objectId"],
+            "arguments": [{"value": value}],
+            "functionDeclaration": """function(value) {
+                if (!this.isConnected || !this.matches('input,textarea') || this.disabled ||
+                    this.readOnly || !this.getClientRects().length ||
+                    !['text','textarea','number','tel'].includes(this.type)) return false;
+                if (this.value === value) return true;
+                this.focus();
+                const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value').set;
+                setter.call(this, value);
+                this.dispatchEvent(new Event('input', {bubbles:true, composed:true}));
+                this.dispatchEvent(new Event('change', {bubbles:true, composed:true}));
+                this.blur();
+                return this.value === value;
+            }""", "returnByValue": True,
+        })
+        return result.get("result", {}).get("value") is True
+    except BrowserError:
+        return False
+    finally:
+        client.detach()
+
+
+def _node_call(client, node, script, value=""):
+    obj = client.send("DOM.resolveNode", {"backendNodeId": node})
+    result = client.send("Runtime.callFunctionOn", {
+        "objectId": obj["object"]["objectId"], "functionDeclaration": script,
+        "arguments": [{"value": value}], "returnByValue": True,
+    })
+    return result.get("result", {}).get("value")
+
+
+def _region(page, key):
+    fields = [f for f in address_fields(page) if address_key(f["label"]) == key]
+    return fields[0] if len(fields) == 1 else None
+
+
+def choice_matches(field, value):
+    current = str(field.get("value") or "").strip()
+    wanted = str(value or "").strip()
+    if not wanted or field.get("expanded") or field.get("disabled") or not current:
+        return False
+    if current.casefold() == wanted.casefold():
+        return True
+    from .easy_apply import option_matches
+    return option_matches(current, wanted)
+
+
+def _click_option(client, page, node_id, value):
+    # SAP dropdowns can require a pointer-down before input blur. Use the
+    # center of the verified option only when it is actually hit-testable.
+    point = _node_call(client, node_id, r"""function(value) {
+        if (!this.isConnected || this.disabled || !this.getClientRects().length ||
+            this.closest('[aria-disabled=true]')) return null;
+        const text = (this.innerText || this.textContent || this.ariaLabel || '').trim();
+        if (text.replace(/\s+/g, ' ').toLowerCase() !== value.toLowerCase()) return null;
+        this.scrollIntoView({block:'nearest',behavior:'instant'});
+        const r = this.getBoundingClientRect();
+        const x = r.x + r.width/2, y = r.y + r.height/2;
+        let node = this;
+        while (node) {
+            const root = node.getRootNode();
+            if (!node.contains(root.elementFromPoint(x,y))) return null;
+            node = root.host;
+        }
+        return [x,y];
+    }""", value)
+    if not point:
+        return False
+    page.mouse.click(*point)
+    return True
+
+
+def in_application_form(page, field):
+    """Limit extra accessibility-only controls to form content."""
+    client = page.context.new_cdp_session(page)
+    try:
+        return bool(_node_call(client, field["address_node"], """function(){
+            let form = false;
+            for(let el=this; el; el=el.parentElement || el.getRootNode().host) {
+                if(el.matches('header,nav,footer,[role=search],[role=banner]')) return false;
+                if(el.matches('form,[role=form]')) form=true;
+            }
+            return form;
+        }"""))
+    except BrowserError:
+        return False
+    finally:
+        client.detach()
+
+
+def _unique_choice(page, label):
+    matches = [f for f in address_fields(page, include_choices=True)
+               if f["label"] == label and f["managed_choice"]]
+    return matches[0] if len(matches) == 1 else None
+
+
+def choice_options(page, field):
+    """Open a choice control, read the portal options, then close it."""
+    label = str((field or {}).get("label") or "")
+    current = field if field.get("address_node") else _unique_choice(page, label)
+    if not current or not current.get("address_node"):
+        return []
+    client = page.context.new_cdp_session(page)
+    try:
+        opened = _node_call(client, current["address_node"], """function() {
+            if (!this.isConnected || this.disabled || !this.getClientRects().length) return false;
+            if (this.tagName === 'SELECT') return 'select';
+            this.focus();
+            if (this.getAttribute('aria-expanded') !== 'true') this.click();
+            return 'popup';
+        }""")
+        if opened == "select":
+            return _node_call(client, current["address_node"], """function() {
+                return [...this.options].map(o => (o.label || o.text || o.value || '').trim()).filter(Boolean);
+            }""") or []
+        if not opened:
+            return []
+        options = []
+        for _ in range(12):
+            page.wait_for_timeout(120)
+            nodes = client.send("Accessibility.getFullAXTree")["nodes"]
+            options = []
+            for node in nodes:
+                if node.get("ignored") or not node.get("backendDOMNodeId"):
+                    continue
+                role = node.get("role", {}).get("value")
+                if role not in {"option", "menuitem", "listboxoption"}:
+                    continue
+                text = str(node.get("name", {}).get("value") or "").strip()
+                if text and text not in options and text.lower() not in {"select", "select one", "please select"}:
+                    options.append(text)
+            if options:
+                break
+        try:
+            page.keyboard.press("Escape")
+        except BrowserError:
+            pass
+        return options
+    except BrowserError:
+        return []
+    finally:
+        client.detach()
+
+
+def select_choice(page, label, value):
+    # Re-read after parent changes, which can replace or enable this control.
+    for _ in range(16):
+        field = _unique_choice(page, label)
+        if field and not field["disabled"]:
+            return choice_matches(field, value) or _choose(page, field, value)
+        page.wait_for_timeout(150)
+    return False
+
+
+def _choose(page, field, value):
+    """Commit the exact visible option, not the first prefix match."""
+    client = page.context.new_cdp_session(page)
+    try:
+        outcome = _node_call(client, field["address_node"], """function(value) {
+            if (!this.isConnected || this.disabled || this.getAttribute('aria-disabled') === 'true'
+                || !this.getClientRects().length) return false;
+            if (this.tagName === 'SELECT') {
+                const options = [...this.options].filter(o => !o.disabled &&
+                    o.label.trim().toLowerCase() === value.toLowerCase());
+                if (options.length !== 1) return false;
+                this.selectedIndex = options[0].index;
+                for (const type of ['input','change'])
+                    this.dispatchEvent(new Event(type, {bubbles:true, composed:true}));
+                return 'selected';
+            }
+            this.focus();
+            if (this.getAttribute('aria-expanded') !== 'true') this.click();
+            return this.matches('input:not([readonly])') ? 'editable' : 'popup';
+        }""", value)
+        if not outcome:
+            return False
+        if outcome != "selected":
+            for attempt in range(24):
+                page.wait_for_timeout(150)
+                nodes = client.send("Accessibility.getFullAXTree")["nodes"]
+                options = [n for n in nodes if not n.get("ignored") and n.get("backendDOMNodeId")
+                           and n["role"]["value"] in {"option", "menuitem", "listboxoption"}
+                           and n.get("name", {}).get("value", "").strip().casefold() == value.casefold()]
+                # Restrict portal-rendered menus to the owning control when linked.
+                if options:
+                    owned = _node_call(client, field["address_node"], """function(){
+                        return this.getAttribute('aria-controls') || this.getAttribute('aria-owns') || '';
+                    }""")
+                    if owned:
+                        options = [o for o in options if _node_call(client, o["backendDOMNodeId"],
+                            r"""function(ids){
+                                for(let el=this; el; el=el.parentElement || el.getRootNode().host)
+                                    if(el.id && ids.split(/\s+/).includes(el.id)) return true;
+                                return false;
+                            }""", owned)]
+                if len(options) == 1 and _click_option(client, page, options[0]["backendDOMNodeId"], value):
+                    break
+                if attempt in (2, 11) and outcome == "editable":
+                    focused = _node_call(client, field["address_node"], """function() {
+                        if (!this.isConnected || this.disabled || this.readOnly) return false;
+                        this.focus();
+                        this.select();
+                        return this.getRootNode().activeElement === this;
+                    }""")
+                    if not focused:
+                        return False
+                    # Replace the entire query in one input event. Filtering
+                    # must not accept a prefix such as United States Minor…
+                    page.keyboard.insert_text(value)
+                    if not _node_call(client, field["address_node"],
+                            "function(){return this.getRootNode().activeElement===this}"):
+                        continue
+                    page.keyboard.press("End")
+                    if attempt == 11:
+                        page.keyboard.press("ArrowDown")
+            else:
+                # A typed filter is not a committed answer.
+                if outcome == "editable":
+                    _node_call(client, field["address_node"], """function(query){
+                        if (this.isConnected && this.value === query &&
+                            this.getRootNode().activeElement === this) {
+                            this.value = '';
+                            this.dispatchEvent(new Event('input', {bubbles:true, composed:true}));
+                            this.blur();
+                        }
+                    }""", value)
+                return False
+        stable = 0
+        for _ in range(18):
+            page.wait_for_timeout(120)
+            actual = _unique_choice(page, field["label"])
+            stable = stable + 1 if actual and choice_matches(actual, value) else 0
+            if stable >= 3:
+                return True
+        return False
+    except BrowserError:
+        return False
+    finally:
+        client.detach()
+
+
+def select_region(page, key, value, country=""):
+    field = _region(page, key)
+    if field and choice_matches(field, value):
+        return True
+    if key == "state":
+        parent = _region(page, "country")
+        if parent and parent["value"] and not parent.get("expanded"):
+            # Country may already be committed while the portal fetches states.
+            for _ in range(12):
+                if field and not field.get("disabled"):
+                    break
+                page.wait_for_timeout(150)
+                field = _region(page, key)
+        if parent and (not field or field.get("disabled") or parent.get("expanded") or not parent["value"]):
+            choice = country or parent["value"]
+            if not choice or not _choose(page, parent, choice):
+                return False
+        for _ in range(20):
+            field = _region(page, key)
+            if field and not field.get("disabled"):
+                break
+            page.wait_for_timeout(150)
+    if not field or field.get("disabled"):
+        return False
+    if not field.get("managed_choice"):
+        return fill_address(page, field, value)
+    return _choose(page, field, value)
