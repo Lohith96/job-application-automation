@@ -154,6 +154,14 @@ During **Apply with AI**, open **Ask application assistant** in the bottom right
 
 Direct commands work offline. For free-form requests, configure an API provider in Settings. The assistant sends your message, status, missing field labels, available labels and options to that provider. Keep credentials and sensitive identifiers out of chat. Handle sign-in, verification and agreements in the visible browser.
 
+### Automatic application recovery
+
+**Apply with AI** starts the agent for the selected job. It checks required answers, retries delayed controls, refreshes dropdown choices, and checks that the form advanced. After you complete sign-in or verification, it continues when the application form is visible on two consecutive checks. Use **Resume** if the site does not expose a recognizable form.
+
+- **Visual recovery** is on by default with the OpenAI API. Turn it off in Settings under AI provider. For unresolved contact fields, the app can send a viewport screenshot to the configured OpenAI model. It masks standard inputs and embedded frames, but other visible text may contain personal information. API charges apply. The model identifies a field from an allowed list. The app uses your profile for its value and verifies the result. Vision is limited to eight distinct attempts per application.
+- **Portal memory** stores hashed site and field identifiers, verified contact field types and dropdown methods in `data/portal_strategies.json`. This file contains no answer values or screenshots. To reset it, close Studio and remove that file. A new application uses the current profile and answers.
+- **When the agent pauses**, check the named field or verification request. A missing answer, an ambiguous control, or a page that still fails validation may require your input. The final submit action requires **Approve and submit**.
+
 ### How Apply uses the AI (decisions, verification, format repair)
 
 When Settings is not in Copy prompt / paste JSON mode, Apply asks the selected provider after each page:

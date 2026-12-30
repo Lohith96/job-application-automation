@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from playwright.sync_api import Error as BrowserError
 
-NEXT = re.compile(r"^next(?: step)?$", re.I)
+NEXT = re.compile(r"^(?:next(?: step| page)?|continue|save (?:and|&) continue|continue to next step|review your application)$", re.I)
 FINAL = re.compile(r"^(?:submit(?: (?:my |the )?application)?|send application)$", re.I)
 REVIEW_APPLY = re.compile(r"^apply$", re.I)
 REVIEW_CLOSE = re.compile(r"^close$", re.I)
@@ -39,7 +39,7 @@ class AccessibleNext:
                     if (!this.isConnected || this.disabled || this.closest('[aria-disabled=true]')) return false;
                     if (!this.matches('button, [role=button], input[type=button], input[type=submit]')) return false;
                     const caption = (this.innerText || this.value || this.textContent || '').trim();
-                    if (!/^next( step)?$/i.test(caption) || /submit|finish/i.test(this.ariaLabel || '')) return false;
+                    if (!/^(?:next( step| page)?|continue|save (and|&) continue|continue to next step|review your application)$/i.test(caption) || /submit|finish/i.test(this.ariaLabel || '')) return false;
                     this.scrollIntoView({block:'nearest'});
                     const r = this.getBoundingClientRect();
                     const x = r.x + r.width/2, y = r.y + r.height/2;
@@ -183,8 +183,10 @@ def click_next(page):
                     const aria = el.getAttribute('aria-label') || '';
                     const text = (el.innerText || el.value || el.textContent || '').trim();
                     const label = text || aria || el.title;
-                    if (/submit|send application|finish/i.test(aria + ' ' + label)) return false;
-                    return el.isConnected && /^next( step)?$/i.test(label.trim()) &&
+                    if (!/^next/i.test(label) && (!el.matches('button,[role=button],input[type=button],input[type=submit]') ||
+                        el.closest('nav,header,[role=navigation],[role=tablist]'))) return false;
+                    if (/submit|send application|finish|agree|consent|confirm|payment/i.test(aria + ' ' + label)) return false;
+                    return el.isConnected && /^(?:next( step| page)?|continue|save (and|&) continue|continue to next step|review your application)$/i.test(label.trim()) &&
                         !el.closest('[disabled],[aria-disabled=true]');
                 }"""):
                     break
@@ -198,8 +200,11 @@ def click_next(page):
         try:
             if final_control(page) is not None:
                 return True, "Clicked Next. A submission button is now visible. Review the application before approving."
-            if step_signature(page) != before and page.locator("body").inner_text().strip():
-                return True, "Clicked Next and detected a new application step."
+            after = step_signature(page)
+            if after != before and page.locator("body").inner_text().strip():
+                page.wait_for_timeout(250)
+                if step_signature(page) == after and not page.locator('[aria-invalid=true]:visible, [aria-busy=true]:visible').count():
+                    return True, "Clicked Next and detected a new application step."
         except BrowserError:
             if page.is_closed():
                 raise

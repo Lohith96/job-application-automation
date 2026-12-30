@@ -34,8 +34,9 @@ from ..settings_store import load_config, load_profile
 from .answers import load_answers, normalize_question, remember_answers, remembered_answer
 from . import workday
 from .chat import ApplicationChat
+from .recovery import PortalRecovery
 from .address import address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
-from .steps import NEXT, controls, final_control, click_next, navigation_status
+from .steps import NEXT, controls, final_control, click_next, navigation_status, step_signature
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
     choose_option,
@@ -176,6 +177,7 @@ class ApplyEngine:
         self._headed = True
         self._chat_pause = threading.Event()
         self.chat = ApplicationChat(self)
+        self.recovery = PortalRecovery()
         self._user_actions: queue.Queue = queue.Queue()
         self._shared_linkedin = False
         self._owns_browser = True
@@ -258,6 +260,7 @@ class ApplyEngine:
         self._stop_event.clear()
         self._chat_pause.clear()
         self.chat = ApplicationChat(self)
+        self.recovery = PortalRecovery()
         self._apply_url = apply_url
         self._resume_path = resume_path
         self._jd = jd_text
@@ -887,16 +890,27 @@ class ApplyEngine:
                 status="paused",
                 wall=wall,
                 message=(
-                    "Sign in on the employer’s website in the application browser, then click Resume after sign-in."
+                    "Complete sign-in in the application browser. Studio will continue when it detects the form. Use Resume if the page is already ready."
                     if wall == "signin" else
                     f"Paused for {wall}. Complete verification in the visible browser, then click Resume."
                 ),
                 screenshot=str(shot),
             )
             log_apply_event(self.state.job_id, "paused", wall)
+            ready = 0
             while not self._resume_event.is_set() and not self._stop_event.is_set():
                 self._drain_user_actions(page)
                 self._idle_capture(page)
+                if wall in {"signin", "signup", "2fa", "captcha"} and not self.chat.lock.locked():
+                    try:
+                        clear = not self._visible_wall(page) and self._has_application_form(page)
+                        ready = ready + 1 if clear else 0
+                        if ready >= 2:
+                            break
+                    except Exception:
+                        if page.is_closed():
+                            raise
+                        ready = 0
                 self._resume_event.wait(0.4)
             self._resume_event.clear()
             self._drain_user_actions(page)
@@ -1571,7 +1585,7 @@ class ApplyEngine:
                 continue
 
     def _click_apply_button(self, page: Page) -> Page:
-        if self._has_application_form(page) or self._easy_apply_open(page):
+        if self._has_application_form(page) or self._easy_apply_open(page) or final_control(page) is not None:
             return page
         btn = self._visible_apply_button(page)
         if btn is None:
@@ -1770,37 +1784,100 @@ class ApplyEngine:
                 return f"I cannot verify the required {label} field. Check the application browser."
         return ""
 
+    def _recover_step(self, page: Page, *, visual=True) -> bool:
+        """Re-read the live fields after asynchronous validation or a widget replacement."""
+        if self._stop_event.is_set() or self._visible_wall(page):
+            return False
+        if final_control(page) is not None:
+            # A single-page application can show Submit beside empty inputs.
+            # Only recover blank contact controls here, never navigate.
+            return visual and self.recovery.recover(page, self, load_apply_profile(self._resume_path))
+
+        def form_state():
+            return [(f.get("label"), f.get("value"), f.get("disabled"), f.get("expanded"))
+                    for f in self._read_easy_apply_fields(page)]
+        before = form_state()
+        self._set(message="Checking the current step and retrying missing fields")
+        self._choice_options.clear()
+        self._wd_options.clear()
+        self._fill_saved_answers(page)
+        self._repair_fields_with_errors(page)
+        if visual and not self._stop_event.is_set():
+            if self.recovery.recover(page, self, load_apply_profile(self._resume_path)):
+                return True
+        return before != form_state()
+
     def _next_step(self, page: Page, goal: str) -> tuple[bool, str]:
-        blocker = self._address_blocker(page)
-        if blocker:
-            return False, blocker
-        missing = self._unanswered_required_fields(page)
-        if missing:
-            labels = ", ".join(str(field.get("label") or "required field") for field in missing[:6])
-            return False, f"Complete the required fields before continuing: {labels}."
-        buttons = controls(page, NEXT)
-        provider = self._ai_provider()
-        if len(buttons) != 1 or not buttons[0].is_enabled():
-            note = navigation_status(page)
-            if provider.endswith("_api"):
-                advice = self._ask_model_for_page(page, goal + " " + note + " Explain the blocker in reason. Do not submit.")
-                if advice.get("reason"):
-                    note += " " + str(advice["reason"])[:250]
-            return False, note
-        if provider not in {"mock", "paste"}:
-            decision = self._ask_model_for_page(page, goal + " Choose click Next if ready. Never submit.")
-            if decision and (decision.get("action") != "click" or not NEXT.fullmatch(str(decision.get("target", "")).strip())):
-                return False, str(decision.get("reason") or "The model did not choose Next. Check the current page.")[:300]
-        else:
-            self._set(decision="Local automation · Next")
-        if self._stop_event.is_set():
-            return False, "Stopped"
-        try:
-            advanced, note = click_next(page)
-        except Exception as exc:
-            return False, f"Could not activate Next ({type(exc).__name__}). Check for a dialog or validation message."
-        self._capture_live(page)
-        return advanced, note
+        # Retry after refreshing dependent controls, never replay a successful click.
+        if self.state.status == "questions":
+            missing = self._unanswered_required_fields(page)
+            labels = ", ".join(str(f.get("label") or "required field") for f in missing[:6])
+            return False, "Waiting for required answers" + (f": {labels}." if labels else ".")
+        before = step_signature(page)
+        note = "The step did not advance."
+        for attempt in range(3):
+            if self._stop_event.is_set():
+                return False, "Stopped"
+            if attempt:
+                page.wait_for_timeout(350 * attempt)
+            if self._visible_wall(page):
+                self._wait_if_wall(page)
+                if self._stop_event.is_set():
+                    return False, "Stopped"
+            if final_control(page) is not None or step_signature(page) != before:
+                return True, "The application changed steps."
+            if attempt:
+                self._recover_step(page, visual=attempt == 2)
+                if step_signature(page) != before:
+                    return True, "The application changed steps."
+            blocker = self._address_blocker(page)
+            missing = self._unanswered_required_fields(page)
+            if blocker or missing:
+                labels = ", ".join(str(f.get("label") or "required field") for f in missing[:6])
+                note = blocker or f"Complete the required fields before continuing: {labels}."
+                continue
+            buttons = controls(page, NEXT)
+            if len(buttons) != 1 or not buttons[0].is_enabled():
+                note = navigation_status(page)
+                continue
+            if not attempt and self._ai_provider() not in {"mock", "paste"}:
+                decision = self._ask_model_for_page(page, goal + " Check for missing information. Never submit.")
+                if decision.get("action") == "wait":
+                    page.wait_for_timeout(500)
+                if decision.get("action") == "stop":
+                    return False, str(decision.get("reason") or "Check the current step.")[:300]
+            if self._stop_event.is_set():
+                return False, "Stopped"
+            if step_signature(page) != before:
+                return True, "The application changed steps."
+            if self._visible_wall(page):
+                self._wait_if_wall(page)
+                if self._stop_event.is_set() or step_signature(page) != before:
+                    return True, "Verification rechecked."
+            if self._unanswered_required_fields(page) or self._address_blocker(page):
+                continue
+            self._set(decision="Verified application step · Next")
+            try:
+                advanced, note = click_next(page)
+            except Exception as exc:
+                note = f"Next could not be activated ({type(exc).__name__})."
+                continue
+            self._capture_live(page)
+            if advanced:
+                return True, note
+            if "was clicked" in note:
+                # Wait for a slow transition. Only re-click after a verifiable correction.
+                page.wait_for_timeout(700)
+                if step_signature(page) != before or final_control(page) is not None:
+                    return True, "The application changed steps."
+                if not self._recover_step(page):
+                    invalid = page.locator('[aria-invalid=true]:visible, input:invalid:visible, select:invalid:visible')
+                    if invalid.count():
+                        label = self._question_label(invalid.first)
+                        if label:
+                            note = f"The employer needs a valid answer for {label}."
+                    return False, note
+        return False, " ".join(filter(None, (note, self.recovery.last_issue)))
 
     def _advance_resume_start(self, page: Page) -> None:
         if not self._resume_start(page):
@@ -1876,7 +1953,7 @@ class ApplyEngine:
         self._wait_if_wall(page)
         if self._stop_event.is_set():
             return page
-        if not self._has_application_form(page):
+        if not self._has_application_form(page) and final_control(page) is None:
             page = self._click_apply_button(page)
             self._capture_live(page)
             page = self._open_company_application_tab(page)
@@ -2769,9 +2846,7 @@ class ApplyEngine:
                 country_field = next((item for item in address_fields(page) if address_key(item["label"]) == "country"), None)
                 if country_field:
                     mapped_country = choose_option(country, self._read_page_choice_options(page, country_field)) or country
-            selected = select_region(page, address_key(field["label"]), option, mapped_country)
-            if selected:
-                return True
+            return select_region(page, address_key(field["label"]), option, mapped_country)
         control = self._find_field_control(page, field)
         if control is None:
             return False
@@ -2894,18 +2969,23 @@ class ApplyEngine:
             self._capture_live(page)
             self._pace()
             return filled
-        if self._is_choice_field(field) and str(field.get("kind") or "") != "radio" and not field.get("yesno"):
-            chosen = self._resolve_choice_option(page, field, value)
-            if not chosen:
-                return False
-            if self._field_holds_intended_value(field, chosen):
+        if field.get("managed_choice") or (self._is_choice_field(field) and field.get("kind") != "radio" and not field.get("yesno")):
+            # Learn how the widget accepts a choice, never which answer to use.
+            key = self.recovery.widget_key(page, field) if field.get("managed_choice") else None
+            direct = key and self.recovery.learned.get(key) == "exact"
+            if direct and self._select_listed_choice(page, field, value):
                 return True
-            return self._select_listed_choice(page, field, chosen)
-        if field.get("managed_choice"):
-            if address_key(field["label"]) not in {"country", "state"}:
-                return select_choice(page, field["label"], value)
-            country = self._known_answer("Country", {}) or profile_value_for_field("Country", load_apply_profile(self._resume_path))
-            return select_region(page, address_key(field["label"]), value, country)
+            chosen = self._resolve_choice_option(page, field, value)
+            if chosen and self._field_holds_intended_value(field, chosen):
+                return True
+            if chosen and self._select_listed_choice(page, field, chosen):
+                self.recovery.remember(key, "listed")
+                return True
+            if field.get("managed_choice") and not direct and not chosen:
+                if self._select_listed_choice(page, field, value):
+                    self.recovery.remember(key, "exact")
+                    return True
+            return False
         if field.get("address_node"):
             return fill_address(page, field, value)
         root = self._easy_apply_scope(page)
@@ -3234,7 +3314,7 @@ class ApplyEngine:
     def _repair_fields_with_errors(self, page: Page) -> None:
         for field in self._read_easy_apply_fields(page):
             value = str(field.get("value") or "").strip()
-            if not value:
+            if not value or self._is_skipped(field.get("label")) or field.get("review"):
                 continue
             error = self._field_error_text(page, field)
             if error:
@@ -3356,6 +3436,12 @@ class ApplyEngine:
             normalize_question(str(field.get("label") or "")): field
             for field in (fields or [])
         }
+        if fields and any(not self._easy_apply_field_answered(f) for f in fields):
+            if self._recover_step(page):
+                live = self._read_easy_apply_fields(page)
+                done = {normalize_question(f["label"]) for f in live if self._easy_apply_field_answered(f)
+                        and not self._field_rejected(page, f) and not self._saved_answer_differs(f)}
+                pending = [q for q in pending if normalize_question(q) not in done]
         details = []
         live_fields = self._read_easy_apply_fields(page)
         live_by_label = {
@@ -3365,7 +3451,7 @@ class ApplyEngine:
         for question in pending:
             field = dict(live_by_label.get(normalize_question(question)) or by_label.get(normalize_question(question), {}))
             required = self._field_must_be_answered(field) or self._field_rejected(page, field)
-            if self._is_skipped(question) and not required:
+            if not required and (self._is_skipped(question) or field.get("optional")):
                 continue
             if self._is_choice_field(field) and not self._listed_choice_options(field):
                 field["options"] = self._read_page_choice_options(page, field)
@@ -3533,7 +3619,8 @@ class ApplyEngine:
             label = str(field.get("label") or "").strip()
             if not label:
                 continue
-            if address_key(label) and field.get("optional") and not field.get("required"):
+            if (field.get("optional") and not field.get("required")
+                    and not self._field_rejected(page, field) and not self._saved_answer_differs(field)):
                 continue
             if resume_step and self._resume_choice_field(field):
                 continue
@@ -3659,12 +3746,16 @@ class ApplyEngine:
             return False
         before = self._easy_apply_text(page)
         try:
-            btn.click(timeout=5000)
-        except Exception:
-            try:
-                btn.click(timeout=3000, force=True)
-            except Exception:
+            handle = btn.element_handle(timeout=1500)
+            if not handle or not handle.evaluate(r"""el => {
+                const label = (el.innerText || el.ariaLabel || '').trim();
+                return el.isConnected && /^(next|continue to next step|review|review your application)$/i.test(label)
+                    && !/submit|finish|send application|agree|consent/i.test(el.ariaLabel || '');
+            }"""):
                 return False
+            handle.click(timeout=5000)
+        except Exception:
+            return False
         self._pace()
         page.wait_for_timeout(700)
         self._capture_live(page)
@@ -3705,8 +3796,9 @@ class ApplyEngine:
                     return
                 if self._unanswered_easy_apply_fields(page):
                     continue
+                self._recover_step(page)
                 if not self._advance_easy_apply(page) and not self._easy_apply_review_ready(page):
-                    raise RuntimeError("Easy Apply did not advance after this step was filled.")
+                    self._pause_for_manual(page, "Check the Easy Apply validation message or missing answer.")
         raise RuntimeError("Easy Apply had more steps than expected.")
 
     def _screening_fields(self, page: Page) -> list[Any]:
@@ -3932,6 +4024,8 @@ class ApplyEngine:
                     self._pause_for_unanswered_required(page)
                     if self._stop_event.is_set():
                         return
+                if self._unanswered_required_fields(page):
+                    self._recover_step(page)
                 if self._unanswered_required_fields(page):
                     advanced, note = False, "Complete the required fields before continuing."
                 elif advances >= 20:
@@ -4377,10 +4471,12 @@ class ApplyEngine:
                 return False
             live = self._read_easy_apply_fields(page)
             chosen = [field for field in live if normalize_question(str(field.get("label") or "")) == normalize_question(label)]
-            if len(chosen) == 1 and chosen[0].get("managed_choice"):
+            if len(chosen) == 1:
                 field = chosen[0]
-                known = self._known_value_for_label(label, field)
-                if known and (choice_matches(field, known) or self._fill_easy_apply_field_once(page, field, known)):
+                if self._easy_apply_field_answered(field) and not self._field_rejected(page, field):
+                    return True
+                known = self._known_easy_apply_answer(field, load_apply_profile(self._resume_path))
+                if known and self._fill_easy_apply_field_once(page, field, known):
                     return True
             pending = chosen or self._unanswered_easy_apply_fields(page)
             if not pending:
@@ -4410,7 +4506,12 @@ class ApplyEngine:
             if not decision:
                 return {}
             action = str(decision.get("action") or "").strip().lower()
-            if action in {"review", "stop"}:
+            # Only the outer wizard loop owns navigation. A model callback
+            # during filling or verification must never skip a step.
+            if action in {"review", "stop"} or final_control(page) is not None:
+                return decision
+            if action == "click" and (self._completing_fields or self._easy_apply_open(page)
+                                      or self._has_application_form(page)):
                 return decision
             self._perform_page_decision(page, decision)
             self._capture_live(page)
@@ -4597,7 +4698,9 @@ class ApplyEngine:
         wanted = str(label or "").strip()
         if not wanted or re.search(r"submit|send application|finish|confirm and apply|complete application", wanted, re.I):
             return False
-        if re.fullmatch(r"apply", wanted, re.I) and final_control(page) is not None:
+        if final_control(page) is not None or self._visible_wall(page):
+            return False
+        if re.search(r"\bapply\b", wanted, re.I) and self._has_application_form(page):
             return False
         if NEXT.fullmatch(wanted):
             if self._unanswered_required_fields(page) or self._visible_wall(page) or self._address_blocker(page):
@@ -4631,7 +4734,8 @@ class ApplyEngine:
                 return False
             return self._fill_easy_apply_field(page, matches[0], value)
         if action == "click":
-            return self._click_named_control(page, str(decision.get("click") or ""))
+            target = str(decision.get("click") or "")
+            return bool(NEXT.fullmatch(target)) and self._click_named_control(page, target)
         if action == "ask_user":
             field = str(decision.get("field") or "question")
             self._pause_for_questions(page, [field], [{"label": field, "required": True}])
@@ -4738,7 +4842,11 @@ class ApplyEngine:
             if not clicked:
                 if workday.is_review_step(page):
                     return
-                raise RuntimeError("Workday did not show a Next button on this step.")
+                self._recover_step(page)
+                advanced, note = self._next_step(page, "Continue this Workday step.")
+                if not advanced:
+                    self._pause_for_manual(page, note)
+                continue
             deadline = time.time() + 6
             while time.time() < deadline:
                 if workday.errors(page) or workday.step_title(page) != before:
@@ -4753,6 +4861,8 @@ class ApplyEngine:
                 stuck += 1
             else:
                 stuck = 0
+            if stuck == 1:
+                self._recover_step(page)
             if stuck >= 3:
                 self._pause_for_manual(page, "; ".join(errs) or "Workday did not advance to the next step.")
                 stuck = 0

@@ -437,10 +437,15 @@ def click_next(page: Page) -> str:
             text = re.sub(r"\s+", " ", (item.inner_text() or "").strip())
         except Exception:
             continue
-        if "submit" in text.lower():
+        if not re.fullmatch(r"next(?: step)?|save (?:and|&) continue|continue|review(?: your application)?", text, re.I):
             continue
         try:
-            item.click(timeout=4000)
+            handle = item.element_handle(timeout=1000)
+            if not handle or not handle.evaluate(r"""(el,caption) =>
+                el.isConnected && el.innerText.trim().replace(/\s+/g, ' ') === caption &&
+                !/submit|finish|send application|agree|consent|apply/i.test(el.ariaLabel || '')""", text):
+                continue
+            handle.click(timeout=4000)
             return text
         except Exception:
             continue
