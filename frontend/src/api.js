@@ -100,11 +100,11 @@ export const api = {
   applyLiveScreenshot: (stamp) => `/api/apply/live-screenshot?v=${stamp || 0}`,
   applyResume: () => request("/api/apply/resume", { method: "POST" }),
   applyAnswers: () => request("/api/apply/answers"),
-  submitApplyAnswers: (answers, skipped = []) =>
+  submitApplyAnswers: (answers, skipped, question_id, remember) =>
     request("/api/apply/answers", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ answers, skipped }),
+      body: JSON.stringify({ answers, skipped, question_id, remember }),
     }),
   approveApplyReview: (fields) =>
     request("/api/apply/approve", {

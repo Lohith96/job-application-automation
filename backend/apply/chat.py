@@ -361,12 +361,19 @@ class ApplicationChat:
                     return {"reply": summary}
                 return {"reply": summary + " Tell me the field and the value you want filled."}
             applied = []
+            original_fields = fields
             for plan in plans:
                 if not isinstance(plan, dict) or not plan:
                     return {"reply": summary}
                 index = plan.get("index")
-                if type(index) is not int or not 0 <= index < len(fields):
+                if type(index) is not int or not 0 <= index < len(original_fields):
                     return {"reply": str(plan.get("reply") or "Specify one visible field and its new value.")[:700]}
+                intended = original_fields[index]
+                matches = [i for i, f in enumerate(fields) if f["label"] == intended["label"]
+                           and f.get("frame_key") == intended.get("frame_key")]
+                if len(matches) != 1:
+                    raise ValueError("The form changed or multiple fields share that label. Check the current fields.")
+                index = matches[0]
                 field = fields[index]
                 label = field["label"]
                 value = str(plan.get("value") or "").strip()
@@ -390,7 +397,8 @@ class ApplicationChat:
             if len(applied) == 1:
                 return applied[0]
             labels = ", ".join(item.get("applied", {}).get("label") or "field" for item in applied)
-            return {"reply": "Updated and verified " + labels + ".", "applied": applied[-1].get("applied")}
+            return {"reply": "Updated and verified " + labels + ".", "applied": applied[-1].get("applied"),
+                    "edits": [item["applied"] for item in applied]}
         finally:
             self.lock.release()
 

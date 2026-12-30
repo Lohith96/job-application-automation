@@ -533,3 +533,13 @@ th {
 .chat-log p { margin: 4px 0 10px; padding: 10px; background: var(--bg); border-radius: 10px; }
 .chat-log .chat-you { margin-left: 32px; background: #155955; color: white; }
 .chat-preview { border-left: 3px solid var(--teal); padding-left: 10px; }
+.answer-steps { border-block: 1px solid var(--line); padding-block: 14px; gap: 10px; }
+.answer-steps textarea { min-height: 76px; }
+.answer-choices { display: flex; flex-wrap: wrap; gap: 7px; }
+.answer-choices button { white-space: normal; text-align: left; }
+.answer-choices [aria-pressed=true] { background: #125852; color: white; outline: 2px solid var(--teal); }
+.question-reason { margin: 0; padding: 10px; background: var(--bg); border-left: 3px solid var(--teal); }
+.answer-summary { max-height: 33dvh; overflow-y: auto; }
+.answer-summary button { background: var(--bg); color: inherit; text-align: left; border: 1px solid var(--line); border-radius: 8px; padding: 10px; cursor: pointer; }
+.answer-summary small { display: block; margin-bottom: 5px; }
+.answer-steps + .chat-log { min-height: 0; max-height: 14vh; }

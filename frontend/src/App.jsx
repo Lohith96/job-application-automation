@@ -703,17 +703,21 @@ export default function App() {
   return (
     <div className="app">
       {applyState?.session_id && !["idle", "stopped", "applied"].includes(applyState.status) && (
-        <ApplyChat key={applyState.session_id} state={applyState} provider={config?.ai_provider}
-          onUpdate={({state, applied}) => {
+        <ApplyChat answers={applyAnswers} setAnswers={setApplyAnswers} key={applyState.session_id} state={applyState} provider={config?.ai_provider}
+          onUpdate={({state, applied, edits}) => {
             setApplyState(prev => prev?.session_id === state.session_id ? state : prev);
-            if (applied) {
+            if (state.status === "resuming") {
+              setApplyAnswers({});
+              api.applyAnswers().then(body => setSavedApplyAnswers(body.answers || {})).catch(() => {});
+            }
+            for (const edit of edits || (applied ? [applied] : [])) {
               setReviewFields(prev => {
                 const next = { ...prev };
-                delete next[applied.label];
+                delete next[edit.label];
                 return next;
               });
-              if (state.questions?.includes(applied.label)) {
-                setApplyAnswers(prev => ({...prev, [applied.label]: applied.value}));
+              if (state.questions?.includes(edit.label)) {
+                setApplyAnswers(prev => ({...prev, [edit.label]: edit.value}));
               }
             }
           }}
@@ -1438,76 +1442,7 @@ export default function App() {
                   </div>
                 )}
                 {applyState.status === "questions" && (
-                  <div className="stack">
-                    <p>Skip optional questions for this application only. Saved answers can be reused on future applications.</p>
-                    {(applyState.questions || []).map((question) => {
-                      const detail = (applyState.question_fields || []).find((field) => field.question === question) || {};
-                      const options = (detail.options && detail.options.length) ? detail.options : [];
-                      const isDate = detail.kind === "date" || ["date", "datetime-local", "month", "week"].includes(detail.input_type);
-                      const dateFormat = detail.format || detail.placeholder || "YYYY-MM-DD";
-                      const nativeDate = detail.input_type === "date" || dateFormat === "YYYY-MM-DD";
-                      return (
-                        <div className="stack" key={question}>
-                          <div className="choice-row">
-                            <span>{question}</span>
-                            {detail.required ? <span className="muted">Required by employer</span> :
-                              <button type="button" className="btn secondary" aria-pressed={applyAnswers[question] === null}
-                                onClick={() => setApplyAnswers(prev => ({...prev, [question]: prev[question] === null ? "" : null}))}>
-                                {applyAnswers[question] === null ? "Skipped · Undo" : "Skip this field"}
-                              </button>}
-                          </div>
-                          {applyAnswers[question] !== null && <>
-                          {isDate && (
-                            <p className="muted">Enter this date as {dateFormat}.</p>
-                          )}
-                          {options.length ? (
-                            <div className="choice-row">
-                              {options.map((option) => (
-                                <button
-                                  key={option}
-                                  type="button"
-                                  className={`btn ${applyAnswers[question] === option ? "teal" : "secondary"}`}
-                                  onClick={() => setApplyAnswers({ ...applyAnswers, [question]: option })}
-                                >
-                                  {option}
-                                </button>
-                              ))}
-                            </div>
-                          ) : isDate ? (
-                            <input
-                              type={nativeDate ? "date" : "text"}
-                              placeholder={dateFormat}
-                              value={applyAnswers[question] || ""}
-                              onChange={(e) => setApplyAnswers({ ...applyAnswers, [question]: e.target.value })}
-                            />
-                          ) : (
-                            <textarea
-                              value={applyAnswers[question] || ""}
-                              onChange={(e) => setApplyAnswers({ ...applyAnswers, [question]: e.target.value })}
-                              placeholder={detail.placeholder || ""}
-                            />
-                          )}
-                          </>}
-                        </div>
-                      );
-                    })}
-                    <button
-                      className="btn teal"
-                      disabled={(applyState.questions || []).some((question) => applyAnswers[question] !== null && !(applyAnswers[question] || "").trim())}
-                      onClick={() =>
-                        api.submitApplyAnswers(
-                          Object.fromEntries(applyState.questions.filter(q => applyAnswers[q] !== null).map(q => [q, applyAnswers[q]])),
-                          applyState.questions.filter(q => applyAnswers[q] === null)
-                        ).then((state) => {
-                          setApplyState(state);
-                          setApplyAnswers({});
-                          api.applyAnswers().then((body) => setSavedApplyAnswers(body.answers || {})).catch(() => {});
-                        }).catch(err => setError(err.message))
-                      }
-                    >
-                      Save answers and continue
-                    </button>
-                  </div>
+                  <p role="status">Answer {applyState.questions.length} pending question{applyState.questions.length === 1 ? "" : "s"} in the application assistant. You can review your choices before continuing.</p>
                 )}
                 {applyState.confirmation && <pre className="jd">{applyState.confirmation}</pre>}
               </div>

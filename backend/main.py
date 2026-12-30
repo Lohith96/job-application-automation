@@ -957,6 +957,8 @@ def apply_resume() -> dict[str, Any]:
 
 
 class ApplyAnswersRequest(BaseModel):
+    question_id: str = Field(min_length=1)
+    remember: bool = False
     answers: dict[str, str]
     skipped: list[str] | None = None
 
@@ -971,7 +973,7 @@ def apply_answers() -> dict[str, Any]:
 @app.post("/api/apply/answers")
 def submit_apply_answers(body: ApplyAnswersRequest) -> dict[str, Any]:
     try:
-        return ENGINE.submit_answers(body.answers, body.skipped)
+        return ENGINE.submit_answers(body.answers, body.skipped, question_id=body.question_id, remember=body.remember)
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
 
