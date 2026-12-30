@@ -51,6 +51,8 @@ def address_fields(page, *, include_choices=False, include_text=False):
         props = {p["name"]: p["value"].get("value") for p in node.get("properties", [])}
         raw = node.get("name", {}).get("value", "").strip()
         label = raw.strip(" *:")
+        if re.fullmatch(r"(search|select|textbox)(?:\.{3}|…)?", label, re.I):
+            continue
         key = address_key(label)
         region = key in {"country", "state"}
         choice = role not in {"textbox", "spinbutton"} or props.get("hasPopup") == "listbox"
@@ -255,6 +257,26 @@ def _read_open_options(page):
         return []
 
 
+# None means no ownership information. An empty list means the linked menu
+# is still loading, so unrelated page options must not be used.
+OWNED_OPTIONS = r"""function() {
+    const ids = this.getAttribute('aria-controls') || this.getAttribute('aria-owns');
+    if (!ids) return null;
+    const values = [];
+    for (const id of ids.split(/\s+/)) {
+        const menu = this.getRootNode().getElementById(id) || this.ownerDocument.getElementById(id);
+        if (!menu) continue;
+        for (const item of menu.querySelectorAll('[role=option],[role=menuitem],[role=listboxoption]')) {
+            if (!item.getClientRects().length || item.matches('[aria-disabled=true],:disabled')
+                || getComputedStyle(item).visibility === 'hidden') continue;
+            const text = (item.innerText || item.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+            if (text && !values.includes(text)) values.push(text);
+        }
+    }
+    return values;
+}"""
+
+
 def choice_options(page, field, hint=""):
     """Open a choice control, read the portal options, then close it."""
     label = str((field or {}).get("label") or "")
@@ -289,20 +311,22 @@ def choice_options(page, field, hint=""):
         options = []
         for attempt in range(16):
             page.wait_for_timeout(120)
-            nodes = client.send("Accessibility.getFullAXTree")["nodes"]
-            options = []
-            for node in nodes:
-                if node.get("ignored") or not node.get("backendDOMNodeId"):
-                    continue
-                role = node.get("role", {}).get("value")
-                if role not in {"option", "menuitem", "listboxoption"}:
-                    continue
-                text = str(node.get("name", {}).get("value") or "").strip()
-                if text and text not in options and text.lower() not in {"select", "select one", "please select", "no selection", "no data"}:
-                    options.append(text)
-            for text in _read_open_options(page):
-                if text not in options:
-                    options.append(text)
+            options = _node_call(client, current["address_node"], OWNED_OPTIONS)
+            if options is None:
+                nodes = client.send("Accessibility.getFullAXTree")["nodes"]
+                options = []
+                for node in nodes:
+                    if node.get("ignored") or not node.get("backendDOMNodeId"):
+                        continue
+                    role = node.get("role", {}).get("value")
+                    if role not in {"option", "menuitem", "listboxoption"}:
+                        continue
+                    text = str(node.get("name", {}).get("value") or "").strip()
+                    if text and text not in options and text.lower() not in {"select", "select one", "please select", "no selection", "no data"}:
+                        options.append(text)
+                for text in _read_open_options(page):
+                    if text not in options:
+                        options.append(text)
             if options:
                 break
             if hint and attempt in {2, 8} and opened == "editable":

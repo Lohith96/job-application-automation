@@ -143,3 +143,31 @@ def test_residence_country_readback_uses_committed_value(form):
     )
     field = engine._read_easy_apply_fields(page)[0]
     assert not engine._field_holds_intended_value(field, "United States")
+
+
+def test_rippling_uses_question_names_and_only_its_own_options(form, monkeypatch):
+    engine, page = form
+    page.set_content("""<form>
+      <input type=file>
+      <div data-testid="phone_number-code"><input role=combobox aria-label="Search"
+        placeholder="Search" aria-required="true" value="+1 US"></div>
+      <span id=place>Location*</span><input aria-label="textbox" aria-labelledby=place
+        aria-autocomplete=list aria-required=true aria-controls=cities value="Chandler, AZ, USA">
+      <div role=listbox id=cities><div role=option>Unrelated city</div></div>
+      <span id=question>Please identify your race</span>
+      <input aria-required=false role=combobox aria-labelledby=question aria-label="Select..."
+        aria-controls=choices placeholder="Select..." onclick="choices.hidden=false">
+      <div role=listbox id=choices hidden><div role=option>Choose not to disclose</div></div>
+      <button type=submit data-testid=Apply aria-disabled=true>Apply</button></form>""")
+    fields = engine._read_easy_apply_fields(page)
+    assert [f["label"] for f in fields] == ["Country phone code", "Location", "Please identify your race"]
+    assert fields[0]["value"] == "+1 US"
+    assert fields[-1]["optional"] and not fields[-1]["required"]
+    assert not engine._unanswered_required_fields(page)
+    engine.state.status = "questions"
+    monkeypatch.setattr(engine, "run_on_page", lambda fn: fn(page))
+    answer = engine.chat.ask(engine.state.session_id, "show race dropdown options")["reply"]
+    assert "Choose not to disclose" in answer and "Unrelated city" not in answer
+    assert "optional" in answer and "submission button is disabled" in answer
+    assert page.locator("[aria-controls=choices]").input_value() == ""
+    assert not engine._review_approved

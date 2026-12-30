@@ -126,6 +126,10 @@ def review_apply_control(page):
     if controls(page, NEXT):
         return None
     apply_buttons = controls(page, REVIEW_APPLY)
+    if len(apply_buttons) == 1 and apply_buttons[0].evaluate("""el =>
+        el.matches('button[type=submit][data-testid=Apply]') &&
+        !!el.form?.querySelector('input[type=file]')"""):
+        return apply_buttons[0]
     close_buttons = controls(page, REVIEW_CLOSE)
     if len(apply_buttons) != 1 or len(close_buttons) != 1:
         return None
@@ -271,6 +275,9 @@ def navigation_status(page):
         if buttons[0].is_enabled():
             return "An enabled Next button is visible. Type “Next” to continue without approving submission."
         return "Next is disabled. Check for missing required answers or an unfinished upload."
-    if final_control(page) is not None:
+    final = final_control(page)
+    if final is not None:
+        if not final.is_enabled():
+            return "The final submission button is disabled. Check required fields and uploads."
         return "The site shows a submission button. Check the live form before approving."
     return "I can't see Next or a final submission button. Check for a dialog or a loading screen."
