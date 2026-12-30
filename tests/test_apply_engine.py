@@ -2003,3 +2003,131 @@ def test_nomura_page_keeps_selected_veteran_and_fills_given_salary_notice(monkey
         else:
             ENGINE._stop_event.clear()
 
+
+def test_review_page_reads_visible_values_and_apply_request_does_not_submit(monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from backend.apply.steps import final_control
+    from backend.settings_store import load_config, save_config
+
+    html = """
+    <html><body>
+      <h2>2. Profile Information</h2>
+      <div>Notice Period (in weeks):</div>
+      <div>2.00</div>
+      <div>Have you worked in any entity / region of Nomura before (as a Perm or CWR)?</div>
+      <div>No</div>
+      <h3>DIVERSITY INFORMATION</h3>
+      <div>Which gender do you most identify with?</div>
+      <div>Male</div>
+      <div>What is your race/ethnicity</div>
+      <div>Asian (Not Hispanic or Latino)</div>
+      <div>What is your veteran status?</div>
+      <div>No Military Service</div>
+      <h2>4. Additional Information</h2>
+      <a href="#">Edit</a>
+      <button type="button" id="apply" onclick="document.title='submitted'">Apply</button>
+      <button type="button" id="close">Close</button>
+    </body></html>
+    """
+    previous = load_config().get("ai_provider")
+    save_config({"ai_provider": "mock"})
+    previous_status = ENGINE.state.status
+    previous_session = ENGINE.state.session_id
+    previous_wall = ENGINE.state.wall
+    ENGINE.state.status = "paused"
+    ENGINE.state.wall = "wizard"
+    ENGINE._resume_event.clear()
+    ENGINE._stop_event.clear()
+    monkeypatch.setattr(ENGINE, "_ai_provider", lambda: "mock")
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            monkeypatch.setattr(ENGINE, "run_on_page", lambda fn, timeout=30.0: fn(page))
+            fields = {str(field.get("label") or ""): str(field.get("value") or "") for field in ENGINE._read_easy_apply_fields(page)}
+            assert fields["Notice Period (in weeks)"] == "2.00"
+            assert fields["What is your veteran status?"] == "No Military Service"
+            assert fields["Which gender do you most identify with?"] == "Male"
+            assert fields["What is your race/ethnicity"] == "Asian (Not Hispanic or Latino)"
+            assert ENGINE._address_blocker(page) == ""
+            assert final_control(page) is not None
+            shown = ENGINE.chat.ask(ENGINE.state.session_id, "Show fields")["reply"]
+            assert "Notice Period (in weeks) = 2.00" in shown
+            assert "What is your veteran status? = No Military Service" in shown
+            reply = ENGINE.chat.ask(ENGINE.state.session_id, "it is an apply right click on apply now")["reply"]
+            assert "did not click Apply" in reply
+            assert "No Military Service" in reply
+            assert page.title() != "submitted"
+            assert not ENGINE._review_approved
+            browser.close()
+    finally:
+        save_config({"ai_provider": previous})
+        ENGINE.state.status = previous_status
+        ENGINE.state.session_id = previous_session
+        ENGINE.state.wall = previous_wall
+
+
+def test_chat_apply_fills_known_answers_and_continues_without_submitting(monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from backend.apply.answers import remember_answers
+    from backend.settings_store import load_config, save_config
+
+    html = """
+    <html><body>
+      <form>
+        <label>Salary expectations* <input aria-label="Salary expectations*" required></label>
+        <label>Notice Period (in weeks)* <input aria-label="Notice Period (in weeks)*" required></label>
+        <button type="button" onclick="document.title='advanced'">Next</button>
+        <button type="button" onclick="document.title='submitted'">Submit Application</button>
+      </form>
+    </body></html>
+    """
+    previous = load_config().get("ai_provider")
+    save_config({"ai_provider": "mock"})
+    previous_answers = dict(ENGINE._answers)
+    previous_status = ENGINE.state.status
+    previous_session = ENGINE.state.session_id
+    previous_wall = ENGINE.state.wall
+    previous_resume = ENGINE._resume_event.is_set()
+    previous_stop = ENGINE._stop_event.is_set()
+    ENGINE._answers = {}
+    ENGINE.state.status = "paused"
+    ENGINE.state.wall = "wizard"
+    ENGINE._resume_event.clear()
+    ENGINE._stop_event.clear()
+    remember_answers({
+        "Salary expectations": "160000",
+        "Notice Period (in weeks)": "2",
+    })
+    monkeypatch.setattr(ENGINE, "_ai_provider", lambda: "mock")
+    monkeypatch.setattr(ENGINE, "_pace", lambda: None)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            monkeypatch.setattr(ENGINE, "run_on_page", lambda fn, timeout=30.0: fn(page))
+            reply = ENGINE.chat.ask(ENGINE.state.session_id, "please apply")["reply"]
+            live = {str(field.get("label") or "").strip(" *"): str(field.get("value") or "") for field in ENGINE._read_easy_apply_fields(page)}
+            assert live["Salary expectations"] == "160000"
+            assert live["Notice Period (in weeks)"] == "2"
+            assert "Clicked Next" in reply or page.title() == "advanced"
+            assert page.title() != "submitted"
+            assert not ENGINE._review_approved
+            browser.close()
+    finally:
+        save_config({"ai_provider": previous})
+        ENGINE._answers = previous_answers
+        ENGINE.state.status = previous_status
+        ENGINE.state.session_id = previous_session
+        ENGINE.state.wall = previous_wall
+        if previous_resume:
+            ENGINE._resume_event.set()
+        else:
+            ENGINE._resume_event.clear()
+        if previous_stop:
+            ENGINE._stop_event.set()
+        else:
+            ENGINE._stop_event.clear()
+

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import ApplyChat from "./ApplyChat.jsx";
 import { api } from "./api.js";
 
 const VIEWS = [
@@ -48,22 +49,6 @@ function navFromLocation() {
   });
 }
 
-function currentSlotText(slots, slotId) {
-  if (!slots || !slotId) return "";
-  if (slotId === "summary") return slots.summary || "";
-  for (const item of [...(slots.bullets || []), ...(slots.skills || [])]) {
-    if (item.id === slotId) return item.text || "";
-  }
-  return "";
-}
-
-function slotLabel(slotId) {
-  if (slotId === "summary") return "Summary";
-  if (String(slotId || "").startsWith("skill_")) return "Skill";
-  if (String(slotId || "").startsWith("bullet_")) return "Bullet";
-  return "Line";
-}
-
 function slotTitle(slotId) {
   const id = String(slotId || "");
   if (id === "summary") return "Summary";
@@ -105,62 +90,16 @@ function lastResumeBullet(paragraphs) {
   return bullets[bullets.length - 1] || null;
 }
 
-function currentPlacement(item, detail) {
-  const needle = String(item?.text || "").trim();
-  if (!needle) return null;
-  const paragraphs = detail?.tailored_resume?.paragraphs || [];
-  const match = paragraphs.find((line) => String(line.text || "").trim() === needle);
-  if (match?.slot_id) return match;
-  if (item.kind === "change" && item.slot_id) {
-    const current = currentSlotText(detail?.job?.tailored_slots, item.slot_id);
-    if (String(current || "").trim() === needle) {
-      return { slot_id: item.slot_id, text: current };
-    }
-  }
-  return null;
-}
-
-function plannedDestination(item, detail) {
-  const paragraphs = detail?.tailored_resume?.paragraphs || [];
-  const already = currentPlacement(item, detail);
-  if (already?.slot_id) {
-    return {
-      slot_id: already.slot_id,
-      mode: "placed",
-      label: `On the resume at ${slotTitle(already.slot_id)}.`,
-    };
-  }
-  if (item.kind === "change" && item.slot_id) {
-    const current = currentSlotText(detail?.job?.tailored_slots, item.slot_id);
-    return {
-      slot_id: item.slot_id,
-      mode: "replace",
-      label: `Goes to ${slotTitle(item.slot_id)} and replaces: ${snippet(current) || "the current line"}`,
-    };
-  }
-  const last = lastResumeBullet(paragraphs);
-  return {
-    slot_id: last?.slot_id || "",
-    mode: "add",
-    label: last
-      ? `Goes onto the resume as a new bullet after: ${snippet(last.text)}`
-      : "Goes onto the resume as a new bullet",
-  };
-}
-
 function dropDestination(payload, targetId, detail) {
   if (!payload?.text) return "";
   if (payload.source === "resume") {
     return targetId === "off" ? "This bullet will leave the resume." : "";
   }
-  if (payload.kind === "change" && payload.slot_id) {
-    const current = currentSlotText(detail?.job?.tailored_slots, payload.slot_id);
-    return `This rewrite goes to ${slotTitle(payload.slot_id)}: ${snippet(current) || "the current line"}`;
-  }
   if (targetId && String(targetId).startsWith("bullet_")) {
     const line = (detail?.tailored_resume?.paragraphs || []).find((item) => item.slot_id === targetId);
     return `This point will replace ${slotTitle(targetId)}: ${snippet(line?.text)}`;
   }
+  if (targetId !== "resume") return "Choose an experience bullet or blank preview space.";
   const last = lastResumeBullet(detail?.tailored_resume?.paragraphs || []);
   return last
     ? `This point will be added after the last resume bullet: ${snippet(last.text)}`
@@ -363,6 +302,11 @@ export default function App() {
   const [pasteJson, setPasteJson] = useState("");
   const [revision, setRevision] = useState("");
   const [applyState, setApplyState] = useState(null);
+  useEffect(() => {
+    api.applyStatus().then(state => {
+      if (!["idle", "stopped"].includes(state.status)) setApplyState(prev => prev || state);
+    }).catch(() => {});
+  }, []);
   const [applyAnswers, setApplyAnswers] = useState({});
   const [reviewFields, setReviewFields] = useState({});
   const [applyLiveStamp, setApplyLiveStamp] = useState(0);
@@ -379,18 +323,14 @@ export default function App() {
   const [keys, setKeys] = useState({ openai: false, anthropic: false, xai: false });
   const [secrets, setSecrets] = useState({ openai_api_key: "", anthropic_api_key: "", xai_api_key: "" });
   const [pdfStamp, setPdfStamp] = useState(0);
-  const [changeChoices, setChangeChoices] = useState({});
-  const [extraChoices, setExtraChoices] = useState({});
   const [suggestPrompt, setSuggestPrompt] = useState("");
   const [suggestJson, setSuggestJson] = useState("");
   const [removedPoints, setRemovedPoints] = useState([]);
   const [dropOver, setDropOver] = useState("");
   const [selectedPoints, setSelectedPoints] = useState({});
-  const [placedPoints, setPlacedPoints] = useState({});
   const [landedSlotId, setLandedSlotId] = useState("");
   const [placementNote, setPlacementNote] = useState("");
   const [dragPayload, setDragPayload] = useState(null);
-  const [editBaseline, setEditBaseline] = useState({});
 
   const selected = (detail?.job?.job_id === selectedId ? detail.job : null) || jobs.find((j) => j.job_id === selectedId) || detail?.job;
   const detailReady = detail?.job?.job_id === selectedId;
@@ -504,23 +444,7 @@ export default function App() {
 
   const suggestionStamp = JSON.stringify(detail?.job?.suggestions_json || {});
   useEffect(() => {
-    const suggestions = detail?.job?.suggestions_json || {};
-    const nextChanges = {};
-    for (const item of suggestions.changes || []) {
-      nextChanges[item.id] = { action: "keep", text: item.suggested || "" };
-    }
-    const nextExtras = {};
-    for (const item of [...(suggestions.extra_points || []), ...(suggestions.optional_points || [])]) {
-      nextExtras[item.id] = {
-        action: "skip",
-        text: item.text || "",
-        replace_id: item.suggested_replace_id || "",
-      };
-    }
-    setChangeChoices(nextChanges);
-    setExtraChoices(nextExtras);
     setSelectedPoints({});
-    setPlacedPoints({});
     setLandedSlotId("");
     setPlacementNote("");
   }, [detail?.job?.job_id, suggestionStamp]);
@@ -583,73 +507,25 @@ export default function App() {
   }, [applyState?.status]);
 
   function renderSuggestionCard(item) {
-    const placed = placedPoints[item.id];
-    const selected = Boolean(selectedPoints[item.id] || placed || pointOnResume(item.text));
-    const destination = plannedDestination(item, detail);
-    const landedLabel = placed
-      ? `On the resume at ${slotTitle(placed.slot_id)}.`
-      : destination.label;
+    const selected = Boolean(selectedPoints[item.id]);
     return (
       <div
-        className={`drag-card${selected ? " selected" : ""}`}
+        className={`drag-card suggestion-point${selected ? " selected" : ""}`}
         key={item.id}
         draggable={!busy}
-        onDragStart={(event) =>
-          startDrag(event, {
-            source: "suggestion",
-            kind: item.kind,
-            id: item.id,
-            slot_id: item.slot_id,
-            text: item.text,
-          })
-        }
+        onDragStart={(event) => startDrag(event, { source: "suggestion", text: item.text })}
         onDragEnd={() => setDragPayload(null)}
       >
-        <label className="choice">
-          <input
-            type="checkbox"
-            checked={selected}
-            onMouseDown={(event) => event.stopPropagation()}
-            onChange={async (event) => {
-              const checked = event.target.checked;
-              setSelectedPoints((prev) => ({ ...prev, [item.id]: checked }));
-              if (checked && !placed && !pointOnResume(item.text)) {
-                setPlacementNote(destination.label);
-                await placeSuggestion(item);
-              }
-              if (!checked && (placed || pointOnResume(item.text))) {
-                const matchId = placed?.slot_id
-                  || resumeBullets.find((line) => String(line.text || "").trim() === item.text.trim())?.slot_id;
-                if (matchId && String(matchId).startsWith("bullet_")) {
-                  await applyResumePoint({ action: "remove", text: item.text, target_id: matchId });
-                  setPlacedPoints((prev) => {
-                    const next = { ...prev };
-                    delete next[item.id];
-                    return next;
-                  });
-                }
-              }
-            }}
-          />
-          Select this point
-        </label>
-        <div className="muted">{item.kind === "change" ? `${slotLabel(item.slot_id)} · ` : ""}{item.reason}</div>
-        {item.kind === "change" && (
-          <p className="current-line">Current: {currentSlotText(detail.job?.tailored_slots, item.slot_id)}</p>
-        )}
-        <p className="point-destination">{landedLabel}</p>
-        <label>
-          Edit this point before using it
-          <textarea
-            value={item.text}
-            draggable={false}
-            onMouseDown={(event) => event.stopPropagation()}
-            onDragStart={(event) => event.preventDefault()}
-            onFocus={() => setEditBaseline((prev) => ({ ...prev, [item.id]: item.text }))}
-            onChange={(event) => updatePointText(item, event.target.value)}
-            onBlur={() => commitEditedPoint(item)}
-          />
-        </label>
+        <input
+          type="checkbox"
+          aria-label={item.text}
+          checked={selected}
+          onChange={(event) => {
+            const checked = event.target.checked;
+            setSelectedPoints((prev) => ({ ...prev, [item.id]: checked }));
+          }}
+        />
+        <span>{item.text}</span>
       </div>
     );
   }
@@ -674,29 +550,12 @@ export default function App() {
   const resumeBullets = (detail?.tailored_resume?.paragraphs || []).filter(
     (line) => line.slot_id && String(line.slot_id).startsWith("bullet_")
   );
+  const suggestions = detail?.job?.suggestions_json || {};
   const suggestedPoints = [
-    ...(detail?.job?.suggestions_json?.changes || []).map((item) => ({
-      id: `change-${item.id}`,
-      kind: "change",
-      slot_id: item.id,
-      text: changeChoices[item.id]?.text ?? item.suggested ?? "",
-      reason: item.reason || "",
-    })),
-    ...(detail?.job?.suggestions_json?.extra_points || []).map((item) => ({
-      id: item.id,
-      kind: "extra",
-      slot_id: "",
-      text: extraChoices[item.id]?.text ?? item.text ?? "",
-      reason: item.reason || "",
-    })),
+    ...(suggestions.changes || []).map((item) => ({ id: `change-${item.id}`, text: item.suggested })),
+    ...(suggestions.extra_points || []),
   ];
-  const optionalPoints = (detail?.job?.suggestions_json?.optional_points || []).map((item) => ({
-    id: item.id,
-    kind: "optional",
-    slot_id: "",
-    text: extraChoices[item.id]?.text ?? item.text ?? "",
-    reason: item.reason || "",
-  }));
+  const optionalPoints = suggestions.optional_points || [];
 
   function pointOnResume(text) {
     const needle = String(text || "").trim();
@@ -735,20 +594,6 @@ export default function App() {
     pane.scrollTop += lineRect.top - paneRect.top - 48;
   }
 
-  function updatePointText(item, text) {
-    if (item.kind === "change") {
-      setChangeChoices((prev) => ({
-        ...prev,
-        [item.slot_id]: { ...(prev[item.slot_id] || { action: "keep" }), text },
-      }));
-      return;
-    }
-    setExtraChoices((prev) => ({
-      ...prev,
-      [item.id]: { ...(prev[item.id] || { action: "skip", replace_id: "" }), text },
-    }));
-  }
-
   async function applyResumePoint(payload, placement = {}) {
     if (!selectedId || busy) return null;
     const previewEdit = Boolean(placement.previewEdit);
@@ -774,12 +619,6 @@ export default function App() {
       } else if (landed) {
         setLandedSlotId(landed.slot_id);
         setPlacementNote(`This point landed on the resume at ${slotTitle(landed.slot_id)}: ${snippet(landed.text, 120)}`);
-        if (placement.pointId) {
-          setPlacedPoints((prev) => ({
-            ...prev,
-            [placement.pointId]: { text: payload.text, slot_id: landed.slot_id },
-          }));
-        }
         revealLandedLine(landed.slot_id);
       } else {
         setPlacementNote("The resume preview is updated with this point.");
@@ -834,33 +673,7 @@ export default function App() {
     event.dataTransfer.setData("application/json", JSON.stringify(payload));
     event.dataTransfer.effectAllowed = "move";
     setDragPayload(payload);
-    setPlacementNote(dropDestination(payload, "", detail) || "Drag this point onto the resume preview.");
-  }
-
-  async function placeSuggestion(item, targetId = "") {
-    const text = String(item.text || "").trim();
-    if (!text) {
-      setError("Edit the point so it has text before using it.");
-      return;
-    }
-    if (item.kind === "change" && item.slot_id) {
-      await applyResumePoint(
-        { action: "apply_line", text, target_id: item.slot_id },
-        { pointId: item.id }
-      );
-      return;
-    }
-    if (targetId && String(targetId).startsWith("bullet_")) {
-      await applyResumePoint(
-        { action: "replace", text, target_id: targetId },
-        { pointId: item.id }
-      );
-      return;
-    }
-    await applyResumePoint(
-      { action: "add", text, target_id: targetId || "" },
-      { pointId: item.id }
-    );
+    setPlacementNote("");
   }
 
   async function handleResumeDrop(event, targetId) {
@@ -868,14 +681,12 @@ export default function App() {
     setDragPayload(null);
     if (!payload?.text) return;
     if (payload.source === "resume") return;
-    if (pointOnResume(payload.text) && payload.kind !== "change") return;
-    const item = {
-      id: payload.id || payload.slot_id || payload.text,
-      kind: payload.kind,
-      slot_id: payload.slot_id || "",
-      text: payload.text,
-    };
-    await placeSuggestion(item, targetId);
+    if (pointOnResume(payload.text)) return;
+    if (targetId && !targetId.startsWith("bullet_")) {
+      setError("Drop on an experience bullet to replace it, or on blank preview space to append.");
+      return;
+    }
+    await applyResumePoint({ action: targetId ? "replace" : "add", text: payload.text, target_id: targetId });
   }
 
   async function handleRemoveDrop(event) {
@@ -887,42 +698,27 @@ export default function App() {
       if (prev.some((item) => item.text === payload.text)) return prev;
       return [...prev, { id: payload.slot_id, text: payload.text }];
     });
-    setPlacedPoints((prev) => {
-      const next = { ...prev };
-      for (const [id, placed] of Object.entries(next)) {
-        if (placed.slot_id === payload.slot_id) delete next[id];
-      }
-      return next;
-    });
-  }
-
-  async function commitEditedPoint(item) {
-    const placed = placedPoints[item.id];
-    const baseline = String(editBaseline[item.id] ?? placed?.text ?? "").trim();
-    const alreadyOnResume = Boolean(placed) || pointOnResume(baseline) || pointOnResume(item.text);
-    if (!alreadyOnResume) return;
-    const text = String(item.text || "").trim();
-    if (!text || text === baseline) return;
-    if (item.kind === "change" && item.slot_id) {
-      await applyResumePoint(
-        { action: "apply_line", text, target_id: item.slot_id },
-        { pointId: item.id }
-      );
-      return;
-    }
-    const targetId = placed?.slot_id
-      || resumeBullets.find((line) => String(line.text || "").trim() === baseline)?.slot_id
-      || resumeBullets.find((line) => String(line.text || "").trim() === String(placed?.text || "").trim())?.slot_id;
-    if (targetId) {
-      await applyResumePoint(
-        { action: "replace", text, target_id: targetId },
-        { pointId: item.id }
-      );
-    }
   }
 
   return (
     <div className="app">
+      {applyState?.session_id && !["idle", "stopped", "applied"].includes(applyState.status) && (
+        <ApplyChat key={applyState.session_id} state={applyState} provider={config?.ai_provider}
+          onUpdate={({state, applied}) => {
+            setApplyState(prev => prev?.session_id === state.session_id ? state : prev);
+            if (applied) {
+              setReviewFields(prev => {
+                const next = { ...prev };
+                delete next[applied.label];
+                return next;
+              });
+              if (state.questions?.includes(applied.label)) {
+                setApplyAnswers(prev => ({...prev, [applied.label]: applied.value}));
+              }
+            }
+          }}
+        />
+      )}
       <aside className="sidebar">
         <div className="brand">
           Job Search Studio
@@ -960,7 +756,7 @@ export default function App() {
               <h1>{VIEWS.find((v) => v[0] === view)?.[1]}</h1>
               <div className="muted">
                 {view === "fetch" && "Sign in to LinkedIn, fetch your Page 1 results, then score them against the uploaded resume. Click a job role to open it."}
-                {view === "review" && "Approve a JD to tailor the resume, edit a preview line or a suggested point, then select or drag points onto the resume. Drag points off if the preview goes over one page."}
+                {view === "review" && "Approve a JD to see suggestions. Check points to shortlist them, then drag each one to your chosen spot."}
                 {view === "tracker" && "Every stored job, JD snapshot, status, and saved resume path."}
                 {view === "settings" && "Switch AI providers, output paths, dealbreakers, and application profile fields."}
               </div>
@@ -1171,7 +967,7 @@ export default function App() {
                 className="btn"
                 disabled={!selectedId || !!busy}
                 onClick={() =>
-                  run("Tailoring resume", async () => {
+                  run("Preparing resume suggestions", async () => {
                     const result = await api.approveJd(selectedId);
                     if (result.mode === "paste") {
                       setPastePrompt(result.prompt);
@@ -1181,7 +977,7 @@ export default function App() {
                       setPdfStamp(Date.now());
                       if (result.suggestions?.mode === "paste") setSuggestPrompt(result.suggestions.prompt || "");
                       if (result.suggestions?.mode === "error") setError(result.suggestions.detail || "Suggestions could not be generated.");
-                      setNotice(`Tailored resume is ${result.result.pages} page. Review the formatted PDF, drag the points you want onto the resume, then click Approve Resume and save PDF.`);
+                      setNotice(`Resume preview ready. Review the formatted PDF, drag the points you want onto the resume, then click Approve Resume and save PDF.`);
                       suggestionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                     }
                     setDetail(await api.job(selectedId));
@@ -1215,6 +1011,7 @@ export default function App() {
                     const state = await api.apply(selectedId, { headless: false });
                     setApplyState(state);
                     setReviewFields({});
+                    setApplyAnswers({});
                     setApplyLiveStamp(state.live_stamp || Date.now());
                   })
                 }
@@ -1300,7 +1097,7 @@ export default function App() {
                     <div className="banner ok">This preview fits on one page.</div>
                   )}
                   <div className="banner placement-banner">
-                    {placementNote || "Select or drag a point to place it. Each suggestion card says where that point goes."}
+                    {placementNote || "Drop on a bullet to replace it or on blank preview space to append."}
                   </div>
                   {detailReady && detail?.tailored_resume && (
                     <div className="stack">
@@ -1322,7 +1119,7 @@ export default function App() {
                       />
                     </div>
                   )}
-                  <p className="muted">Click Edit on a resume line, including Professional Experience bullets, to change that text. Saving updates the Word file and this preview. Edit a suggested point if needed, then select it or drag it onto a resume line. The highlighted line is where it landed. Drag a bullet off the resume to remove it. The preview updates after each change.</p>
+                  <p className="muted">Click Edit on a resume line, including Professional Experience bullets, to change that text. Saving updates the Word file and this preview. Drag a bullet off the resume to remove it. The preview updates after each change.</p>
                   <ResumePreview
                     preview={detailReady ? detail?.tailored_resume || detail?.base_resume : null}
                     diff={detailReady ? detail?.job?.diff_json : null}
@@ -1466,19 +1263,18 @@ export default function App() {
 
             {selectedId && detailReady && detail?.tailored_resume && (
               <div className="card stack" ref={suggestionsRef}>
-                <h3>Suggested resume points</h3>
-                <p className="muted">
-                  These cards are full resume bullets taken from the job description. Edit a point if you want to change the wording, then select it or drag it onto the resume. Each card says where the point goes, and the preview highlights that line. Selecting a point keeps you on this list. JD tools that are not already on your resume stay in a separate group so you can add them only if you have hands-on experience.
-                </p>
-                <div className="banner placement-banner">
-                  {placementNote || "Select or drag a point to place it. Each card says where that point goes, and this page stays on the suggestions."}
-                </div>
+                <h3>Suggested resume points ({suggestedPoints.length + optionalPoints.length})</h3>
+                <p className="muted">Check points to shortlist them. Drag one at a time onto a bullet to replace it or onto blank preview space to append.</p>
+                {config?.ai_provider === "mock" && (
+                  <p className="banner">Offline mode uses templates and job description excerpts. Choose an AI provider in Settings for a longer list.</p>
+                )}
                 <button
                   className="btn secondary"
                   disabled={!!busy}
                   onClick={() =>
                     run("Loading suggestions", async () => {
                       const result = await api.suggestions(selectedId);
+                      if (result.suggestions?.mode === "error") throw new Error(result.suggestions.detail);
                       if (result.suggestions?.mode === "paste") {
                         setSuggestPrompt(result.suggestions.prompt || "");
                         setNotice("Copy the suggestions prompt into your AI chat, then paste the JSON reply below.");
@@ -1499,9 +1295,6 @@ export default function App() {
                 {optionalPoints.length > 0 && (
                   <div className="optional-points stack">
                     <h4>Additional JD-specific points — include if you have hands-on experience</h4>
-                    <p className="muted">
-                      These bullets use job-description tools that are not already on your resume. They are not added unless you select or drag one.
-                    </p>
                     {optionalPoints.map((item) => renderSuggestionCard(item))}
                   </div>
                 )}
@@ -1512,7 +1305,7 @@ export default function App() {
                       Copy suggestions prompt
                     </button>
                     <textarea
-                      placeholder='Paste JSON: {"changes":[...],"extra_points":[...]}'
+                      placeholder='Paste JSON: {"extra_points":[...],"optional_points":[...]}'
                       value={suggestJson}
                       onChange={(e) => setSuggestJson(e.target.value)}
                     />
@@ -1557,6 +1350,7 @@ export default function App() {
                   })}
                 </ol>
                 <p>{applyState.message}</p>
+                {applyState.decision && <small className="muted">Latest page decision · {applyState.decision}</small>}
                 {applyState.live_stamp ? (
                   <div className="stack">
                     <p className="muted">Live view of the application browser</p>
@@ -1572,9 +1366,18 @@ export default function App() {
                     Close apply browser
                   </button>
                 )}
+                {applyState.status === "paused" && applyState.wall === "wizard" && (
+                  <button className="btn teal" onClick={() =>
+                    run("Checking Next", async () => {
+                      const result = await api.applyChat({ session_id: applyState.session_id, message: "Next" });
+                      setApplyState(result.state);
+                      setNotice(result.reply);
+                    })
+                  } disabled={!!busy}>Next application step</button>
+                )}
                 {applyState.status === "paused" && (
                   <button className="btn teal" onClick={() => api.applyResume().then(setApplyState)}>
-                    {applyState.wall === "manual" ? "Resume" : "Resume after sign-in"}
+                    {["manual", "chat", "wizard"].includes(applyState.wall) ? "Resume" : "Resume after sign-in"}
                   </button>
                 )}
                 {applyState.status === "review" && (
@@ -1636,7 +1439,7 @@ export default function App() {
                 )}
                 {applyState.status === "questions" && (
                   <div className="stack">
-                    <p>The application asked something that is not in your profile or saved answers. Your reply is remembered for later applications.</p>
+                    <p>Skip optional questions for this application only. Saved answers can be reused on future applications.</p>
                     {(applyState.questions || []).map((question) => {
                       const detail = (applyState.question_fields || []).find((field) => field.question === question) || {};
                       const options = (detail.options && detail.options.length) ? detail.options : [];
@@ -1645,7 +1448,15 @@ export default function App() {
                       const nativeDate = detail.input_type === "date" || dateFormat === "YYYY-MM-DD";
                       return (
                         <div className="stack" key={question}>
-                          <div>{question}</div>
+                          <div className="choice-row">
+                            <span>{question}</span>
+                            {detail.required ? <span className="muted">Required by employer</span> :
+                              <button type="button" className="btn secondary" aria-pressed={applyAnswers[question] === null}
+                                onClick={() => setApplyAnswers(prev => ({...prev, [question]: prev[question] === null ? "" : null}))}>
+                                {applyAnswers[question] === null ? "Skipped · Undo" : "Skip this field"}
+                              </button>}
+                          </div>
+                          {applyAnswers[question] !== null && <>
                           {isDate && (
                             <p className="muted">Enter this date as {dateFormat}.</p>
                           )}
@@ -1676,18 +1487,22 @@ export default function App() {
                               placeholder={detail.placeholder || ""}
                             />
                           )}
+                          </>}
                         </div>
                       );
                     })}
                     <button
                       className="btn teal"
-                      disabled={(applyState.questions || []).some((question) => !(applyAnswers[question] || "").trim())}
+                      disabled={(applyState.questions || []).some((question) => applyAnswers[question] !== null && !(applyAnswers[question] || "").trim())}
                       onClick={() =>
-                        api.submitApplyAnswers(applyAnswers).then((state) => {
+                        api.submitApplyAnswers(
+                          Object.fromEntries(applyState.questions.filter(q => applyAnswers[q] !== null).map(q => [q, applyAnswers[q]])),
+                          applyState.questions.filter(q => applyAnswers[q] === null)
+                        ).then((state) => {
                           setApplyState(state);
                           setApplyAnswers({});
                           api.applyAnswers().then((body) => setSavedApplyAnswers(body.answers || {})).catch(() => {});
-                        })
+                        }).catch(err => setError(err.message))
                       }
                     >
                       Save answers and continue

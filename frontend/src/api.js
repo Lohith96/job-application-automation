@@ -54,7 +54,7 @@ export const api = {
   job: (id) => request(`/api/jobs/${id}`),
   refreshJobDescription: (id) => request(`/api/jobs/${id}/description`, { method: "POST" }),
   skip: (id) => request(`/api/jobs/${id}/skip`, { method: "POST" }),
-  approveJd: (id) => request(`/api/jobs/${id}/approve-jd`, { method: "POST" }),
+  approveJd: (id) => request(`/api/jobs/${id}/approve-jd?manual=true`, { method: "POST" }),
   pasteTailor: (id, json_text) =>
     request(`/api/jobs/${id}/paste-tailor`, {
       method: "POST",
@@ -93,15 +93,18 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  applyChat: (body) => request("/api/apply/chat", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }),
   applyStatus: () => request("/api/apply/status"),
   applyLiveScreenshot: (stamp) => `/api/apply/live-screenshot?v=${stamp || 0}`,
   applyResume: () => request("/api/apply/resume", { method: "POST" }),
   applyAnswers: () => request("/api/apply/answers"),
-  submitApplyAnswers: (answers) =>
+  submitApplyAnswers: (answers, skipped = []) =>
     request("/api/apply/answers", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ answers }),
+      body: JSON.stringify({ answers, skipped }),
     }),
   approveApplyReview: (fields) =>
     request("/api/apply/approve", {

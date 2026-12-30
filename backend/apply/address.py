@@ -243,8 +243,8 @@ def choice_options(page, field, hint=""):
             if (control.tagName === 'SELECT') return 'select';
             control.focus();
             if (control.getAttribute('aria-expanded') !== 'true') control.click();
-            const button = control.parentElement && control.parentElement.querySelector('button, [role=button], .rcmpaginatedselectbutton');
-            if (button && control.getAttribute('aria-expanded') !== 'true') button.click();
+            const button = control.parentElement && control.parentElement.querySelector('button[type=button].rcmpaginatedselectbutton, button[type=button][aria-haspopup=listbox]');
+            if (button && button !== control && control.getAttribute('aria-expanded') !== 'true') button.click();
             return control.matches('input:not([readonly])') ? 'editable' : 'popup';
         }""")
         if opened == "select":
@@ -272,14 +272,15 @@ def choice_options(page, field, hint=""):
             if options:
                 break
             if hint and attempt in {2, 8} and opened == "editable":
-                _node_call(client, current["address_node"], """function() {
+                focused = _node_call(client, current["address_node"], """function() {
                     const control = this.matches('input') ? this : (this.querySelector && this.querySelector('input'));
                     if (!control || control.readOnly || control.disabled) return false;
                     control.focus();
                     control.select();
-                    return true;
+                    return control.getRootNode().activeElement === control;
                 }""")
-                page.keyboard.insert_text(str(hint))
+                if focused:
+                    page.keyboard.insert_text(str(hint))
         try:
             page.keyboard.press("Escape")
         except BrowserError:
@@ -322,8 +323,8 @@ def _choose(page, field, value):
             }
             control.focus();
             if (control.getAttribute('aria-expanded') !== 'true') control.click();
-            const button = control.parentElement && control.parentElement.querySelector('button, [role=button], .rcmpaginatedselectbutton');
-            if (button && control.getAttribute('aria-expanded') !== 'true') button.click();
+            const button = control.parentElement && control.parentElement.querySelector('button[type=button].rcmpaginatedselectbutton, button[type=button][aria-haspopup=listbox]');
+            if (button && button !== control && control.getAttribute('aria-expanded') !== 'true') button.click();
             return control.matches('input:not([readonly])') ? 'editable' : 'popup';
         }""", value)
         if not outcome:
@@ -349,23 +350,6 @@ def _choose(page, field, value):
                             }""", owned)]
                 if len(options) == 1 and _click_option(client, page, options[0]["backendDOMNodeId"], value):
                     break
-                if not options:
-                    clicked = page.evaluate("""(wanted) => {
-                        const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                        const visible = (el) => {
-                            const style = window.getComputedStyle(el);
-                            if (style.display === 'none' || style.visibility === 'hidden') return false;
-                            const rect = el.getBoundingClientRect();
-                            return rect.width > 0 && rect.height > 0;
-                        };
-                        const nodes = [...document.querySelectorAll('[role=option], [role=menuitem], [role=listboxoption], li[role=option] a, li[role=option]')];
-                        const match = nodes.find((el) => visible(el) && clean(el.getAttribute('title') || el.innerText || el.textContent) === clean(wanted));
-                        if (!match) return false;
-                        match.click();
-                        return true;
-                    }""", value)
-                    if clicked:
-                        break
                 if attempt in (2, 11) and outcome == "editable":
                     focused = _node_call(client, field["address_node"], """function() {
                         if (!this.isConnected || this.disabled || this.readOnly) return false;

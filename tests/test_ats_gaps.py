@@ -123,3 +123,22 @@ def test_refine_drops_duplicate_ids_and_repeated_monitoring_points(fixture_resum
     assert len(ids) == len(set(ids))
     monitoring = [text for text in texts if "monitoring" in text.lower() and "observability" in text.lower()]
     assert len(monitoring) <= 1
+
+
+def test_model_bullets_take_priority_over_jd_templates(fixture_resume):
+    parsed = parse_resume(fixture_resume)
+    slots = parsed.payload_slots()
+    extra = "Automate deployment validation with smoke tests to catch failed releases before promoting builds to production."
+    optional = "Configure Node.js service health checks to detect unresponsive application instances during rolling deployments."
+    refined = refine_suggestions(
+        {
+            "extra_points": [{"id": "extra_1", "text": extra}],
+            "optional_points": [{"id": "optional_1", "text": optional}],
+        },
+        slots,
+        CLICKHOUSE_JD,
+        original=slots,
+        allowed_ids={slot.id for slot in parsed.slots},
+    )
+    assert [item["text"] for item in refined["extra_points"]] == [extra]
+    assert [item["text"] for item in refined["optional_points"]] == [optional]

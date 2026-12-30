@@ -36,13 +36,15 @@ def test_suggestions_keep_and_replace_update_the_docx(fixture_resume, tmp_path):
             "status": "new",
         }
     )
-    tailored = client.post("/api/jobs/999201/approve-jd")
+    tailored = client.post("/api/jobs/999201/approve-jd?manual=true")
     assert tailored.status_code == 200, tailored.text
     suggestions = tailored.json()["suggestions"]
     assert suggestions["mode"] == "auto"
     assert suggestions["extra_points"]
     extra = suggestions["extra_points"][0]
-    replace_id = extra["suggested_replace_id"]
+    assert "suggested_replace_id" not in extra
+    assert tailored.json()["result"]["diff"]["changed"] == 0
+    replace_id = parse_resume(fixture_resume).payload_slots()["bullets"][0]["id"]
     before = client.get("/api/jobs/999201").json()
     original_extra_target = next(
         line["text"] for line in before["tailored_resume"]["paragraphs"] if line.get("slot_id") == replace_id
@@ -348,3 +350,50 @@ def test_preview_line_edit_updates_docx_preview_and_page_count(fixture_resume, t
         json={"action": "edit_line", "text": "CHANGED HEADING", "target_id": f"para_{heading['index']}"},
     )
     assert blocked.status_code == 400
+
+
+def test_offline_duties_beyond_ten_remain_unassigned(fixture_resume):
+    from backend.ai.adapter import AIAdapter
+    from backend.suggestions import generate_suggestions
+
+    jd = """Design disaster recovery plans for geographically distributed cloud services.
+Build reusable deployment pipelines with automatic rollback checks.
+Maintain centralized dashboards for customer support response times.
+Implement encryption controls for confidential data stored in databases.
+Automate routine certificate renewal across internal application gateways.
+Monitor resource utilization and adjust compute capacity for peak demand.
+Document on-call procedures for handling critical production outages.
+Collaborate with network engineers to troubleshoot connectivity issues.
+Optimize database indexes for high volume transaction processing.
+Review source code for adherence to internal development standards.
+Develop integration tests for asynchronous message delivery failures.
+Configure identity federation to replace long-lived service credentials."""
+    parsed = parse_resume(fixture_resume)
+    result = generate_suggestions(
+        slots=parsed.payload_slots(), jd_text=jd, adapter=AIAdapter("mock"),
+        allowed_ids={slot.id for slot in parsed.slots},
+    )
+    points = result["optional_points"]
+    assert set(jd.splitlines()) <= {point["text"] for point in points}
+    assert len({point["id"] for point in points}) == len(points)
+    assert all("suggested_replace_id" not in point for point in points)
+
+
+def test_offline_platform_metrics_and_specialized_options():
+    from backend.ai.adapter import AIAdapter
+    from backend.suggestions import generate_suggestions
+
+    slots = {"bullets": [{"id": "bullet_1", "text":
+        "Automate 82% of infrastructure provisioning with Terraform modules, cutting setup time by 42%."}]}
+    jd = """Infrastructure as Code using Terraform. Kubernetes (EKS, Docker, Helm, Flux).
+    CICD, particularly using Gitlab. Observability using LTGM (Grafana, Loki, Mimir/Prometheus, Tempo).
+    User experiences for self-service. Cloud control plane. Enterprise governance frameworks.
+    Python and/or Go for microservices. Modern authentication and authorization.
+    Linux, networking and load balancing. Experience using AI from a productivity standpoint."""
+    result = generate_suggestions(slots=slots, jd_text=jd, adapter=AIAdapter("mock"), allowed_ids={"bullet_1"})
+    main = result["extra_points"][0]["text"]
+    assert "82%" in main and "42%" in main
+    options = result["optional_points"]
+    assert len(options) == 10
+    assert all(any(term in item["text"] for item in options) for term in ("Flux CD", "GitLab", "Mimir", "OAuth"))
+    assert all("%" not in item["text"] for item in options)
