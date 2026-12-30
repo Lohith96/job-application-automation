@@ -5,6 +5,7 @@ from typing import Any
 
 from playwright.sync_api import Page
 
+from .address import address_key, country_option
 from .easy_apply import choose_option, parse_date_value
 
 NEXT_BUTTON = "[data-automation-id='pageFooterNextButton'], [data-automation-id='bottom-navigation-next-button']"
@@ -247,7 +248,8 @@ def fill_dropdown(page: Page, field: dict[str, Any], value: str) -> bool:
         except Exception:
             pass
         options = _option_texts(page)
-    chosen = choose_option(value, options or list(field.get("options") or []))
+    choose = country_option if address_key(field.get("label", "")) == "country" else choose_option
+    chosen = choose(value, options or list(field.get("options") or []))
     if not chosen:
         _close_dropdown(page, button.first)
         return False
