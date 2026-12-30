@@ -148,6 +148,7 @@ textarea { min-height: 110px; resize: vertical; }
   padding: 2px 8px;
   font-size: 12px;
   background: #efe6d6;
+  color: #33291d;
   margin: 0 6px 6px 0;
   max-width: 100%;
   white-space: normal;
@@ -253,18 +254,11 @@ textarea { min-height: 110px; resize: vertical; }
   background: white;
   cursor: grab;
 }
-.drag-card.selected { border-color: var(--teal); background: #eef7f4; }
-.drag-card textarea {
-  min-height: 72px;
-  width: 100%;
-  cursor: text;
-}
-.point-destination {
-  margin: 0;
-  color: var(--navy);
-  font-size: 13px;
-  font-weight: 600;
-}
+.drag-card.selected { border: 1px solid var(--teal); background: #eef7f4; color: #104e48; }
+.suggestion-point input { accent-color: var(--teal); }
+.suggestion-point { display: flex; align-items: flex-start; gap: 12px; line-height: 1.5; }
+.suggestion-point input { flex: none; width: 18px; height: 18px; margin: 3px 0 0; cursor: pointer; }
+.suggestion-point span { user-select: none; }
 .placement-banner {
   background: #eef7f4;
   color: var(--navy);
@@ -292,7 +286,7 @@ textarea { min-height: 110px; resize: vertical; }
   color: var(--danger);
   font-weight: 700;
 }
-.suggestion textarea, .drag-card textarea { min-height: 96px; }
+.suggestion textarea { min-height: 96px; }
 .optional-points {
   margin-top: 8px;
   padding-top: 8px;
@@ -312,6 +306,7 @@ textarea { min-height: 110px; resize: vertical; }
   padding: 10px 12px;
   border-radius: 10px;
   background: #efe6d6;
+  color: #33291d;
   margin-bottom: 12px;
 }
 
@@ -396,6 +391,7 @@ textarea:focus-visible,
   border-radius: 999px;
   padding: 4px 10px;
   background: #efe6d6;
+  color: #33291d;
 }
 
 .banner {
@@ -490,6 +486,24 @@ th {
     --shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
   }
   input, select, textarea, .drag-card, .resume-drop-line { background: #151b24; color: var(--ink); }
+  .drag-card.selected, .resume-drop-line.landed, .resume-line.changed, .diff-insert,
+  .badge.ok, .status-applied, .stepper li.done .dot {
+    background: #123b3b;
+    color: #adfff0;
+  }
+  .banner, .off-resume, .status-paused, .status-review {
+    background: #382d1e;
+    color: #ffe2ab;
+  }
+  .banner.placement-banner, .banner.ok { background: #123b3b; color: #adfff0; }
+  .banner.error, .banner.page-warning, .diff-delete, .badge.bad,
+  .status-error, .status-stopped { background: #49262f; color: #ffd2d6; }
+  .drop-target.over, .resume-drop-line.over, .off-resume.over {
+    background: #203554;
+    color: #e2edff;
+  }
+  .stepper li.current .dot { color: #102239; }
+  .suggestion-point input { color-scheme: dark; }
   .btn.secondary { background: #2a3340; color: var(--ink); }
   .score, .badge, .status-pill, .stepper .dot { background: #2a3340; }
   th { background: #222b36; }
@@ -504,3 +518,18 @@ th {
   .stepper { flex-wrap: wrap; }
   .stepper li { flex: 1 1 40%; }
 }
+
+.chat-launch, .application-chat {
+  position: fixed; bottom: 18px; right: 18px; z-index: 50;
+  box-shadow: 0 12px 36px #0003;
+}
+.application-chat.card {
+  width: min(420px, calc(100vw - 36px)); max-height: calc(100dvh - 36px);
+  background: var(--paper); overflow: auto; gap: 12px; overflow-wrap: anywhere;
+}
+.application-chat .row { justify-content: space-between; }
+.application-chat form input { flex: 1; min-width: 140px; }
+.chat-log { overflow-y: auto; max-height: 32vh; min-height: 100px; }
+.chat-log p { margin: 4px 0 10px; padding: 10px; background: var(--bg); border-radius: 10px; }
+.chat-log .chat-you { margin-left: 32px; background: #155955; color: white; }
+.chat-preview { border-left: 3px solid var(--teal); padding-left: 10px; }

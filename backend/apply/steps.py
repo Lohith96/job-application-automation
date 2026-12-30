@@ -5,6 +5,8 @@ from playwright.sync_api import Error as BrowserError
 
 NEXT = re.compile(r"^next(?: step)?$", re.I)
 FINAL = re.compile(r"^(?:submit(?: (?:my |the )?application)?|send application)$", re.I)
+REVIEW_APPLY = re.compile(r"^apply$", re.I)
+REVIEW_CLOSE = re.compile(r"^close$", re.I)
 
 
 def requests_next(message):
@@ -119,11 +121,32 @@ def controls(page, pattern):
     return accessible_next(page) if not matches and pattern is NEXT else matches
 
 
+def review_apply_control(page):
+    """SuccessFactors review uses Apply beside Close. That is the final control, not a start-application button."""
+    if controls(page, NEXT):
+        return None
+    apply_buttons = controls(page, REVIEW_APPLY)
+    close_buttons = controls(page, REVIEW_CLOSE)
+    if len(apply_buttons) != 1 or len(close_buttons) != 1:
+        return None
+    try:
+        text = (page.inner_text("body") or "").lower()
+    except BrowserError:
+        return None
+    if "apply now" in text and "profile information" not in text:
+        return None
+    if not re.search(r"profile information|additional information|diversity information", text):
+        return None
+    return apply_buttons[0]
+
+
 def final_control(page):
     if controls(page, NEXT):
         return None
     buttons = controls(page, FINAL)
-    return buttons[0] if len(buttons) == 1 else None
+    if len(buttons) == 1:
+        return buttons[0]
+    return review_apply_control(page)
 
 
 def step_signature(page):

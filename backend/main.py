@@ -52,7 +52,7 @@ from .settings_store import (
     save_env_keys,
     save_profile,
 )
-from .suggestions import apply_resume_point, apply_suggestion_choices, generate_suggestions, suggestion_prompt
+from .suggestions import apply_resume_point, apply_suggestion_choices, generate_suggestions, prepare_manual_preview, suggestion_prompt
 from .tailor import TailorError, preview_payload, tailor_resume
 
 ensure_data_dirs()
@@ -596,19 +596,21 @@ def refresh_job_description(job_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/jobs/{job_id}/approve-jd")
-def approve_jd(job_id: str) -> dict[str, Any]:
+def approve_jd(job_id: str, manual: bool = False) -> dict[str, Any]:
     job = ensure_job_description(job_id)
     base = current_resume_path()
     _require_api_key_if_needed()
     update_job(job_id, status="approved_jd", reviewed_at=utcnow())
-    adapter = get_adapter()
     try:
-        result = tailor_resume(
-            base_docx=base,
-            job_id=job_id,
-            jd_text=job["jd_snapshot"],
-            adapter=adapter,
-        )
+        if manual:
+            result = prepare_manual_preview(base, job_id)
+        else:
+            result = tailor_resume(
+                base_docx=base,
+                job_id=job_id,
+                jd_text=job["jd_snapshot"],
+                adapter=get_adapter(),
+            )
     except PasteRequired as exc:
         parsed = parse_resume(base)
         payload = build_tailor_payload(parsed.payload_slots(), job["jd_snapshot"])
@@ -931,6 +933,24 @@ def apply_status() -> dict[str, Any]:
     return ENGINE.snapshot()
 
 
+class ApplyChatRequest(BaseModel):
+    session_id: str
+    message: str = Field(default="", max_length=1500)
+    token: str = ""
+    remember: bool = False
+
+
+@app.post("/api/apply/chat")
+def apply_chat(body: ApplyChatRequest) -> dict[str, Any]:
+    try:
+        result = ENGINE.chat.ask(body.session_id, body.message.strip(), body.token, body.remember)
+        return {**result, "state": ENGINE.snapshot()}
+    except (ValueError, TimeoutError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, "Could not complete the request. Check the browser and provider settings.") from exc
+
+
 @app.post("/api/apply/resume")
 def apply_resume() -> dict[str, Any]:
     return ENGINE.resume_after_user()
@@ -938,6 +958,7 @@ def apply_resume() -> dict[str, Any]:
 
 class ApplyAnswersRequest(BaseModel):
     answers: dict[str, str]
+    skipped: list[str] | None = None
 
 
 @app.get("/api/apply/answers")
@@ -950,7 +971,7 @@ def apply_answers() -> dict[str, Any]:
 @app.post("/api/apply/answers")
 def submit_apply_answers(body: ApplyAnswersRequest) -> dict[str, Any]:
     try:
-        return ENGINE.submit_answers(body.answers)
+        return ENGINE.submit_answers(body.answers, body.skipped)
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1057,7 +1078,7 @@ if FRONTEND_DIST.exists():
         if full_path and file_path.exists() and file_path.is_file():
             return FileResponse(file_path)
         if index.exists():
-            return FileResponse(index)
+            return FileResponse(index, headers={"Cache-Control": "no-cache"})
         return HTMLResponse("<h1>Frontend is not built</h1>", status_code=503)
 else:
 

@@ -15,7 +15,7 @@ def answers_path() -> Path:
 
 def normalize_question(question: str) -> str:
     text = re.sub(r"\s+", " ", (question or "").strip().lower())
-    return text.strip(" ?:.")
+    return text.strip(" ?:. *")
 
 
 def load_answers() -> dict[str, str]:

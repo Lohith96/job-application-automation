@@ -170,6 +170,7 @@ class ApplyEngine:
         self._resume_path: str = ""
         self._jd: str = ""
         self._answers: dict[str, str] = {}
+        self._skipped: set[str] = set()
         self._review_approved = False
         self._review_edits: dict[str, str] = {}
         self._headed = True
@@ -261,6 +262,7 @@ class ApplyEngine:
         self._resume_path = resume_path
         self._jd = jd_text
         self._answers = answers or {}
+        self._skipped.clear()
         self._verify_asked = {}
         self._wd_options = {}
         self._choice_options = {}
@@ -310,7 +312,10 @@ class ApplyEngine:
         self._resume_event.set()
         return self.snapshot()
 
-    def submit_answers(self, answers: dict[str, str]) -> dict[str, Any]:
+    def _is_skipped(self, label: str) -> bool:
+        return normalize_question(label or "") in self._skipped
+
+    def submit_answers(self, answers: dict[str, str], skipped: list[str] | None = None) -> dict[str, Any]:
         if self.state.status != "questions" or self.chat.lock.locked():
             raise RuntimeError("Wait for pending corrections and application questions.")
         cleaned = {
@@ -318,9 +323,19 @@ class ApplyEngine:
             for question, answer in (answers or {}).items()
             if str(answer).strip() and not self._placeholder_answer(str(answer))
         }
-        if not cleaned:
-            raise RuntimeError("Enter an answer for each question")
-        remember_answers({k: v for k, v in cleaned.items() if self.chat.temporary.get(k) != v})
+        skip = set(skipped or [])
+        if not skip.issubset(self.state.questions) or skip.intersection(cleaned):
+            raise RuntimeError("The questions changed. Check the current fields.")
+        blocked = [f["question"] for f in self.state.question_fields
+                   if f["question"] in skip and f.get("required")]
+        if blocked:
+            raise RuntimeError("The employer requires an answer for " + ", ".join(blocked))
+        if not cleaned and not skip:
+            raise RuntimeError("Answer or skip each question")
+        self._skipped.update(map(normalize_question, skip))
+        self._skipped.difference_update(map(normalize_question, cleaned))
+        if cleaned:
+            remember_answers({k: v for k, v in cleaned.items() if self.chat.temporary.get(k) != v})
         self._answers.update(cleaned)
         self._resume_event.set()
         self._set(
@@ -946,6 +961,9 @@ class ApplyEngine:
                 except Exception:
                     label_text = ""
                 hay = f"{ident} {label_text}".lower()
+                if self._skipped and any(self._is_skipped(part) for part in
+                                         (label_text, self._question_label(el), el.get_attribute("aria-label"), el.get_attribute("name"))):
+                    continue
                 if any(address_key(part) in managed_regions for part in (label_text, el.get_attribute("aria-label") or "", el.get_attribute("name") or "")):
                     continue
                 if el.get_attribute("role") == "combobox" or el.get_attribute("aria-autocomplete") in {"list", "both"}:
@@ -984,7 +1002,7 @@ class ApplyEngine:
         for sel in page.locator("select").all():
             try:
                 name = ((sel.get_attribute("name") or "") + (sel.get_attribute("id") or "")).lower()
-                if "sponsor" in name:
+                if "sponsor" in name and not self._is_skipped(self._question_label(sel)):
                     sel.select_option(label=re.compile(sponsorship, re.I))
             except Exception:
                 pass
@@ -1728,6 +1746,8 @@ class ApplyEngine:
         if fields is None:
             fields = self._read_easy_apply_fields(page)
         for f in fields:
+            if self._is_skipped(f.get("label")) and not self._field_must_be_answered(f):
+                continue
             if f.get("managed_choice") and f.get("expanded"):
                 return f"Finish selecting {f['label']} before continuing."
             if (address_key(f.get("label", "")) == "state" and f.get("managed_choice")
@@ -1739,7 +1759,11 @@ class ApplyEngine:
             return "Required address fields still empty: " + ", ".join(missing)
         text = self._page_body_text(page)
         if not fields and re.search(r"(?m)^\s*\d+\.\s*profile information\s*\*?\s*$", text):
-            return "I can see Profile Information but cannot read its fields. Check the form in the browser before continuing."
+            visible = self._review_summary_fields(page)
+            if visible:
+                fields = visible
+            else:
+                return "I can see Profile Information but cannot read its fields. Check the form in the browser before continuing."
         keys = {address_key(f.get("label", "")) for f in fields}
         for label in re.findall(r"(?im)^\s*(address line 1|city|zip/postal code)\s*\*", text):
             if address_key(label) not in keys:
@@ -2275,7 +2299,57 @@ class ApplyEngine:
                         target["value"] = item["value"]
                 elif in_application_form(page, item) or item.get("required"):
                     prepared.append(item)
+        prepared.extend(self._review_summary_fields(page, prepared))
         return prepared
+
+    def _review_summary_fields(self, page: Page, existing: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """Read label/value pairs shown as text on a review page."""
+        known = {normalize_question(str(field.get("label") or "")) for field in (existing or [])}
+        try:
+            body = (page.inner_text("body") or "").lower()
+        except Exception:
+            body = ""
+        if not re.search(r"profile information|additional information|diversity information", body):
+            return []
+        try:
+            rows = page.evaluate(
+                """() => {
+                  const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+                  const lines = String(document.body && document.body.innerText || '').split(/\\n+/).map(clean).filter(Boolean);
+                  const skip = /^(edit|apply|close|next|previous|back|resume|show fields|what is missing\\??)$/i;
+                  const heading = /^(diversity information|supporting documentation|uploaded cover letter|\\d+\\.\\s+)/i;
+                  const labelLike = (text) => /[:?*]$/.test(text) || /^(what|which|have|are|do|notice|salary|currency|home phone)\\b/i.test(text);
+                  const fields = [];
+                  for (let i = 0; i < lines.length - 1; i += 1) {
+                    const label = lines[i];
+                    const value = lines[i + 1];
+                    if (!labelLike(label) || skip.test(label) || heading.test(label)) continue;
+                    if (!value || skip.test(value) || heading.test(value) || labelLike(value)) continue;
+                    if (label.length > 180 || value.length > 180) continue;
+                    fields.push({
+                      kind: 'text',
+                      label: label.replace(/[:*]+$/g, '').trim(),
+                      value,
+                      required: /\\*/.test(label),
+                      review: true,
+                    });
+                    i += 1;
+                  }
+                  return fields;
+                }"""
+            ) or []
+        except Exception:
+            return []
+        fields = []
+        for row in rows:
+            label = str(row.get("label") or "").strip()
+            value = str(row.get("value") or "").strip()
+            key = normalize_question(label)
+            if not label or not value or key in known or self._placeholder_answer(value):
+                continue
+            known.add(key)
+            fields.append(self._with_question_format(row))
+        return fields
 
     def _workday_fields(self, page: Page) -> list[dict[str, Any]]:
         items = []
@@ -2460,6 +2534,10 @@ class ApplyEngine:
     def _unanswered_required_fields(self, page: Page) -> list[dict[str, Any]]:
         pending: list[dict[str, Any]] = []
         for field in self._read_easy_apply_fields(page):
+            if self._is_skipped(field.get("label")):
+                if self._field_must_be_answered(field) or self._field_rejected(page, field):
+                    pending.append(field)
+                continue
             label = str(field.get("label") or "").strip()
             if self._saved_choice_missing(field):
                 pending.append(field)
@@ -2547,6 +2625,8 @@ class ApplyEngine:
         if not wanted or not current or field.get("expanded") or self._placeholder_answer(current):
             return False
         if current == wanted or current.casefold() == wanted.casefold():
+            return True
+        if self._numeric_answer_matches(field, current, wanted):
             return True
         if self._equivalent_choice_answer(field, current, wanted):
             return True
@@ -2736,6 +2816,8 @@ class ApplyEngine:
             return False
 
     def _fill_easy_apply_field(self, page: Page, field: dict[str, Any], value: str) -> bool:
+        if self._is_skipped(field.get("label")):
+            return False
         result = self._fill_easy_apply_field_once(page, field, value)
         if field.get("managed_choice") or self._is_choice_field(field) or not value or self._repairing or self._ai_provider() in {"paste", ""}:
             return result
@@ -2766,6 +2848,18 @@ class ApplyEngine:
             return match.group(0).replace(",", "") if match else ""
         return text
 
+    def _numeric_answer_matches(self, field: dict[str, Any], current: str, known: str) -> bool:
+        label = str(field.get("label") or "").lower()
+        if not any(token in label for token in ("notice", "salary", "compensation")):
+            return False
+
+        def number(text: str):
+            match = re.search(r"\d+(?:\.\d+)?", str(text or "").replace(",", ""))
+            return float(match.group(0)) if match else None
+
+        left, right = number(current), number(known)
+        return left is not None and right is not None and left == right
+
     def _equivalent_choice_answer(self, field: dict[str, Any], current: str, known: str) -> bool:
         label = str(field.get("label") or "").lower()
         if "veteran" not in label:
@@ -2786,9 +2880,13 @@ class ApplyEngine:
         return not_veteran(current) and not_veteran(known)
 
     def _fill_easy_apply_field_once(self, page: Page, field: dict[str, Any], value: str) -> bool:
+        if self._is_skipped(field.get("label")):
+            return False
         value = self._typed_answer(field, value)
         if not value:
             return False
+        if field.get("review"):
+            return bool(str(field.get("value") or "").strip())
         if self._field_holds_intended_value(field, value):
             return True
         if field.get("workday"):
@@ -3224,6 +3322,9 @@ class ApplyEngine:
         held: list[dict[str, Any]] = []
         for field in pending_fields:
             label = str(field.get("label") or "")
+            if self._is_skipped(label):
+                held.append(field)
+                continue
             saved = str(self._answers.get(label) or "").strip() or remembered_answer(label)
             if address_key(label):
                 held.append(field)
@@ -3263,12 +3364,16 @@ class ApplyEngine:
         }
         for question in pending:
             field = dict(live_by_label.get(normalize_question(question)) or by_label.get(normalize_question(question), {}))
+            required = self._field_must_be_answered(field) or self._field_rejected(page, field)
+            if self._is_skipped(question) and not required:
+                continue
             if self._is_choice_field(field) and not self._listed_choice_options(field):
                 field["options"] = self._read_page_choice_options(page, field)
             inspected = self._inspect_question_format({"label": question, **field})
             details.append(
                 {
                     "question": question,
+                    "required": required,
                     "kind": inspected.get("kind") or "text",
                     "options": inspected.get("options") or [],
                     "format": inspected.get("format") or "",
@@ -3276,10 +3381,13 @@ class ApplyEngine:
                     "placeholder": inspected.get("placeholder") or "",
                 }
             )
+        pending = [item["question"] for item in details]
+        if not pending:
+            return
         self._resume_event.clear()
         self._set(
             status="questions",
-            message="Answer these application questions. The app will remember them for later applications.",
+            message="Answer or skip each question. Only answers are remembered for later applications.",
             questions=pending,
             question_fields=details,
             wall=None,
@@ -3364,6 +3472,8 @@ class ApplyEngine:
         return True
 
     def _known_easy_apply_answer(self, field: dict[str, Any], profile: dict[str, Any]) -> str:
+        if self._is_skipped(field.get("label")):
+            return ""
         label = str(field.get("label") or "").strip()
         hay = " ".join(
             part
@@ -3416,6 +3526,10 @@ class ApplyEngine:
         pending: list[dict[str, Any]] = []
         resume_step = "resume" in self._easy_apply_text(page).lower()
         for field in self._read_easy_apply_fields(page):
+            if self._is_skipped(field.get("label")):
+                if self._field_must_be_answered(field) or self._field_rejected(page, field):
+                    pending.append(field)
+                continue
             label = str(field.get("label") or "").strip()
             if not label:
                 continue
@@ -3529,7 +3643,8 @@ class ApplyEngine:
             refreshed: list[dict[str, Any]] = []
             for field in pending_fields:
                 label = str(field.get("label") or "").strip()
-                refreshed.append(current_fields.get(normalize_question(label), field))
+                if not self._is_skipped(label):
+                    refreshed.append(current_fields.get(normalize_question(label), field))
             pending_fields = refreshed
             self._fill_saved_answers(page, pending_fields)
             self._verify_filled_fields(page)
@@ -3679,7 +3794,8 @@ class ApplyEngine:
             refreshed: list[dict[str, Any]] = []
             for field in pending_fields:
                 label = str(field.get("label") or "").strip()
-                refreshed.append(current_fields.get(normalize_question(label), field))
+                if not self._is_skipped(label):
+                    refreshed.append(current_fields.get(normalize_question(label), field))
             pending_fields = [
                 field
                 for field in refreshed
@@ -3983,6 +4099,7 @@ class ApplyEngine:
         snapshot = self._page_snapshot(page)
         payload = {
             "task": "decide_apply_page",
+            "skipped_fields_do_not_fill_or_ask": sorted(self._skipped),
             "goal": goal,
             "url": snapshot["url"],
             "page": snapshot["text"],
@@ -4084,6 +4201,8 @@ class ApplyEngine:
         for field in fields or list(live.values()):
             label = str(field.get("label") or "").strip()
             current = live.get(normalize_question(label), field)
+            if current.get("review"):
+                continue
             known = self._known_easy_apply_answer(current, profile)
             if not known:
                 continue
@@ -4109,6 +4228,8 @@ class ApplyEngine:
                 continue
             label = str(item.get("label") or "").strip()
             field = live.get(normalize_question(label))
+            if self._is_skipped(label):
+                continue
             if not field:
                 continue
             expected = self._safe_verified_value(field, str(item.get("expected") or ""))
@@ -4123,6 +4244,8 @@ class ApplyEngine:
         local_bad = self._locally_invalid_fields(page)
         for field in local_bad:
             label = str(field.get("label") or "")
+            if self._is_skipped(label):
+                continue
             known = self._known_value_for_label(label, field)
             if str(field.get("kind") or "") == "date":
                 known = format_date_value(str(field.get("value") or known), str(field.get("format") or "YYYY-MM-DD")) or known
@@ -4228,6 +4351,8 @@ class ApplyEngine:
                 return False
             if any(word in target.lower() for word in ("next", "continue", "review")) and self._unanswered_required_fields(page):
                 return False
+            if re.fullmatch(r"apply", target, re.I) and final_control(page) is not None:
+                return False
             self._set(status="opening", message=f"AI chose to click {target}")
             return self._click_named_control(page, target)
         if action == "fill":
@@ -4248,6 +4373,8 @@ class ApplyEngine:
             return True
         if action == "ask_user":
             label = str(decision.get("target") or decision.get("field") or "").strip()
+            if self._is_skipped(label):
+                return False
             live = self._read_easy_apply_fields(page)
             chosen = [field for field in live if normalize_question(str(field.get("label") or "")) == normalize_question(label)]
             if len(chosen) == 1 and chosen[0].get("managed_choice"):
@@ -4470,6 +4597,8 @@ class ApplyEngine:
         wanted = str(label or "").strip()
         if not wanted or re.search(r"submit|send application|finish|confirm and apply|complete application", wanted, re.I):
             return False
+        if re.fullmatch(r"apply", wanted, re.I) and final_control(page) is not None:
+            return False
         if NEXT.fullmatch(wanted):
             if self._unanswered_required_fields(page) or self._visible_wall(page) or self._address_blocker(page):
                 return False
@@ -4496,17 +4625,11 @@ class ApplyEngine:
             value = self._safe_fix_value(field, str(decision.get("value") or ""))
             if not value:
                 return False
-            if "location" in field.lower() or "city" in field.lower():
-                box = page.locator("[role='combobox']").first
-                try:
-                    if box.count():
-                        self._write_value(box, value)
-                        self._choose_autocomplete_option(page, box, value)
-                        return True
-                except Exception:
-                    return False
-            self._fill_profile(page)
-            return True
+            matches = [item for item in self._read_easy_apply_fields(page)
+                       if normalize_question(item.get("label", "")) == normalize_question(field)]
+            if len(matches) != 1 or self._is_skipped(field) or matches[0].get("review"):
+                return False
+            return self._fill_easy_apply_field(page, matches[0], value)
         if action == "click":
             return self._click_named_control(page, str(decision.get("click") or ""))
         if action == "ask_user":

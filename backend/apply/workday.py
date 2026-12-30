@@ -251,32 +251,22 @@ def fill_dropdown(page: Page, field: dict[str, Any], value: str) -> bool:
     if not chosen:
         _close_dropdown(page, button.first)
         return False
-    clicked = False
-    for selector in ("[role=option]", "[data-automation-id=promptOption]"):
-        loc = page.locator(selector)
-        for i in range(loc.count()):
-            item = loc.nth(i)
-            try:
-                if not item.is_visible():
-                    continue
-                text = re.sub(r"\s+", " ", (item.inner_text() or "").strip())
-            except Exception:
-                continue
-            if text == chosen:
-                try:
-                    item.click(timeout=3000)
-                    clicked = True
-                    break
-                except Exception:
-                    continue
-        if clicked:
-            break
-    page.wait_for_timeout(120)
+    options = page.locator("[role=option], [data-automation-id=promptOption]")
+    matches = [item for item in options.all() if item.is_visible()
+               and " ".join(item.inner_text().split()) == chosen]
+    if len(matches) != 1:
+        _close_dropdown(page, button.first)
+        return False
     try:
-        current = re.sub(r"\s+", " ", (button.first.inner_text() or "").strip())
+        matches[0].click(timeout=3000)
+        for _ in range(12):
+            page.wait_for_timeout(120)
+            current = " ".join(button.first.inner_text(timeout=500).split())
+            if current == chosen and button.first.get_attribute("aria-expanded") != "true":
+                return True
     except Exception:
-        current = ""
-    return bool(clicked and current and current != "Select One")
+        return False
+    return False
 
 
 def fill_multiselect(page: Page, field: dict[str, Any], value: str) -> bool:

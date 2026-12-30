@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,24 @@ def suggestion_prompt(slots: dict[str, Any], jd_text: str, original: dict[str, A
     return build_suggest_prompt(build_suggest_payload(slots, jd_text, original=original))
 
 
+def _offline_duties(jd_text: str) -> list[dict[str, str]]:
+    """Keep action-led JD sentences as unverified options in offline mode."""
+    points = []
+    for sentence in re.split(r"[\n•]+|(?<=[.;])\s+", jd_text):
+        text = re.sub(r"^\s*(?:[-*–—]|\d+[.)])?\s*", "", sentence).strip().rstrip(".;")
+        if not 55 <= len(text) <= 300 or re.search(r"\d%|https?://|@", text):
+            continue
+        if re.match(
+            r"^(?:Design|Build|Develop|Maintain|Manage|Implement|Automate|Integrate|Configure|"
+            r"Deploy|Monitor|Optimize|Troubleshoot|Support|Collaborate|Create|Establish|"
+            r"Improve|Standardize|Migrate|Lead|Work|Partner|Ensure|Perform|Test|Document|"
+            r"Enable|Deliver|Architect|Secure|Review|Analyze|Resolve|Enforce|Define|Operate)\b",
+            text, re.I,
+        ):
+            points.append({"text": text[0].upper() + text[1:] + "."})
+    return points
+
+
 def generate_suggestions(
     *,
     slots: dict[str, Any],
@@ -43,6 +63,8 @@ def generate_suggestions(
         except PasteRequired:
             raise
         validated = validate_suggestions_json(raw, allowed_ids)
+        if getattr(adapter, "provider", None) == "mock":
+            validated["optional_points"].extend(_offline_duties(jd_text))
     return refine_suggestions(
         validated,
         slots,
@@ -65,6 +87,15 @@ def _result_payload(base_docx: Path, tailored_path: Path, job_id: str, pages: in
         "history": [{"iteration": 0, "pages": pages, "action": "preview"}],
         "over_page": pages > 1,
     }
+
+
+def prepare_manual_preview(base_docx: Path, job_id: str) -> dict[str, Any]:
+    with _RESUME_EDIT_LOCK:
+        tailored_path = _working_docx(job_id)
+        if not tailored_path.exists():
+            shutil.copyfile(base_docx, tailored_path)
+        pdf, pages = render_and_count(tailored_path, _working_pdf(job_id))
+        return _result_payload(base_docx, tailored_path, job_id, pages, str(pdf))
 
 
 def apply_suggestion_choices(

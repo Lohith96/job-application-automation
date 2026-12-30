@@ -365,19 +365,6 @@ def _display_term(term: str) -> str:
     return special.get(term, term[:1].upper() + term[1:] if term else term)
 
 
-def _weakest_bullets(slots: dict[str, Any], jd_text: str, count: int = 3) -> list[str]:
-    jd_terms = extract_jd_terms(jd_text)
-    ranked: list[tuple[int, str]] = []
-    for item in slots.get("bullets") or []:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        text = str(item.get("text") or "")
-        score = sum(1 for term in jd_terms if evidenced_on_resume(term, text) or exact_on_resume(term, text))
-        ranked.append((score, str(item["id"])))
-    ranked.sort(key=lambda pair: (pair[0], pair[1]))
-    return [slot_id for _, slot_id in ranked[:count]]
-
-
 def _evidence_list(resume_text: str, candidates: list[str], limit: int = 4) -> list[str]:
     found = []
     for term in candidates:
@@ -436,9 +423,8 @@ def build_jd_suggestions(
     original_text = slots_text(original) or current_text
     resume_text = f"{original_text} {current_text}"
     gaps = analyze_ats_gaps(jd_text, resume_text)
-    replace_ids = _weakest_bullets(slots, jd_text)
-    extras = _jd_extra_points(slots, resume_text, gaps, replace_ids)
-    optional = _optional_jd_points(resume_text, gaps, jd_text, replace_ids)
+    extras = _jd_extra_points(slots, resume_text, gaps)
+    optional = _optional_jd_points(resume_text, gaps, jd_text)
     return {
         "changes": [],
         "extra_points": extras,
@@ -451,7 +437,6 @@ def _jd_extra_points(
     slots: dict[str, Any],
     resume_text: str,
     gaps: dict[str, Any],
-    replace_ids: list[str],
 ) -> list[dict[str, str]]:
     extras: list[dict[str, str]] = []
     surface = {item["term"] for item in gaps["surface_for_ats"]}
@@ -464,8 +449,6 @@ def _jd_extra_points(
     ]
 
     def add(text: str, reason: str) -> None:
-        if len(extras) >= 8:
-            return
         cleaned = re.sub(r"\s+", " ", (text or "").strip())
         if not cleaned.endswith("."):
             cleaned += "."
@@ -482,7 +465,6 @@ def _jd_extra_points(
                 "id": f"extra_{len(extras) + 1}",
                 "text": cleaned,
                 "reason": reason,
-                "suggested_replace_id": replace_ids[len(extras) % len(replace_ids)] if replace_ids else "",
             }
         )
 
@@ -593,7 +575,6 @@ def _optional_jd_points(
     resume_text: str,
     gaps: dict[str, Any],
     jd_text: str,
-    replace_ids: list[str],
 ) -> list[dict[str, str]]:
     optional: list[dict[str, str]] = []
     claimed_missing = set(gaps["do_not_claim"])
@@ -636,12 +617,9 @@ def _optional_jd_points(
                     f"Job description asks for {_display_term(term)}. "
                     "Include this point only if you have hands-on experience."
                 ),
-                "suggested_replace_id": replace_ids[len(optional) % len(replace_ids)] if replace_ids else "",
                 "tool": term,
             }
         )
-        if len(optional) >= 10:
-            break
     return optional
 
 
@@ -716,14 +694,16 @@ def refine_suggestions(
             return
         optional_id = str(item.get("id") or f"optional_{len(optional) + 1}")
         if optional_id in seen_optional_ids or not optional_id.startswith("optional_"):
-            optional_id = f"optional_{len(optional) + 1}"
+            index = len(optional) + 1
+            while f"optional_{index}" in seen_optional_ids:
+                index += 1
+            optional_id = f"optional_{index}"
         optional.append(
             {
                 "id": optional_id,
                 "text": text,
                 "reason": str(item.get("reason") or "").strip()
                 or "Include this JD-specific point only if you have hands-on experience.",
-                "suggested_replace_id": str(item.get("suggested_replace_id") or ""),
                 "tool": str(item.get("tool") or ""),
             }
         )
@@ -742,7 +722,7 @@ def refine_suggestions(
             continue
         if not is_full_resume_bullet(text):
             continue
-        if any(near_duplicate(text, bullet) or _exact_or_near_copy(text, bullet) for bullet in existing_bullets):
+        if any(_exact_or_near_copy(text, bullet) for bullet in existing_bullets):
             continue
         if any(near_duplicate(text, existing.get("text") or "") for existing in extras):
             continue
@@ -750,51 +730,30 @@ def refine_suggestions(
             continue
         extra_id = str(item.get("id") or f"extra_{len(extras) + 1}")
         if extra_id in seen_extra_ids:
-            extra_id = f"extra_{len(extras) + 1}"
+            index = len(extras) + 1
+            while f"extra_{index}" in seen_extra_ids:
+                index += 1
+            extra_id = f"extra_{index}"
         extras.append(
             {
                 "id": extra_id,
                 "text": text,
                 "reason": str(item.get("reason") or "").strip(),
-                "suggested_replace_id": str(item.get("suggested_replace_id") or ""),
             }
         )
         seen_extra_ids.add(extra_id)
 
-    fallback = build_jd_suggestions(slots, jd_text, original=original)
-    filled_extras = []
-    filled_ids: set[str] = set()
-    for item in fallback["extra_points"]:
-        extra_id = str(item.get("id") or f"extra_{len(filled_extras) + 1}")
-        if extra_id in filled_ids:
-            extra_id = f"extra_{len(filled_extras) + 1}"
-        filled_extras.append({**item, "id": extra_id})
-        filled_ids.add(extra_id)
-        if len(filled_extras) >= 8:
-            break
-    for item in extras:
-        if len(filled_extras) >= 8:
-            break
-        if any(near_duplicate(item["text"], existing.get("text") or "") for existing in filled_extras):
-            continue
-        extra_id = str(item.get("id") or f"extra_{len(filled_extras) + 1}")
-        if extra_id in filled_ids:
-            extra_id = f"extra_{len(filled_extras) + 1}"
-        filled_extras.append({**item, "id": extra_id})
-        filled_ids.add(extra_id)
-    extras = filled_extras
-
-    model_optional = list(optional)
-    optional = []
-    seen_optional_ids = set()
-    source_optional = fallback["optional_points"] or model_optional
-    for item in source_optional:
-        take_optional(item)
-        if len(optional) >= 10:
-            break
+    # Preserve the model's ranking. Templates cover categories with no usable output.
+    if not extras or not optional:
+        fallback = build_jd_suggestions(slots, jd_text, original=original)
+    if not extras:
+        extras = fallback["extra_points"]
+    if not optional:
+        for item in fallback["optional_points"]:
+            take_optional(item)
 
     return {
         "changes": changes[:4],
-        "extra_points": extras[:8],
-        "optional_points": optional[:10],
+        "extra_points": extras,
+        "optional_points": optional,
     }

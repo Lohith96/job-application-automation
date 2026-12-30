@@ -142,6 +142,18 @@ After **Approve Resume**, **Apply with AI** uses the same visible LinkedIn windo
 - After submit, the browser stays open on the confirmation page until you click **Close apply browser**.
 - Human-like delays and a daily apply cap are configurable in Settings.
 
+### Application assistant
+
+During **Apply with AI**, open **Ask application assistant** in the bottom right. Sending a request pauses active automation at the next browser checkpoint. You can also use the assistant while answering questions or reviewing the application.
+
+- The app advances through completed steps automatically. When it stops for a blocker, **Next application step** retries one visible Next button. You can also type “Can you click on Next?” in chat. A separate approval is required on the final screen.
+- **Show fields** lists editable controls. **What is missing?** checks for empty required fields.
+- Try **Set first name to Casey** or **Select No for sponsorship**. Use the exact field label if several fields match.
+- The assistant applies explicit edits directly and reads the form again to verify them. Choose **Resume automation** when ready. Final submission still requires **Approve and submit**.
+- When Studio asks for a missing answer, choose **Skip this field** to leave an optional question unanswered. Choose **Skipped · Undo** before continuing to enter an answer instead. Skips apply to matching question labels in this application only. Skipping does not erase existing values or saved answers. If the employer requires an answer, Studio asks for it.
+
+Direct commands work offline. For free-form requests, configure an API provider in Settings. The assistant sends your message, status, missing field labels, available labels and options to that provider. Keep credentials and sensitive identifiers out of chat. Handle sign-in, verification and agreements in the visible browser.
+
 ### How Apply uses the AI (decisions, verification, format repair)
 
 When Settings is not in Copy prompt / paste JSON mode, Apply asks the selected provider after each page:
@@ -170,7 +182,7 @@ If the company posting is a Workday page (`myworkdayjobs`, `myworkdaysite`, `wdN
 | --- | --- |
 | Apply pauses for sign-in, 2FA, or CAPTCHA | Finish that step in the visible browser, then click **Resume after sign-in**. |
 | Workday stays on the same step | Read the pause message, fix the field in the browser, then click **Resume**. |
-| A screening question pauses Apply | Type the answer. Studio remembers it for later applications. It will not invent one. |
+| A screening question pauses Apply | Answer the question or choose **Skip this field** if optional. Studio remembers saved answers for later applications. |
 | Paste mode does not tailor or decide Apply steps | Copy the prompt, run it in a chat UI, and paste the JSON back. Or switch to an API, CLI, or web provider in Settings. |
 | PDF conversion or the 1-page check fails | Install LibreOffice, or on a Mac allow Word when prompted. Tests mock conversion and do not open Word. |
 | The UI looks unstyled after a code change | From `frontend/`, run `npm ci && npm run build`, then restart the app. |

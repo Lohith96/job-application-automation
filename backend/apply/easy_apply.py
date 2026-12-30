@@ -87,6 +87,8 @@ def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
         return str(profile.get("postal") or profile.get("zip") or "")
     if re.search(r"\bstate\b", hay) and "united states" not in hay:
         return str(profile.get("state") or "")
+    if re.search(r"address[ _-]*(?:line[ _-]*)?2\b", hay):
+        return str(profile.get("address2") or "")
     if any(token in hay for token in ("address", "street")):
         return str(profile.get("address") or "")
     if re.search(r"\bcity\b", hay):
