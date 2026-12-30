@@ -78,6 +78,9 @@ REQUESTS = [
     {"task": "suggest_resume_changes", "slots": SLOTS, "original": SLOTS, "ats_gaps": {"near": ["Zebracorp"]}, "jd": "Cloud"},
     {"task": "application_chat", "request": "my salary is 187500 and race is Two or More Races, I live in Tucson", "status": "review",
      "missing": [], "navigation": LEAKY, "fields": [{"index": 0, "label": "Salary", "options": []}]},
+    {"task": "assist_step", "goal": "Get on with it", "request": "my race is Two or More Races and I live in Tucson, click upload", **PAGE,
+     "history": ["click “Tucson”: worked", "fill_saved f0: worked"], "buttons": [{"id": "b0", "text": "Two or More Races"}, {"id": "b1", "text": "Upload resume"}],
+     "fields": [{"id": "f0", "label": "Race", "kind": "select", "filled": True, "value": "Two or More Races", "options": ["White", "Two or More Races"]}]},
 ]
 
 

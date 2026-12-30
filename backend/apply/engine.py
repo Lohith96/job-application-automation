@@ -34,7 +34,8 @@ from ..paths import DATA_DIR, headed_context_options
 from ..resume_docx import parse_resume
 from ..settings_store import load_config, load_profile
 from .answers import question_caution, load_answers, normalize_question, remember_answers, remembered_answer
-from . import employment, prefill, questions, resume_gate, reuse, workday
+from . import employment, popups, prefill, questions, resume_gate, reuse, workday
+from .assistant import Assistant
 from .chat import ApplicationChat
 from .recovery import PortalRecovery
 from .address import OWNED_OPTIONS, is_country_label, country_option, address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
@@ -208,6 +209,10 @@ class ApplyEngine:
         self._consent_notified = False
         self._awaiting_form = False
         self._guest_tried: set[str] = set()
+        self._popups_left: set[str] = set()
+        self._popup_resume = ""
+        self._assisted: set[str] = set()
+        self._assisting = False
         self._submit_attempted = False
         self._start_args: dict[str, Any] = {}
 
@@ -218,7 +223,7 @@ class ApplyEngine:
         self._user_actions.put((fn, done, box))
         if not done.wait(timeout):
             box["cancelled"] = True
-            raise TimeoutError("Timed out waiting for the apply browser thread")
+            raise TimeoutError("The browser is still finishing its last step, so I could not do that yet. Ask me again in a few seconds.")
         if "error" in box:
             raise box["error"]
         return box.get("value")
@@ -289,6 +294,10 @@ class ApplyEngine:
         self._consent_notified = False
         self._awaiting_form = False
         self._guest_tried: set[str] = set()
+        self._popups_left: set[str] = set()
+        self._popup_resume = ""
+        self._assisted: set[str] = set()
+        self._assisting = False
         self._submit_attempted = False
         self._start_args = {"job_id": job_id, "apply_url": apply_url, "resume_path": resume_path,
                             "jd_text": jd_text, "headless": headless}
@@ -480,11 +489,95 @@ class ApplyEngine:
                 SESSION._set(page_url=nxt.url)
         return nxt
 
+    @staticmethod
+    def _limit_waits(context: BrowserContext, timeout: float = 6000) -> None:
+        """A covered control fails in seconds. The default of 30 per field froze the run and the chat."""
+        context.set_default_timeout(timeout)
+        context.set_default_navigation_timeout(30000)
+
+    def _clear_popup(self, page: Page) -> bool:
+        """Deal with a popup in front of the application. True when the page is free to use."""
+        for _ in range(4):
+            if self._stop_event.is_set() or page.is_closed() or is_linkedin_url(page.url or ""):
+                return True
+            try:
+                popup = popups.find(page)
+                said = popups.text(popup) if popup else ""
+            except BrowserError:
+                popup = None
+            if popup is None:
+                return True
+            if said in self._popups_left:
+                return False
+            try:
+                handled = self._answer_popup(page, popup, said)
+            except BrowserError:
+                handled = popups.find(page) is None
+            if handled:
+                continue
+            if self.state.status not in {"opening", "uploading", "filling"}:
+                return False
+            self._pause_for_manual(page, f"A popup is covering the application: “{said[:180]}” Answer it in the browser window, "
+                                         "or tell me which button to click. Then type “continue”.", wizard=True,
+                                   assist=not (popups.PERSONAL.search(said) or popups.unticked(popup)))
+            self._popups_left.add(said)
+        return popups.find(page) is None
+
+    def _answer_popup(self, page: Page, popup: Any, said: str) -> bool:
+        self._safe_log("popup", said[:200])
+        gone = lambda seconds: self._popup_gone(page, said, seconds)
+        if popups.unticked(popup):
+            return False
+        if popups.asks_resume(popup):
+            if self._popup_resume or not Path(self._resume_path).is_file():
+                return False
+            before, _ = self._form_values(page)
+            self._set(message="The site asks for a resume first. Uploading the approved one")
+            name = popups.attach_resume(page, popup, self._resume_path)
+            if not name:
+                return False
+            self._popup_resume = name
+            self._safe_log("resume_upload", f"{name} · {page.url}")
+            if not gone(25):
+                return False
+            self._wait_for_autofill(page, before)
+            return True
+        if popups.PERSONAL.search(said):
+            return False
+        button = popups.close_button(popup)
+        if button is None and self._ai_provider() not in {"paste", ""}:
+            choices = popups.choices(popup)
+            prompt = APPLY_ACTION_PROMPT + "\n\nINPUT:\n" + json.dumps({
+                "task": "decide_apply_action", "url": page.url, "page": said, "controls": [caption for caption, _ in choices],
+                "goal": "This popup covers the application form. Choose the listed button that gets back to the form without "
+                        "submitting, leaving or agreeing to anything. If none fits, use stop.", **self._private_values()})
+            try:
+                decision = extract_json_object(AIAdapter(self._ai_provider()).complete(prompt))
+            except (PasteRequired, AIError, ValueError):
+                decision = {}
+            if isinstance(decision, dict) and decision.get("action") == "click":
+                button = next((item for caption, item in choices if caption == decision.get("target")), None)
+        if button is None:
+            return False
+        self._set(message="Closing a popup that covers the form")
+        button.click(timeout=3000)
+        return gone(4)
+
+    def _popup_gone(self, page: Page, said: str, seconds: float) -> bool:
+        deadline = time.time() + seconds
+        while time.time() < deadline and not self._stop_event.is_set():
+            page.wait_for_timeout(250)
+            popup = popups.find(page)
+            if popup is None or popups.text(popup) != said:
+                return True
+        return False
+
     def _attach_shared_linkedin(self) -> Page:
         if not SESSION.on_browser_thread():
             raise RuntimeError("LinkedIn apply must run on the signed-in browser thread")
         page = SESSION.prepare_apply_page()
         self._context = SESSION._context
+        self._limit_waits(self._context)
         self._playwright = None
         self._page = page
         self._owns_browser = False
@@ -505,6 +598,7 @@ class ApplyEngine:
             launch_kwargs["slow_mo"] = 180
             launch_kwargs["args"] = ["--start-maximized"]
         self._context = self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+        self._limit_waits(self._context)
         page = self._context.pages[0] if self._context.pages else self._context.new_page()
         self._page = page
         self._owns_browser = True
@@ -990,6 +1084,7 @@ class ApplyEngine:
             page.wait_for_timeout(800)
 
     def _fill_profile(self, page: Page) -> None:
+        self._clear_popup(page)
         if workday.is_workday_page(page) and workday.step_title(page).casefold() == "my information":
             self._repair_workday_contact(page)
             return
@@ -1071,6 +1166,7 @@ class ApplyEngine:
                             value = str(candidate)
                             break
                 if value:
+                    self._chat_checkpoint(page)
                     if filled:
                         if current == str(value).strip():
                             continue
@@ -1188,6 +1284,10 @@ class ApplyEngine:
         if not resume_path or not Path(resume_path).is_file():
             return
         easy = self._easy_apply_open(page)
+        if not easy:
+            self._clear_popup(page)
+            if self._popup_resume or self._stop_event.is_set():
+                return  # The popup already took the resume.
         if easy and not self._easy_apply_resume_step(page):
             return
         if easy and self._approved_resume_selected(page, resume_path):
@@ -1823,6 +1923,7 @@ class ApplyEngine:
     def _reach_form(self, page: Page) -> Page:
         """From an employer's job page, click Apply and pass an optional sign-in."""
         self._dismiss_cookie_banner(page)
+        self._clear_popup(page)
         page = self._click_apply_button(page)
         self._capture_live(page)
         self._wait_if_wall(page)
@@ -2066,6 +2167,7 @@ class ApplyEngine:
             missing = self._unanswered_required_fields(page)
             labels = ", ".join(str(f.get("label") or "required field") for f in missing[:6])
             return False, "Waiting for required answers" + (f": {labels}." if labels else ".")
+        self._clear_popup(page)
         before = step_signature(page)
         note = "The step did not advance."
         for attempt in range(3):
@@ -2262,7 +2364,7 @@ class ApplyEngine:
             self._set(status="uploading", message="This application starts with a resume upload")
             self._capture_live(page)
             if not self._resume_sent and (notice := self._consent_notice(gate)):
-                self._pause_for_manual(page, notice, wizard=True)
+                self._pause_for_manual(page, notice, wizard=True, assist=False)
                 continue
             note = "" if self._resume_sent else self._send_resume_to_gate(page, gate)
             if not note:
@@ -2285,6 +2387,17 @@ class ApplyEngine:
         if self._signin_prompt(page) or page.locator("input[type=password]:visible").count():
             return False, "This page is showing a sign-in form with a password. Sign in there, then type “continue”."
         name = Path(self._resume_path).name
+        if popups.find(page) is not None:
+            self._popup_resume = ""  # Still asking, so the user's request is a new try.
+            self._popups_left.clear()
+            self._clear_popup(page)
+            if self._popup_resume:
+                self._capture_live(page)
+                if popups.find(page) is None:
+                    return True, f"Uploaded {self._popup_resume}. Continuing the application."
+                return False, "I gave the popup your resume, but it is still open. Check the browser for a message from the site."
+        elif self._popup_resume:
+            return True, f"{self._popup_resume} is already uploaded. Continuing the application."
         gate = self._resume_gate(page)
         if gate:
             if notice := self._consent_notice(gate):
@@ -3483,7 +3596,10 @@ class ApplyEngine:
     def _fill_easy_apply_field(self, page: Page, field: dict[str, Any], value: str) -> bool:
         if self._is_skipped(field.get("label")):
             return False
+        self._chat_checkpoint(page)
         result = self._fill_easy_apply_field_once(page, field, value)
+        if not result and not self._stop_event.is_set() and popups.find(page) is not None and self._clear_popup(page):
+            result = self._fill_easy_apply_field_once(page, field, value)
         if field.get("managed_choice") or self._is_choice_field(field) or not value or self._repairing or self._ai_provider() in {"paste", ""}:
             return result
         kind = str(field.get("kind") or "")
@@ -4556,6 +4672,7 @@ class ApplyEngine:
         profile = load_apply_profile(self._resume_path)
         self._set(status="filling", message="Reading the application form")
         self._capture_live(page)
+        self._clear_popup(page)
         self._complete_regions(page, profile)
         addresses = [f for f in self._read_easy_apply_fields(page)
                      if address_key(f.get("label", "")) and not self._easy_apply_field_answered(f)
@@ -4797,7 +4914,7 @@ class ApplyEngine:
                     return
                 if self._hold:
                     message, self._hold = self._hold, ""
-                    self._pause_for_manual(page, message)
+                    self._pause_for_manual(page, message, assist=False)
             if self._stop_event.is_set():
                 return
             self._wait_if_wall(page)
@@ -5208,6 +5325,7 @@ class ApplyEngine:
         if self._stop_event.is_set() or self._consulting:
             return {}
         self._wait_if_wall(page)
+        self._clear_popup(page)
         if self._stop_event.is_set():
             return {}
         self._consulting = True
@@ -5580,7 +5698,38 @@ class ApplyEngine:
         except Exception:
             return False
 
-    def _pause_for_manual(self, page: Page, message: str, *, wizard: bool = False) -> None:
+    def _assist_when_stuck(self, page: Page, problem: str) -> bool:
+        """Let the AI work the page before asking the user. True when it changed something worth another try."""
+        if (not self._ai_provider().endswith("_api") or self._assisting or self._hold or self._stop_event.is_set()
+                or len(self._assisted) >= 12 or page.is_closed() or is_linkedin_url(page.url or "")):
+            return False
+        before = step_signature(page)
+        key = hashlib.sha256(f"{before}|{problem}".encode()).hexdigest()
+        if key in self._assisted or self._visible_wall(page):
+            return False
+        self._assisted.add(key)
+        self._assisting = True
+        self._set(status="filling", wall=None, message="This step is unusual. The assistant is working on it")
+        if self._awaiting_form:
+            goal, met = "Open the application form for this job. The form shows fields such as name and email.", (
+                lambda current: self._open_form_page(current) is not None)
+        else:
+            goal, met = "Move this application on to its next step without submitting it.", (lambda current: self._moved_on(current, before))
+        try:
+            result = Assistant(self).run(page, f"{goal} The automation stopped here: {problem[:300]}", met=met)
+        except BrowserError as exc:
+            self._safe_log("assistant_error", type(exc).__name__)
+            return False
+        finally:
+            self._assisting = False
+        self._safe_log("assistant_result", json.dumps({key: result[key] for key in ("changed", "done", "did", "ask")})[:400])
+        return result["done"] or result["changed"]
+
+    def _pause_for_manual(self, page: Page, message: str, *, wizard: bool = False, assist: bool = True) -> None:
+        if assist and self._assist_when_stuck(page, message):
+            return
+        if self._stop_event.is_set():
+            return
         self._resume_event.clear()
         self._set(status="paused", wall="wizard" if wizard else "manual", message=message)
         before = step_signature(page) if wizard else None
@@ -5724,7 +5873,10 @@ class ApplyEngine:
                 resume_wizard = self._advance_resume_gate(page) or bool(self._resume_sent)
             if self._stop_event.is_set():
                 return
-            self._consult_page(page, "The application page responded. Decide the next Apply step. Do not submit.")
+            self._clear_popup(page)
+            # With the form open, the resume goes first. The AI must not start typing before it.
+            if resume_wizard or workday.is_workday_page(page) or self._easy_apply_open(page) or not self._has_application_form(page):
+                self._consult_page(page, "The application page responded. Decide the next Apply step. Do not submit.")
             if self._stop_event.is_set():
                 return
             if page.locator("input[type='password']:visible").count():
@@ -5849,6 +6001,11 @@ class ApplyEngine:
         finally:
             # Keep our own browser open after submit so the confirmation stays visible. The shared
             # LinkedIn window stays open by itself, and waiting here would block fetching jobs.
+            if self._shared_linkedin and self._context:
+                try:
+                    self._limit_waits(self._context, 30000)
+                except Exception:
+                    pass
             if self.state.status == "applied" and self._owns_browser:
                 while not self._stop_event.is_set():
                     if self._page:

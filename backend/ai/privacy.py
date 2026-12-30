@@ -61,6 +61,17 @@ CHAT_WORDS = set(
 )
 
 
+# Everyday words for pages and actions. None of them can be an answer about the user.
+PAGE_WORDS = CHAT_WORDS | set(
+    "add another anything away bar banner begin bottom bring by card close collapse cookie cookies copy corner cover covering create "
+    "delete device different discard dismiss document draft drag drop each else entry error everything existing expand extra first form fresh "
+    "gets getting hand header hide home icon item job jobs last later letter line link list load loading longer manual manually many menu "
+    "message more most myself new nothing off old only onto open options others over own paste pick pop popup position positions pop-up "
+    "previous profile quickly refresh reload remove rid row same screen scroll search second seem send short should side site skip small "
+    "something somewhere spinner stay switch tab text thing tile time top turn until used using version wait want way website window without".split()
+)
+
+
 class PrivacyError(RuntimeError):
     pass
 
@@ -300,9 +311,30 @@ def _contact_field_request(data: dict, vault: Vault) -> dict:
     }
 
 
-def _chat_request(data: dict, vault: Vault) -> dict:
+def _assist_request(data: dict, vault: Vault) -> dict:
+    """What the assistant sees: captions and labels, never a value or a choice."""
     fields = [item for item in data.get("fields") or [] if isinstance(item, dict)]
-    known = CHAT_WORDS | {word for item in fields for word in re.findall(r"[^\W\d_]+", str(item.get("label") or "").casefold())}
+    buttons = [item for item in data.get("buttons") or [] if isinstance(item, dict)]
+    page = _page_request({**data, "field_details": fields, "controls": [], "fields": []}, vault)
+    private = {text.casefold() for key in ("profile", "saved_answers", CURRENT) for text in _values(data.get(key))}
+    private |= {text.casefold() for item in fields for key in ("value", "options") for text in _values(item.get(key))}
+    private -= {str(item.get("label") or "").strip().casefold() for item in fields}
+    shown = [{"id": str(item.get("id")), "text": _hide_answers(item.get("text"), private, vault) or REMOVED, "disabled": bool(item.get("disabled"))}
+             for item in buttons]
+    captions = {word for item in shown for word in re.findall(r"[^\W\d_]+", item["text"].casefold())}
+    request = _chat_request({"request": data.get("request"), "fields": [{"label": item.get("label"), "options": item.get("options")} for item in fields]},
+                            vault, captions | PAGE_WORDS)["request"] if data.get("request") else ""
+    return {
+        "goal": vault.hide(data.get("goal")), "request": request, "popup": bool(data.get("popup")), "url": page["url"], "page": page["page"],
+        "history": [_hide_answers(text, private, vault) for text in data.get("history") or []],
+        "buttons": shown,
+        "fields": [{"id": str(item.get("id")), "filled": bool(item.get("filled")), **_question(item, vault, ("label", "kind", "required"))} for item in fields],
+    }
+
+
+def _chat_request(data: dict, vault: Vault, captions: set[str] = frozenset()) -> dict:
+    fields = [item for item in data.get("fields") or [] if isinstance(item, dict)]
+    known = CHAT_WORDS | captions | {word for item in fields for word in re.findall(r"[^\W\d_]+", str(item.get("label") or "").casefold())}
     known -= {word for item in fields for option in item.get("options") or [] for word in re.findall(r"[^\W\d_]+", str(option).casefold())} - CHAT_WORDS
     message, start, last, out = str(data.get("request") or ""), None, 0, []
 
@@ -345,6 +377,7 @@ REQUESTS: dict[str, Callable[[dict, Vault], dict]] = {
     "decide_apply_action": _page_request,
     "decide_apply_error": _page_request,
     "application_chat": _chat_request,
+    "assist_step": _assist_request,
 }
 
 

@@ -13,7 +13,8 @@ from .commands import (
     clears, describes_problem, find_fields, linked, match_option, money, normal, option_plan, plain_request, split_edits, trim_value,
     uses_saved, wants_back, wants_fetch, wants_go_on, wants_reason, wants_stop, wants_values,
 )
-from .steps import NEXT, click_back, click_next, final_control, mentioned_button, requests_next, navigation_status
+from .assistant import Assistant, report
+from .steps import step_signature, NEXT, click_back, click_next, final_control, mentioned_button, requests_next, navigation_status
 
 BLOCKED = re.compile(r"password|passcode|one.time code|captcha|signature|certify|agree to|consent|social security|\bssn\b|passport|credit card|bank account|verification code", re.I)
 SUBMIT = re.compile(r"\b(?:submit(?:\s+(?:my |the |this )?application)?|approve(?:\s+(?:the |this )?submission)?|send (?:the |my )?application)\b", re.I)
@@ -40,7 +41,8 @@ For several explicit edits return {"edits":[{"index":0,"value":"literal text fro
 Never invent an answer. A [VALUE_1] token stands for words the user typed: return the token itself as the value. Choose a field only if the request clearly refers to it; otherwise reply asking which field they mean. For ambiguous edits or unsupported actions return {"reply":"brief explanation"}.
 Only edit listed fields that are actually on the page. Never claim to have submitted a form.
 Use the live navigation description and missing fields to explain blockers. Do not say Next is ready while a required listed field is empty. Suggest typing Next only when enabled. No submission.
-If the user asks you to upload their resume, return {"action":"upload_resume"}. If the user asks you to go on, retry or stop waiting, return {"action":"continue"}."""
+If the user asks you to upload their resume, return {"action":"upload_resume"}. If the user asks you to go on, retry or stop waiting, return {"action":"continue"}.
+If the user asks for anything else on the page, such as pressing, opening, closing or choosing something, getting past a screen or fixing what blocks it, return {"action":"act"}. An assistant will do it."""
 FIELD_STOP = {"what", "which", "your", "you", "the", "and", "for", "with", "from", "this", "that", "have", "been", "please", "field", "page"}
 
 
@@ -316,9 +318,39 @@ class ApplicationChat:
         if active:
             engine._chat_pause.set()
         try:
-            return engine.run_on_page(send)
+            result = engine.run_on_page(send)
         finally:
             engine._chat_pause.clear()
+        if result["reply"].startswith(("I don't see a resume upload", "I tried the upload")):
+            return self.assist(state, "upload my resume", result["reply"])
+        return result
+
+    def assist(self, state, message, fallback=""):
+        """Hand the request to the assistant that can look at the page and work through it."""
+        engine = self.engine
+        if (not engine._ai_provider().endswith("_api") or BLOCKED.search(message) or QUESTION.search(message)
+                or state.status not in {"paused", "review", "questions"} or state.wall in {"captcha", "2fa", "signin", "signup"}):
+            return {"reply": fallback} if fallback else None
+
+        def work(page):
+            if engine.state is not state or engine._stop_event.is_set() or engine._resume_event.is_set():
+                raise ValueError("The application step changed. Check the live browser.")
+            self.pending = None
+            before, status = step_signature(page), state.status
+            engine._assisting = True
+            try:
+                result = Assistant(engine).run(page, "Do what the user asks on this page.", message)
+            finally:
+                engine._assisting = False
+            moved = step_signature(result["page"]) != before
+            if result["changed"] and (state.wall == "chat" or engine._awaiting_form or (moved and status == "review")):
+                if status == "review":
+                    engine._set(review={}, questions=[], question_fields=[])
+                engine._resume_paused()
+            elif result["changed"] and status == "review":
+                engine._set(review={**engine.state.review, "fields": engine._form_fields(result["page"]), "screenshot": ""})
+            return {"reply": report(result) if result["changed"] or result["ask"] or not fallback else fallback, "assisted": True}
+        return engine.run_on_page(work, timeout=120)
 
     def go_back(self, state):
         engine = self.engine
@@ -397,7 +429,8 @@ class ApplicationChat:
                     if wants_apply(message) and engine._visible_apply_button(page) is None and not engine._has_application_form(page):
                         return {"reply": "I don't see an Apply button on this page. Open the job's page in the browser, then ask me again."}
                     return self.release(state, "Clicking Apply on this page." if wants_apply(message) else "Rechecking this page for the application form.")
-                return engine.run_on_page(recheck)
+                result = engine.run_on_page(recheck)
+                return self.assist(state, message, result["reply"]) if result["reply"].startswith("I don't see an Apply") else result
             if not token and wants_submit(message):
                 return {"reply": "I can't submit or approve this application. Only you can approve submission."}
             if (not token and not BLOCKED.search(message) and (wants_apply(message) or wants_continue(message) or wants_click(message)) and
@@ -443,13 +476,9 @@ class ApplicationChat:
                 elif result.get("navigated") or not engine._ai_provider().endswith("_api"):
                     return result
                 else:
-                    if state.status in {"review", "paused"}:
-                        context = {"task": "application_chat", "request": message, "navigation": result["reply"], "fields": [],
-                                   "status": state.status, "missing": []}
-                        advice = AIAdapter(engine._ai_provider()).complete_json(PROMPT + "\nINPUT:\n" + json.dumps(context))
-                        if advice.get("reply"):
-                            result["reply"] += " " + str(advice["reply"])[:400]
-                    return result
+                    if result["reply"].startswith("Complete the required") or state.status == "review" and wants_continue(message):
+                        return result
+                    return self.assist(state, message, result["reply"])
             if state.status == "paused" and not token:
                 command = message.casefold().strip(" .!")
                 resume = re.fullmatch(
@@ -621,9 +650,14 @@ class ApplicationChat:
                     if state.status == "paused" and not missing and not re.search(r"\b(?:don['’]?t|do not|stop|wait)\b", message, re.I):
                         return engine.run_on_page(lambda page: self.release(state, "Continuing the application."))
                     return {"reply": summary}
+                if action == "act" or (len(plans) == 1 and type(plans[0].get("index")) is not int and not QUESTION.search(message)):
+                    said = str(plans[0].get("reply") or "") if plans else ""
+                    return self.assist(state, message, said[:700] or summary)
             if not plans and state.status == "paused" and not missing and wants_proceed(message):
                 return engine.run_on_page(lambda page: self.release(state, "Continuing the application."))
             if not plans:
+                if done := self.assist(state, message):
+                    return done
                 if not fields or re.search(r"stuck|next|approv|proceed|continue", message, re.I):
                     return {"reply": summary}
                 return {"reply": summary + " Tell me the field and the value you want filled."}
@@ -637,7 +671,7 @@ class ApplicationChat:
                     return {"reply": str(plan.get("reply") or "Specify one visible field and its new value.")[:700]}
                 intended = original_fields[index]
                 if from_ai and (not linked(message, intended) or normal(plan.get("value")) == normal(message)):
-                    return {"reply": f"Which field is that for? Name it, for example “set {intended['label'].strip(' *:?')} to …”."}
+                    return self.assist(state, message, f"Which field is that for? Name it, for example “set {intended['label'].strip(' *:?')} to …”.")
                 matches = [i for i, f in enumerate(fields) if f["label"] == intended["label"]
                            and f.get("frame_key") == intended.get("frame_key")]
                 if len(matches) != 1:
