@@ -136,12 +136,6 @@ textarea { min-height: 110px; resize: vertical; }
 .job-role:hover, .job-role:focus-visible {
   text-decoration: underline;
 }
-.score {
-  min-width: 64px;
-  text-align: center;
-  font-weight: 700;
-  color: var(--navy);
-}
 .badge {
   display: inline-block;
   border-radius: 999px;
@@ -384,15 +378,6 @@ textarea:focus-visible,
 }
 .job:hover { background: rgba(35, 64, 111, 0.05); }
 
-.score {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 999px;
-  padding: 4px 10px;
-  background: #efe6d6;
-  color: #33291d;
-}
 
 .banner {
   border-left: 4px solid var(--gold);
@@ -505,7 +490,9 @@ th {
   .stepper li.current .dot { color: #102239; }
   .suggestion-point input { color-scheme: dark; }
   .btn.secondary { background: #2a3340; color: var(--ink); }
-  .score, .badge, .status-pill, .stepper .dot { background: #2a3340; }
+  .badge, .status-pill, .stepper .dot { background: #2a3340; }
+  .badge:not(.ok):not(.bad) { color: var(--ink); }
+  .btn:not(.secondary) { color: #102239; }
   th { background: #222b36; }
   .job:hover { background: rgba(143, 180, 234, 0.08); }
 }
@@ -543,3 +530,55 @@ th {
 .answer-summary button { background: var(--bg); color: inherit; text-align: left; border: 1px solid var(--line); border-radius: 8px; padding: 10px; cursor: pointer; }
 .answer-summary small { display: block; margin-bottom: 5px; }
 .answer-steps + .chat-log { min-height: 0; max-height: 14vh; }
+
+.main, .job-detail, .job-detail .pane, .job-detail .review, .rail-copy { min-width: 0; }
+.score {
+  display: inline-grid;
+  align-self: center;
+  text-align: center;
+  justify-items: center;
+  gap: 3px;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.score strong { font-size: 17px; color: var(--teal); }
+.score small { font-size: 12px; }
+.fit-guide { font-size: 13px; line-height: 1.45; }
+.fit-guide summary { cursor: pointer; color: var(--navy); font-weight: 600; }
+.fit-guide p { max-width: 65ch; margin: 6px 0; }
+.job-workspace { display: grid; grid-template-columns: clamp(288px, 24vw, 370px) minmax(0,1fr); gap: 16px; align-items: start; }
+.job-title, .rail-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.job-title { overflow-wrap: anywhere; }
+.job-rail.card { position: sticky; top: 16px; max-height: calc(100dvh - 32px); display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.rail-header { padding: 16px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.rail-header details { width: 100%; }
+.rail-scroll { overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.rail-scroll p { padding: 12px; }
+.rail-job { display: flex; gap: 8px; justify-content: space-between; align-items: center; width: 100%; background: transparent; color: var(--ink); border: 0; border-bottom: 1px solid var(--line); text-align: left; padding: 15px 10px 15px 15px; }
+.rail-job:focus-visible { outline: 2px solid var(--navy); outline-offset: -3px; }
+.rail-job:hover { background: var(--bg); }
+.rail-job[aria-current] { background: color-mix(in srgb, var(--teal) 12%, var(--paper)); box-shadow: inset 4px 0 var(--teal); }
+.rail-copy { display: grid; gap: 4px; overflow-wrap: anywhere; font-size: 14px; line-height: 1.3; }
+.rail-copy strong { font-size: 15px; color: var(--navy); }
+.rail-copy small { font-size: 12px; }
+.rail-copy small:last-child { text-transform: capitalize; color: var(--teal); }
+.rail-job .score { padding: 6px; }
+.mobile-jobs { display: none; }
+.job-detail .review { grid-template-columns: repeat(2, minmax(0,1fr)); }
+@media (max-width: 1350px) {
+  .job-detail .review { grid-template-columns: minmax(0,1fr); }
+  .job-detail .pane:first-child { max-height: 54vh; }
+}
+@media (max-width: 980px) {
+  .job-workspace { grid-template-columns: minmax(0,1fr); }
+  .job-rail.card { display: none; }
+  .mobile-jobs { display: block; width: 100%; min-width: 0; position: sticky; top: 4px; z-index: 3; }
+  .job { grid-template-columns: minmax(0,1fr) auto; overflow-wrap: anywhere; }
+}

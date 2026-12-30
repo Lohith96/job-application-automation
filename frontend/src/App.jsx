@@ -2,6 +2,53 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import ApplyChat from "./ApplyChat.jsx";
 import { api } from "./api.js";
 
+function FitScore({ value }) {
+  return <span className="score">
+    <small>Résumé fit</small>
+    <span>{value == null ? "Pending" : <><strong>{value}</strong> / 100</>}</span>
+  </span>;
+}
+
+function FitGuide() {
+  return <details className="fit-guide">
+    <summary>How is fit scored?</summary>
+    <p>Up to 55 points for matching skills, 25 for job title keywords, 10 for seniority and 10 for shared terms. Each missing core skill requested in the posting costs 8 points.</p>
+    <p>Scores may change as full descriptions load. This score measures résumé overlap. It does not predict hiring decisions.</p>
+  </details>;
+}
+
+function JobRail({ jobs, selectedId, busy, onSelect }) {
+  const list = useRef(null);
+  const active = useRef(null);
+  const index = jobs.findIndex(job => job.job_id === selectedId);
+  useEffect(() => {
+    if (!active.current) return;
+    const item = active.current.getBoundingClientRect();
+    const box = list.current.getBoundingClientRect();
+    if (item.top < box.top || item.bottom > box.bottom)
+      list.current.scrollTop += item.top - box.top - (box.height - item.height) / 2;
+  }, [selectedId, index]);
+  return <aside className="card job-rail" aria-label="Job results">
+    <div className="rail-header">
+      <strong>Jobs</strong><span className="muted">{index >= 0 ? index + 1 + " of " : ""}{jobs.length}</span>
+      <FitGuide />
+    </div>
+    <div className="rail-scroll" ref={list}>
+      {jobs.map(job => <button type="button" key={job.job_id}
+        ref={job.job_id === selectedId ? active : null}
+        aria-current={job.job_id === selectedId ? "true" : undefined}
+        className="rail-job" disabled={!!busy} onClick={() => onSelect(job.job_id)}>
+        <span className="rail-copy"><strong>{job.role}</strong>
+          <span>{job.company}</span><small className="muted">{job.location}</small>
+          <small>{(job.status || "new").replaceAll("_", " ")}{job.filtered_out ? " · filtered" : ""}</small>
+        </span>
+        <FitScore value={job.fit_score} />
+      </button>)}
+      {!jobs.length && <p>No matching jobs. Check your filters in Fetch jobs.</p>}
+    </div>
+  </aside>;
+}
+
 const VIEWS = [
   ["fetch", "Fetch jobs"],
   ["review", "Review & tailor"],
@@ -332,7 +379,7 @@ export default function App() {
   const [placementNote, setPlacementNote] = useState("");
   const [dragPayload, setDragPayload] = useState(null);
 
-  const selected = (detail?.job?.job_id === selectedId ? detail.job : null) || jobs.find((j) => j.job_id === selectedId) || detail?.job;
+  const selected = (detail?.job?.job_id === selectedId ? detail.job : null) || jobs.find((j) => j.job_id === selectedId);
   const detailReady = detail?.job?.job_id === selectedId;
   const jdReady = jdLooksComplete(selected);
 
@@ -545,6 +592,24 @@ export default function App() {
   }
 
   const visibleJobs = jobs.filter((job) => includeFiltered || !job.filtered_out);
+  const reviewJobs = jobs.filter(job => job.job_id === selectedId ||
+    (job.status !== "skipped" && (includeFiltered || !job.filtered_out)));
+  const workspace = useRef(null);
+  useEffect(() => {
+    if (view !== "review") return;
+    if (workspace.current?.getBoundingClientRect().top < 0) workspace.current.scrollIntoView({block: "start"});
+  }, [view, selectedId]);
+
+  useEffect(() => {
+    setRevision("");
+    setPasteJson("");
+    setPastePrompt("");
+    setSuggestJson("");
+    setSuggestPrompt("");
+    setSelectedPoints({});
+    setDragPayload(null);
+  }, [selectedId]);
+
   const previewPages = detail?.pages || detail?.tailored_resume?.pages || 0;
   const previewOverPage = Boolean(detail?.over_page || detail?.tailored_resume?.over_page || previewPages > 1);
   const resumeBullets = (detail?.tailored_resume?.paragraphs || []).filter(
@@ -893,6 +958,7 @@ export default function App() {
                   {jobs.length} jobs were fetched, but every one is filtered. Check Show filtered postings to review them.
                 </p>
               )}
+              {visibleJobs.length > 0 && <div className="row"><strong>{visibleJobs.length} jobs</strong><FitGuide /></div>}
               {visibleJobs.map((job) => (
                 <div className="job" key={job.job_id}>
                   <div>
@@ -921,7 +987,7 @@ export default function App() {
                     </div>
                     <div className="muted">{(job.fit_reasons || []).slice(0, 2).join(" · ")}</div>
                   </div>
-                  <div className="score">{job.fit_score}</div>
+                  <FitScore value={job.fit_score} />
                 </div>
               ))}
             </div>
@@ -929,7 +995,20 @@ export default function App() {
         )}
 
         {view === "review" && (
-          <section className="stack">
+          <section className="job-workspace" ref={workspace}>
+            <JobRail jobs={reviewJobs} selectedId={selectedId} busy={busy} onSelect={id => navigateTo("review", id)} />
+            <div className="stack job-detail" key={selectedId}>
+            <select className="mobile-jobs" aria-label="Switch job" disabled={!!busy}
+              value={selectedId || ""} onChange={e => navigateTo("review", e.target.value || null)}>
+              <option value="">Select a job</option>
+              {reviewJobs.map(job => <option key={job.job_id} value={job.job_id}>
+                {job.company} — {job.role} · {job.fit_score ?? "–"}/100
+              </option>)}
+            </select>
+            {selected ? <header className="card job-title">
+              <div><h2>{selected.role}</h2>{selected.company} · {selected.location}</div>
+              <FitScore value={selected.fit_score} />
+            </header> : <div className="card">Select a job to see the posting and tailor your résumé.</div>}
             {config?.ai_provider === "paste" && (
               <div className="banner">
                 Copy/paste mode is manual. Save an OpenAI, Anthropic, or xAI API key in Settings to tailor automatically after Approve JD. A ChatGPT Plus plan is separate from the API.
@@ -941,26 +1020,14 @@ export default function App() {
               </div>
             )}
             <div className="card row">
-              <select
-                value={selectedId || ""}
-                onChange={(e) => navigateTo("review", e.target.value || null)}
-              >
-                <option value="">Select a job</option>
-                {jobs
-                  .filter((j) => j.status !== "skipped")
-                  .map((job) => (
-                    <option key={job.job_id} value={job.job_id}>
-                      {job.company} — {job.role} ({job.fit_score})
-                    </option>
-                  ))}
-              </select>
               <button
                 className="btn secondary"
                 disabled={!selectedId || !!busy}
                 onClick={() =>
                   run("Skipping job", async () => {
                     await api.skip(selectedId);
-                    navigateTo("review", null);
+                    const index = reviewJobs.findIndex(job => job.job_id === selectedId);
+                    navigateTo("review", reviewJobs[index + 1]?.job_id || reviewJobs[index - 1]?.job_id || null);
                     setDetail(null);
                   })
                 }
@@ -1033,9 +1100,7 @@ export default function App() {
               <div className="review">
                 <div className="pane">
                   <h2>Job description</h2>
-                  <div className="muted">
-                    {selected.company} · {selected.location} · score {selected.fit_score}
-                  </div>
+                  <FitGuide />
                   <p>
                     {(selected.fit_reasons || []).map((reason) => (
                       <span className="badge" key={reason}>
@@ -1333,7 +1398,7 @@ export default function App() {
               </div>
             )}
 
-            {applyState && (
+            {applyState && String(applyState.job_id) === String(selectedId) && (
               <div className="card stack" ref={applyReviewRef}>
                 <div className="apply-status-head">
                   <h3>Apply status</h3>
@@ -1447,6 +1512,7 @@ export default function App() {
                 {applyState.confirmation && <pre className="jd">{applyState.confirmation}</pre>}
               </div>
             )}
+            </div>
           </section>
         )}
 
