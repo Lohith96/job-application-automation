@@ -21,6 +21,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "time_filter": "24h",
     "job_type": "F",
     "ai_provider": "paste",
+    "visual_recovery": True,
     "openai_model": "gpt-6-luna",
     "anthropic_model": "claude-haiku-5-5",
     "xai_model": "grok-4.3",
