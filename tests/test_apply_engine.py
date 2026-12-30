@@ -1905,3 +1905,101 @@ def test_successfactors_state_dropdown_selects_saved_arizona(monkeypatch):
         ENGINE._pace = previous_pace
         ENGINE._choice_options = {}
 
+
+def test_nomura_page_keeps_selected_veteran_and_fills_given_salary_notice(monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from backend.apply.answers import remember_answers
+    from backend.settings_store import load_config, save_config
+
+    html = """
+    <html><body>
+      <form id="apply-form">
+        <div id="host"></div>
+        <button type="button" id="next" onclick="document.title='advanced'">Next</button>
+      </form>
+      <script>
+        const root = document.getElementById('host').attachShadow({mode: 'closed'});
+        root.innerHTML = `
+          <label>Salary expectations*<input aria-label="Salary expectations*" required aria-required="true"></label>
+          <label>Notice Period (in weeks)*<input aria-label="Notice Period (in weeks)*" required aria-required="true"></label>
+          <label>What is your veteran status?
+            <input role="combobox" aria-label="What is your veteran status?" aria-haspopup="listbox"
+                   aria-expanded="false" value="No Military Service" readonly>
+          </label>`;
+      </script>
+    </body></html>
+    """
+    previous = load_config().get("ai_provider")
+    save_config({"ai_provider": "mock"})
+    previous_pace = ENGINE._pace
+    previous_answers = dict(ENGINE._answers)
+    previous_status = ENGINE.state.status
+    previous_session = ENGINE.state.session_id
+    previous_resume = ENGINE._resume_event.is_set()
+    previous_stop = ENGINE._stop_event.is_set()
+    ENGINE._pace = lambda: None
+    ENGINE._answers = {}
+    ENGINE._choice_options = {}
+    ENGINE.state.status = "questions"
+    ENGINE._resume_event.clear()
+    ENGINE._stop_event.clear()
+    remember_answers({
+        "What is your veteran status?": "No Data",
+        "veteran status": "Not a veteran",
+    })
+    monkeypatch.setattr(ENGINE, "_ai_provider", lambda: "mock")
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            monkeypatch.setattr(ENGINE, "run_on_page", lambda fn, timeout=30.0: fn(page))
+            fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert "Salary expectations" in fields
+            assert "Notice Period (in weeks)" in fields
+            assert fields["Salary expectations"].get("required")
+            assert fields["Notice Period (in weeks)"].get("required")
+            veteran = fields["What is your veteran status?"]
+            assert veteran.get("value") == "No Military Service"
+            assert ENGINE._placeholder_answer("No Data")
+            assert not ENGINE._saved_answer_differs(veteran)
+            assert ENGINE._field_holds_intended_value(veteran, "Not a veteran")
+            pending = [str(field.get("label") or "") for field in ENGINE._unanswered_required_fields(page)]
+            assert "What is your veteran status?" not in pending
+            assert "Salary expectations" in pending
+            assert "Notice Period (in weeks)" in pending
+            asked = [str(field.get("label") or "") for field in ENGINE._unanswered_easy_apply_fields(page)]
+            assert "What is your veteran status?" not in asked
+            advanced, note = ENGINE._next_step(page, "Continue only if required answers are complete.")
+            assert not advanced
+            assert "Salary expectations" in note or "required" in note.lower()
+            assert page.title() != "advanced"
+            shown = ENGINE.chat.ask(ENGINE.state.session_id, "Show fields")["reply"]
+            assert "Salary expectations" in shown
+            assert "Notice Period (in weeks)" in shown
+            ENGINE.chat.ask(ENGINE.state.session_id, "salary 200000")
+            ENGINE.chat.ask(ENGINE.state.session_id, "and notice period, 2 weeks from the offer date")
+            live = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert live["Salary expectations"].get("value") == "200000"
+            assert live["Notice Period (in weeks)"].get("value") == "2"
+            assert live["What is your veteran status?"].get("value") == "No Military Service"
+            ENGINE.chat.ask(ENGINE.state.session_id, "please use a market salary")
+            live = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert live["Salary expectations"].get("value") == "200000"
+            browser.close()
+    finally:
+        save_config({"ai_provider": previous})
+        ENGINE._pace = previous_pace
+        ENGINE._answers = previous_answers
+        ENGINE._choice_options = {}
+        ENGINE.state.status = previous_status
+        ENGINE.state.session_id = previous_session
+        if previous_resume:
+            ENGINE._resume_event.set()
+        else:
+            ENGINE._resume_event.clear()
+        if previous_stop:
+            ENGINE._stop_event.set()
+        else:
+            ENGINE._stop_event.clear()
+

@@ -313,7 +313,11 @@ class ApplyEngine:
     def submit_answers(self, answers: dict[str, str]) -> dict[str, Any]:
         if self.state.status != "questions" or self.chat.lock.locked():
             raise RuntimeError("Wait for pending corrections and application questions.")
-        cleaned = {str(question): str(answer).strip() for question, answer in (answers or {}).items() if str(answer).strip()}
+        cleaned = {
+            str(question): str(answer).strip()
+            for question, answer in (answers or {}).items()
+            if str(answer).strip() and not self._placeholder_answer(str(answer))
+        }
         if not cleaned:
             raise RuntimeError("Enter an answer for each question")
         remember_answers({k: v for k, v in cleaned.items() if self.chat.temporary.get(k) != v})
@@ -1150,12 +1154,26 @@ class ApplyEngine:
     def _known_answer(self, question: str, profile: dict[str, Any]) -> str:
         wanted = normalize_question(question)
         for key, value in self._answers.items():
-            if normalize_question(key) == wanted and str(value).strip():
+            if normalize_question(key) == wanted and str(value).strip() and not self._placeholder_answer(str(value)):
                 return str(value).strip()
         remembered = remembered_answer(question)
-        if remembered:
+        if remembered and not self._placeholder_answer(remembered):
             return remembered
+        related = self._related_saved_answer(question)
+        if related:
+            return related
         return self._profile_answer(question, profile)
+
+    def _related_saved_answer(self, question: str) -> str:
+        wanted = normalize_question(question)
+        if "veteran" not in wanted:
+            return ""
+        stored = {**load_answers(), **{normalize_question(key): str(value) for key, value in self._answers.items()}}
+        for key, value in stored.items():
+            text = str(value or "").strip()
+            if "veteran" in normalize_question(key) and text and not self._placeholder_answer(text):
+                return text
+        return ""
 
     def _linkedin_chrome_field(self, el: Any) -> bool:
         try:
@@ -1732,6 +1750,10 @@ class ApplyEngine:
         blocker = self._address_blocker(page)
         if blocker:
             return False, blocker
+        missing = self._unanswered_required_fields(page)
+        if missing:
+            labels = ", ".join(str(field.get("label") or "required field") for field in missing[:6])
+            return False, f"Complete the required fields before continuing: {labels}."
         buttons = controls(page, NEXT)
         provider = self._ai_provider()
         if len(buttons) != 1 or not buttons[0].is_enabled():
@@ -2052,6 +2074,7 @@ class ApplyEngine:
                         const text = String(value || '').replace(/\\s+/g, ' ').trim();
                         if (!text || /^select\\b/i.test(text)) return true;
                         if (/^resumator_no_selection$/i.test(text)) return true;
+                        if (/^no data$/i.test(text) || /^no selection$/i.test(text)) return true;
                         return /^-*\\s*no answer\\s*-*$/i.test(text);
                       };
                       for (const el of root.querySelectorAll('input, textarea, select')) {
@@ -2219,11 +2242,11 @@ class ApplyEngine:
             prepared.extend(self._workday_fields(page))
         else:
             existing = {address_key(f.get("label", "")): f for f in prepared}
-            for item in address_fields(page, include_choices=True):
+            for item in address_fields(page, include_choices=True, include_text=True):
                 key = address_key(item["label"])
+                matches = [f for f in prepared if normalize_question(f["label"]) == normalize_question(item["label"])]
                 if item.get("managed_choice") and key not in {"country", "state"}:
                     # Only augment controls in the active application scope.
-                    matches = [f for f in prepared if normalize_question(f["label"]) == normalize_question(item["label"])]
                     if len(matches) == 1 and matches[0].get("kind") in {"select", "text"}:
                         target = matches[0]
                         required = target.get("required") or item["required"]
@@ -2237,7 +2260,20 @@ class ApplyEngine:
                         existing[key].update(item)
                     if item["required"]:
                         existing[key].update(required=True, optional=False)
-                else:
+                    continue
+                if key:
+                    prepared.append(item)
+                    existing[key] = item
+                    continue
+                if matches:
+                    target = matches[0]
+                    if item.get("required"):
+                        target.update(required=True, optional=False)
+                    if not target.get("address_node") and item.get("address_node"):
+                        target["address_node"] = item["address_node"]
+                    if not str(target.get("value") or "").strip() and item.get("value"):
+                        target["value"] = item["value"]
+                elif in_application_form(page, item) or item.get("required"):
                     prepared.append(item)
         return prepared
 
@@ -2285,6 +2321,7 @@ class ApplyEngine:
             if str(option).strip()
             and len(str(option).strip()) <= 180
             and str(option).strip().lower() != "on"
+            and not self._placeholder_answer(str(option))
             and normalize_question(str(option)) != normalize_question(str(item.get("label") or ""))
         ]
         kind = str(item.get("kind") or "text")
@@ -2511,6 +2548,8 @@ class ApplyEngine:
             return False
         if current == wanted or current.casefold() == wanted.casefold():
             return True
+        if self._equivalent_choice_answer(field, current, wanted):
+            return True
         if not self._is_choice_field(field):
             return False
         if choice_matches(field, wanted) or option_matches(current, wanted):
@@ -2524,6 +2563,8 @@ class ApplyEngine:
             str(option).strip()
             for option in (field.get("options") or [])
             if str(option).strip()
+            and not self._placeholder_answer(str(option))
+            and not self._placeholder_answer(str(option))
             and str(option).strip().lower() not in {"select", "select one", "please select", "on"}
         ]
 
@@ -2544,7 +2585,7 @@ class ApplyEngine:
         cleaned = []
         for option in options:
             text = str(option).strip()
-            if text and text not in cleaned and text.lower() not in {"select", "select one", "please select"}:
+            if text and text not in cleaned and not self._placeholder_answer(text) and text.lower() not in {"select", "select one", "please select"}:
                 cleaned.append(text)
         if key and cleaned:
             self._choice_options[key] = cleaned
@@ -2624,7 +2665,7 @@ class ApplyEngine:
             cleaned = []
             for option in options:
                 text = str(option).strip()
-                if text and text not in cleaned and text.lower() not in {"select", "select one", "please select", "no selection"}:
+                if text and text not in cleaned and not self._placeholder_answer(text) and text.lower() not in {"select", "select one", "please select", "no selection"}:
                     cleaned.append(text)
             options = cleaned
             key = normalize_question(str(field.get("label") or ""))
@@ -2709,7 +2750,43 @@ class ApplyEngine:
             return True
         return self._repair_field_format(page, field, value, error)
 
+    def _typed_answer(self, field: dict[str, Any], value: str) -> str:
+        text = str(value or "").strip()
+        if not text or self._placeholder_answer(text):
+            return ""
+        label = " ".join(
+            str(field.get(key) or "")
+            for key in ("label", "placeholder", "name")
+        ).lower()
+        if "notice" in label and "week" in label:
+            match = re.search(r"\d+", text.replace(",", ""))
+            return match.group(0) if match else ""
+        if "salary" in label or "compensation" in label:
+            match = re.search(r"\d[\d,]*", text)
+            return match.group(0).replace(",", "") if match else ""
+        return text
+
+    def _equivalent_choice_answer(self, field: dict[str, Any], current: str, known: str) -> bool:
+        label = str(field.get("label") or "").lower()
+        if "veteran" not in label:
+            return False
+        def not_veteran(text: str) -> bool:
+            hay = re.sub(r"\s+", " ", (text or "").strip().lower())
+            return any(
+                phrase in hay
+                for phrase in (
+                    "no military",
+                    "not a veteran",
+                    "not a protected veteran",
+                    "i am not a protected veteran",
+                    "non-veteran",
+                    "non veteran",
+                )
+            )
+        return not_veteran(current) and not_veteran(known)
+
     def _fill_easy_apply_field_once(self, page: Page, field: dict[str, Any], value: str) -> bool:
+        value = self._typed_answer(field, value)
         if not value:
             return False
         if self._field_holds_intended_value(field, value):
@@ -3220,7 +3297,7 @@ class ApplyEngine:
         text = re.sub(r"\s+", " ", (value or "").strip().lower())
         if not text or text.startswith("select "):
             return True
-        if text in {"resumator_no_selection", "select", "select one", "select an option"}:
+        if text in {"resumator_no_selection", "select", "select one", "select an option", "no data", "no selection"}:
             return True
         return bool(re.fullmatch(r"-*\s*no answer\s*-*", text))
 
@@ -3322,8 +3399,8 @@ class ApplyEngine:
                 from .easy_apply import years_option
                 known = years_option(known, options)
             elif "year" not in label.lower():
-                return known
-        return known
+                return self._typed_answer(field, known)
+        return self._typed_answer(field, known) if known else known
 
     def _resume_choice_field(self, field: dict[str, Any]) -> bool:
         label = str(field.get("label") or "").strip().lower()
@@ -3361,18 +3438,18 @@ class ApplyEngine:
 
     def _saved_answer_differs(self, field: dict[str, Any]) -> bool:
         label = str(field.get("label") or "").strip()
-        known = str(self._answers.get(label) or "").strip() or remembered_answer(label)
+        known = str(self._answers.get(label) or "").strip() or remembered_answer(label) or self._related_saved_answer(label)
         if not known:
             for key, value in self._answers.items():
-                if normalize_question(key) == normalize_question(label) and str(value).strip():
+                if normalize_question(key) == normalize_question(label) and str(value).strip() and not self._placeholder_answer(str(value)):
                     known = str(value).strip()
                     break
-        if not known:
+        if not known or self._placeholder_answer(known):
             return False
         current = str(field.get("value") or "").strip()
-        if not current:
+        if not current or self._placeholder_answer(current):
             return True
-        if self._field_holds_intended_value(field, known):
+        if self._field_holds_intended_value(field, known) or self._equivalent_choice_answer(field, current, known):
             return False
         if field.get("managed_choice"):
             return not choice_matches(field, known)
@@ -3383,8 +3460,8 @@ class ApplyEngine:
         if str(field.get("kind") or "") not in {"radio", "select"}:
             return False
         label = str(field.get("label") or "").strip()
-        known = str(self._answers.get(label) or "").strip() or remembered_answer(label)
-        if not known:
+        known = str(self._answers.get(label) or "").strip() or remembered_answer(label) or self._related_saved_answer(label)
+        if not known or self._placeholder_answer(known):
             return False
         return not self._easy_apply_field_answered(field)
 
