@@ -149,12 +149,61 @@ def final_control(page):
     return review_apply_control(page)
 
 
+def application_frames(page):
+    """Ignore hidden frames, authentication widgets and unrelated page embeds."""
+    for frame in page.frames:
+        if frame == page.main_frame or frame.is_detached():
+            continue
+        try:
+            if re.search(r"captcha|recaptcha|hcaptcha|turnstile|googleads|doubleclick|stripe\.com", frame.url, re.I):
+                continue
+            host = frame.frame_element()
+            if not host.is_visible() or host.evaluate("el => el.closest('[aria-hidden=true],nav,footer,header') !== null"):
+                continue
+            if frame.locator("input[type=password],input[autocomplete=one-time-code]").count():
+                continue
+            if frame.locator("form input:visible, form select:visible, form textarea:visible, [aria-required=true]:visible, :required:visible, [role=button]:visible, button:visible").count():
+                yield frame
+        except BrowserError:
+            continue
+
+
 def step_signature(page):
-    # Ignore clocks, busy indicators and button animation.
-    return tuple((frame.url, frame.evaluate("""() => Array.from(document.querySelectorAll(
-        'h1,h2,h3,[role=heading],[aria-current=step],label,input:not([type=hidden]),textarea,select'
-    )).filter(el=>el.getClientRects().length).map(el=>el.name || el.innerText || el.id).join('|')"""))
-                 for frame in page.frames if not frame.is_detached())
+    # Mutable labels, validation messages and analytics frames aren't steps.
+    signature = []
+    for frame in [page.main_frame, *application_frames(page)]:
+        try:
+            shape = frame.evaluate("""() => Array.from(document.querySelectorAll(
+                'h1,h2,h3,[role=heading],[aria-current=step],input:not([type=hidden]),textarea,select'
+            )).filter(el=>el.getClientRects().length &&
+                !el.closest('[role=alert],[aria-live],.error,[data-automation-id=errorMessage]'))
+                .map(el=>el.matches('input,textarea,select') ?
+                    [el.tagName,el.type,el.name,el.id,el.getAttribute('aria-label')].join(':') :
+                    el.innerText.trim()).join('|')""")
+            signature.append((frame.url.split("#")[0].split("?")[0], shape))
+        except BrowserError:
+            if not frame.is_detached():
+                raise
+    return tuple(signature)
+
+
+def validation_blocker(page):
+    for frame in [page.main_frame, *application_frames(page)]:
+        try:
+            issue = frame.evaluate(r"""() => {
+                const shown = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+                const bad = [...document.querySelectorAll('[aria-invalid=true],input:invalid,textarea:invalid,select:invalid')]
+                    .find(e => shown(e) && !e.disabled);
+                if (bad) return bad.getAttribute('aria-label') || bad.labels?.[0]?.innerText || bad.name || 'a required field';
+                const error = [...document.querySelectorAll('label,[role=alert],.error,[aria-live],[data-automation-id=errorMessage]')]
+                    .find(e => shown(e) && /is required|please (enter|select|provide)|invalid (input|value|format)|must be filled/i.test(e.innerText));
+                return error?.innerText || '';
+            }""")
+            if issue:
+                return "Check the employer’s validation message for " + " ".join(issue.split())[:140]
+        except BrowserError:
+            continue
+    return ""
 
 
 def click_next(page):
@@ -198,6 +247,9 @@ def click_next(page):
     for _ in range(24):
         page.wait_for_timeout(250)
         try:
+            if blocker := validation_blocker(page):
+                if step_signature(page) == before:
+                    return False, "Next was clicked. " + blocker
             if final_control(page) is not None:
                 return True, "Clicked Next. A submission button is now visible. Review the application before approving."
             after = step_signature(page)

@@ -25,6 +25,20 @@ def address_fields(page, *, include_choices=False, include_text=False):
         client = page.context.new_cdp_session(page)
         try:
             nodes = client.send("Accessibility.getFullAXTree")["nodes"]
+            # React Select clears its search box after committing an option.
+            if page.locator(".select__single-value").count():
+                for node in nodes:
+                    if node.get("role", {}).get("value") != "combobox" or not node.get("backendDOMNodeId"):
+                        continue
+                    try:
+                        selected = _node_call(client, node["backendDOMNodeId"], """function(){
+                            return this.closest('.select__value-container')
+                                ?.querySelector('.select__single-value')?.innerText;
+                        }""")
+                        if selected:
+                            node["value"] = {"value": selected}
+                    except BrowserError:
+                        continue
         finally:
             client.detach()
     except (BrowserError, AttributeError):
@@ -127,11 +141,29 @@ def _region(page, key):
     return _best_choice(fields)
 
 
+def is_country_label(label):
+    return address_key(label) == "country" or label.strip(" *:").casefold() == "country of residence"
+
+
+def country_name(value):
+    name = " ".join(str(value or "").casefold().split())
+    if name in {"us", "usa", "u.s.", "u.s.a.", "united states of america"}:
+        return "united states"
+    return name
+
+
+def country_option(value, options):
+    matches = [item for item in options if country_name(item) == country_name(value)]
+    return matches[0] if len(matches) == 1 else ""
+
+
 def choice_matches(field, value):
     current = str(field.get("value") or "").strip()
     wanted = str(value or "").strip()
     if not wanted or field.get("expanded") or field.get("disabled") or not current:
         return False
+    if is_country_label(field.get("label", "")):
+        return country_name(current) == country_name(wanted)
     if current.casefold() == wanted.casefold():
         return True
     from .easy_apply import option_matches
@@ -242,6 +274,8 @@ def choice_options(page, field, hint=""):
             if (!control.isConnected || control.disabled || !control.getClientRects().length) return false;
             if (control.tagName === 'SELECT') return 'select';
             control.focus();
+            if (control.closest('.select__value-container') && control.getAttribute('aria-expanded') !== 'true')
+                control.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, button:0}));
             if (control.getAttribute('aria-expanded') !== 'true') control.click();
             const button = control.parentElement && control.parentElement.querySelector('button[type=button].rcmpaginatedselectbutton, button[type=button][aria-haspopup=listbox]');
             if (button && button !== control && control.getAttribute('aria-expanded') !== 'true') button.click();
@@ -322,6 +356,8 @@ def _choose(page, field, value):
                 return 'selected';
             }
             control.focus();
+            if (control.closest('.select__value-container') && control.getAttribute('aria-expanded') !== 'true')
+                control.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, button:0}));
             if (control.getAttribute('aria-expanded') !== 'true') control.click();
             const button = control.parentElement && control.parentElement.querySelector('button[type=button].rcmpaginatedselectbutton, button[type=button][aria-haspopup=listbox]');
             if (button && button !== control && control.getAttribute('aria-expanded') !== 'true') button.click();
@@ -398,6 +434,16 @@ def select_region(page, key, value, country=""):
     field = _region(page, key)
     if field and choice_matches(field, value):
         return True
+    if key == "country" and field and field.get("managed_choice"):
+        client = page.context.new_cdp_session(page)
+        try:
+            labels = _read_select_options(client, field["address_node"])
+            if labels:
+                value = country_option(value, labels)
+                if not value:
+                    return False
+        finally:
+            client.detach()
     if key == "state":
         parent = _region(page, "country")
         if parent and parent["value"] and not parent.get("expanded"):

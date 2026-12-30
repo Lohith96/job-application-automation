@@ -35,8 +35,8 @@ from .answers import load_answers, normalize_question, remember_answers, remembe
 from . import workday
 from .chat import ApplicationChat
 from .recovery import PortalRecovery
-from .address import address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
-from .steps import NEXT, controls, final_control, click_next, navigation_status, step_signature
+from .address import is_country_label, country_option, address_key, address_fields, fill_address, select_region, select_choice, choice_matches, choice_options, in_application_form, _region
+from .steps import NEXT, controls, final_control, click_next, navigation_status, step_signature, application_frames
 from .easy_apply import (
     EASY_APPLY_ROOT_SELECTORS,
     choose_option,
@@ -172,6 +172,7 @@ class ApplyEngine:
         self._jd: str = ""
         self._answers: dict[str, str] = {}
         self._skipped: set[str] = set()
+        self._field_frames = {}
         self._review_approved = False
         self._review_edits: dict[str, str] = {}
         self._headed = True
@@ -266,6 +267,7 @@ class ApplyEngine:
         self._jd = jd_text
         self._answers = answers or {}
         self._skipped.clear()
+        self._field_frames.clear()
         self._verify_asked = {}
         self._wd_options = {}
         self._choice_options = {}
@@ -1363,7 +1365,8 @@ class ApplyEngine:
                     continue
         except Exception:
             return False
-        return filled >= 1
+        return filled >= 1 or any(frame.locator("form input:visible,form select:visible,form textarea:visible").count()
+                                  for frame in application_frames(page))
 
     def _share_profile_continue(self, page: Page) -> Any | None:
         if self._easy_apply_open(page):
@@ -2069,8 +2072,30 @@ class ApplyEngine:
                 return btn
         return None
 
+    def _field_scope(self, page, field):
+        if not field.get("frame_key"):
+            return self._easy_apply_scope(page)
+        frame = self._field_frames.get(field["frame_key"])
+        if not frame or frame.is_detached() or frame.page != page:
+            return None
+        if field["frame_key"] != self._frame_key(frame) or not frame.frame_element().is_visible():
+            return None
+        return frame.locator("body")
+
+    @staticmethod
+    def _frame_key(frame):
+        return str(id(frame)) + ":" + hashlib.sha256(frame.url.encode()).hexdigest()[:16]
+
     def _read_easy_apply_fields(self, page: Page) -> list[dict[str, Any]]:
-        root = self._easy_apply_scope(page)
+        fields = self._read_scope_fields(page, self._easy_apply_scope(page))
+        for frame in application_frames(page):
+            key = self._frame_key(frame)
+            self._field_frames[key] = frame
+            for item in self._read_scope_fields(page, frame.locator("body"), embedded=True):
+                fields.append({**item, "frame_key": key})
+        return fields
+
+    def _read_scope_fields(self, page, root, embedded=False):
         try:
             fields = list(
                 root.evaluate(
@@ -2290,6 +2315,8 @@ class ApplyEngine:
                         fields.push({
                           kind: tag === 'select' || combo ? 'select' : (tag === 'textarea' ? 'textarea' : (isDate ? 'date' : 'text')),
                           input_type: inputType,
+                          searchable: combo && tag === 'input' && !el.readOnly,
+                          expanded: combo && el.getAttribute('aria-expanded') === 'true',
                           name: el.getAttribute('name') || '',
                           label,
                           placeholder,
@@ -2339,6 +2366,8 @@ class ApplyEngine:
             if not isinstance(field, dict):
                 continue
             prepared.append(self._with_question_format(field))
+        if embedded:
+            return prepared
         if workday.is_workday_page(page):
             prepared.extend(self._workday_fields(page))
         else:
@@ -2504,7 +2533,9 @@ class ApplyEngine:
         label = str(field.get("label") or "").strip()
         if not label:
             return False
-        root = self._easy_apply_scope(page)
+        root = self._field_scope(page, field)
+        if root is None:
+            return False
         try:
             return bool(
                 root.evaluate(
@@ -2530,7 +2561,9 @@ class ApplyEngine:
         if not option:
             return False
         label = str(field.get("label") or "")
-        root = self._easy_apply_scope(page)
+        root = self._field_scope(page, field)
+        if root is None:
+            return False
         clicked = False
         try:
             entries = root.locator(".ashby-application-form-field-entry, fieldset")
@@ -2594,6 +2627,8 @@ class ApplyEngine:
 
     def _yesno_accepted(self, page: Page, field: dict[str, Any], option: str) -> bool:
         for live in self._read_easy_apply_fields(page):
+            if live.get("frame_key") != field.get("frame_key"):
+                continue
             if normalize_question(str(live.get("label") or "")) != normalize_question(str(field.get("label") or "")):
                 continue
             current = str(live.get("value") or "").strip()
@@ -2685,6 +2720,8 @@ class ApplyEngine:
 
     def _question_radio_accepted(self, page: Page, field: dict[str, Any], option: str) -> bool:
         for live in self._read_easy_apply_fields(page):
+            if live.get("frame_key") != field.get("frame_key"):
+                continue
             if normalize_question(str(live.get("label") or "")) != normalize_question(str(field.get("label") or "")):
                 continue
             current = str(live.get("value") or "").strip()
@@ -2701,6 +2738,8 @@ class ApplyEngine:
         wanted = str(value or "").strip()
         if not wanted or not current or field.get("expanded") or self._placeholder_answer(current):
             return False
+        if is_country_label(field.get("label", "")):
+            return choice_matches(field, wanted)
         if current == wanted or current.casefold() == wanted.casefold():
             return True
         if self._numeric_answer_matches(field, current, wanted):
@@ -2733,6 +2772,8 @@ class ApplyEngine:
         if key and key in self._choice_options:
             return list(self._choice_options[key])
         options: list[str] = []
+        if field.get("frame_key"):
+            return self._open_and_read_choice_options(page, field)
         if field.get("workday") == "dropdown":
             options = list(workday.dropdown_options(page, str(field.get("wd_key") or "")) or [])
         elif field.get("managed_choice") or field.get("address_node") or address_key(str(field.get("label") or "")) in {"country", "state"}:
@@ -2772,7 +2813,7 @@ class ApplyEngine:
             control.click(timeout=3000)
             page.wait_for_timeout(200)
             options = []
-            loc = page.locator("[role='option'], [role='menuitem'], [role='listboxoption']")
+            loc = self._field_scope(page, field).locator("[role='option'], [role='menuitem'], [role='listboxoption']")
             for item in loc.all():
                 try:
                     if not item.is_visible():
@@ -2817,7 +2858,7 @@ class ApplyEngine:
 
     def _resolve_choice_option(self, page: Page, field: dict[str, Any], answer: str) -> str:
         options = self._read_page_choice_options(page, field)
-        if not options and answer:
+        if not options and answer and not field.get("frame_key"):
             options = list(choice_options(page, field, hint=answer) or [])
             cleaned = []
             for option in options:
@@ -2831,6 +2872,8 @@ class ApplyEngine:
             field["options"] = options
         if not options:
             return ""
+        if is_country_label(field.get("label", "")):
+            return country_option(answer, options)
         mapped = choose_option(answer, options)
         if mapped:
             return mapped
@@ -2845,7 +2888,7 @@ class ApplyEngine:
             if country:
                 country_field = next((item for item in address_fields(page) if address_key(item["label"]) == "country"), None)
                 if country_field:
-                    mapped_country = choose_option(country, self._read_page_choice_options(page, country_field)) or country
+                    mapped_country = country_option(country, self._read_page_choice_options(page, country_field)) or country
             return select_region(page, address_key(field["label"]), option, mapped_country)
         control = self._find_field_control(page, field)
         if control is None:
@@ -2865,7 +2908,7 @@ class ApplyEngine:
                 page.wait_for_timeout(200)
                 matches = [
                     item
-                    for item in page.locator("[role='option'], [role='menuitem'], [role='listboxoption']").all()
+                    for item in self._field_scope(page, field).locator("[role='option'], [role='menuitem'], [role='listboxoption']").all()
                     if item.is_visible() and " ".join((item.inner_text() or "").split()).casefold() == option.casefold()
                 ]
                 if len(matches) != 1:
@@ -2882,7 +2925,8 @@ class ApplyEngine:
                 (
                     item
                     for item in self._read_easy_apply_fields(page)
-                    if normalize_question(str(item.get("label") or "")) == normalize_question(str(field.get("label") or ""))
+                    if item.get("frame_key") == field.get("frame_key")
+                    and normalize_question(str(item.get("label") or "")) == normalize_question(str(field.get("label") or ""))
                 ),
                 field,
             )
@@ -2954,16 +2998,72 @@ class ApplyEngine:
             )
         return not_veteran(current) and not_veteran(known)
 
+    def _fill_searchable(self, page, field, value):
+        # Some portals associate an input with its field container rather
+        # than with a label or accessible name. Query its own popup only.
+        root = self._field_scope(page, field)
+        control = self._find_field_control(page, field)
+        if root is None or control is None:
+            return False
+        try:
+            handle = control.element_handle(timeout=1500)
+            if not handle or not handle.evaluate("e=>e.matches('input:not([readonly])') && !e.disabled"):
+                return False
+            original = handle.input_value()
+            handle.fill(value, timeout=2000)
+            for _ in range(20):
+                page.wait_for_timeout(180)
+                if self._stop_event.is_set():
+                    return False
+                ids = (handle.get_attribute("aria-controls") or handle.get_attribute("aria-owns") or "").split()
+                if ids:
+                    options = [el for el in root.locator('[role=option]:visible').all()
+                               if el.evaluate("""(el,ids)=>{
+                                   for(let n=el;n;n=n.parentElement) if(ids.includes(n.id)) return true;
+                                   return false;
+                               }""", ids)]
+                else:
+                    options = control.locator("..").locator('[role=option]:visible').all()
+                if not options:
+                    continue
+                names = [" ".join(el.inner_text(timeout=500).split()) for el in options]
+                if is_country_label(field["label"]):
+                    chosen = country_option(value, names)
+                else:
+                    chosen = self._listed_option(value, names)
+                    if not chosen and field["label"].casefold() == "location" and "," in value:
+                        matches = [n for n in names if n.casefold().startswith(value.casefold() + ",")]
+                        chosen = matches[0] if len(matches) == 1 else ""
+                if not chosen:
+                    continue
+                option = options[names.index(chosen)].element_handle(timeout=500)
+                if not option or " ".join(option.inner_text().split()) != chosen:
+                    continue
+                option.click(timeout=2000)
+                page.wait_for_timeout(350)
+                return handle.evaluate("""(el,value)=>el.isConnected && el.value.trim()===value &&
+                    el.getAttribute('aria-expanded')!=='true' && el.getAttribute('aria-invalid')!=='true'""", chosen)
+            if handle.input_value() == value:
+                handle.fill(original, timeout=1000)
+                handle.press("Escape", timeout=1000)
+            return False
+        except Exception:
+            return False
+
     def _fill_easy_apply_field_once(self, page: Page, field: dict[str, Any], value: str) -> bool:
         if self._is_skipped(field.get("label")):
             return False
         value = self._typed_answer(field, value)
         if not value:
             return False
+        if field.get("frame_key") and self._field_scope(page, field) is None:
+            return False
         if field.get("review"):
             return bool(str(field.get("value") or "").strip())
         if self._field_holds_intended_value(field, value):
             return True
+        if field.get("searchable") and not field.get("managed_choice"):
+            return self._fill_searchable(page, field, value)
         if field.get("workday"):
             filled = workday.fill_field(page, field, value)
             self._capture_live(page)
@@ -2988,7 +3088,9 @@ class ApplyEngine:
             return False
         if field.get("address_node"):
             return fill_address(page, field, value)
-        root = self._easy_apply_scope(page)
+        root = self._field_scope(page, field)
+        if root is None:
+            return False
         label = str(field.get("label") or "")
         kind = str(field.get("kind") or "text")
         name = str(field.get("name") or "")
@@ -3186,7 +3288,13 @@ class ApplyEngine:
                 pass
         name = str(field.get("name") or "")
         label = str(field.get("label") or "")
-        root = self._easy_apply_scope(page)
+        root = self._field_scope(page, field)
+        if root is None:
+            return None
+        if field.get("searchable"):
+            combos = root.locator("input[role=combobox]:visible, input[aria-autocomplete=list]:visible")
+            matches = [item for item in combos.all() if self._question_label(item) == label]
+            return matches[0] if len(matches) == 1 else None
         loc = root.locator("input, textarea, select, button")
         try:
             count = loc.count()
@@ -3519,7 +3627,7 @@ class ApplyEngine:
         return "us citizen" in options or "green card" in options or "need sponsorship" in options
 
     def _location_part_field(self, field: dict[str, Any] | str) -> bool:
-        if isinstance(field, dict) and address_key(field.get("label") or "") == "country":
+        if isinstance(field, dict) and is_country_label(field.get("label") or ""):
             return False
         hay = field if isinstance(field, str) else " ".join(
             str(field.get(key) or "") for key in ("label", "name", "placeholder")
@@ -3588,6 +3696,8 @@ class ApplyEngine:
                 known = str(profile.get("work_authorization") or "")
         options = [str(option).strip() for option in (field.get("options") or []) if str(option).strip()]
         if known and options:
+            if key == "country":
+                return country_option(known, options) or known
             mapped = choose_option(known, options)
             if mapped:
                 known = mapped
@@ -3652,7 +3762,7 @@ class ApplyEngine:
             return True
         if self._field_holds_intended_value(field, known) or self._equivalent_choice_answer(field, current, known):
             return False
-        if field.get("managed_choice"):
+        if field.get("managed_choice") or address_key(label) == "country":
             return not choice_matches(field, known)
         mapped = choose_option(known, list(field.get("options") or [])) or known
         return not (option_matches(current, mapped) or option_matches(current, known) or current.lower() == known.lower())
@@ -3679,7 +3789,13 @@ class ApplyEngine:
         return True
 
     def _field_rejected(self, page: Page, field: dict[str, Any]) -> bool:
-        text = self._easy_apply_text(page).lower()
+        if field.get("frame_key"):
+            root = self._field_scope(page, field)
+            if root is None:
+                return True
+            text = root.inner_text().lower()
+        else:
+            text = self._easy_apply_text(page).lower()
         if "invalid input" not in text and "this field is required" not in text:
             return False
         label = str(field.get("label") or "").strip().lower()
@@ -3972,7 +4088,8 @@ class ApplyEngine:
     def _apply_review_edits(self, page: Page) -> None:
         if not self._review_edits:
             return
-        managed = {f["label"]: f for f in self._read_easy_apply_fields(page) if f.get("managed_choice")}
+        managed = {f["label"]: f for f in self._read_easy_apply_fields(page)
+                   if f.get("managed_choice") or f.get("frame_key") or f.get("searchable")}
         failed = set()
         for label, field in managed.items():
             if label not in self._review_edits:
@@ -4269,7 +4386,9 @@ class ApplyEngine:
         return ""
 
     def _clear_field(self, page: Page, field: dict[str, Any]) -> None:
-        root = self._easy_apply_scope(page)
+        root = self._field_scope(page, field)
+        if root is None:
+            return None
         label = str(field.get("label") or "")
         name = str(field.get("name") or "")
         loc = root.locator("input, textarea, select")
@@ -4289,12 +4408,12 @@ class ApplyEngine:
     def _fill_saved_answers(self, page: Page, fields: list[dict[str, Any]] | None = None) -> None:
         profile = load_apply_profile(self._resume_path)
         live = {
-            normalize_question(str(field.get("label") or "")): field
+            (field.get("frame_key"), normalize_question(str(field.get("label") or ""))): field
             for field in self._read_easy_apply_fields(page)
         }
         for field in fields or list(live.values()):
             label = str(field.get("label") or "").strip()
-            current = live.get(normalize_question(label), field)
+            current = live.get((field.get("frame_key"), normalize_question(label)), field)
             if current.get("review"):
                 continue
             known = self._known_easy_apply_answer(current, profile)
@@ -4304,7 +4423,7 @@ class ApplyEngine:
                 known = format_date_value(known, str(current.get("format") or "YYYY-MM-DD")) or known
             if self._field_holds_intended_value(current, known):
                 continue
-            if known and (not self._easy_apply_field_answered(current) or self._saved_answer_differs(current)):
+            if known and (address_key(label) == "country" or not self._easy_apply_field_answered(current) or self._saved_answer_differs(current)):
                 self._fill_easy_apply_field(page, current, known)
 
     def _verify_filled_fields(self, page: Page) -> None:
