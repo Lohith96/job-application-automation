@@ -1805,3 +1805,103 @@ def test_saved_dropdown_answers_are_selected_and_filled_fields_are_left_alone(mo
         ENGINE._pace = previous_pace
         ENGINE._choice_options = {}
 
+
+def test_successfactors_state_dropdown_selects_saved_arizona(monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from backend.ai.adapter import AIAdapter
+    from backend.settings_store import load_config, save_config
+
+    html = """
+    <html><body>
+      <form id="apply-form">
+        <label id="country-label">Country</label>
+        <input id="country" role="combobox" aria-labelledby="country-label" value="United States" readonly />
+        <div class="rcmFormField" id="state-wrap">
+          <label id="state-label">State/Province</label>
+          <input id="state" class="rcmpaginatedselectinput" role="combobox" aria-labelledby="state-label"
+                 aria-owns="state-list" aria-expanded="false" placeholder="Select" readonly />
+          <button type="button" class="rcmpaginatedselectbutton" aria-label="State/Province">Open</button>
+          <ul id="state-list" role="listbox" hidden></ul>
+        </div>
+      </form>
+      <script>
+        const states = ['Alabama', 'Alaska', 'Colorado', 'Arkansas', 'California'];
+        const input = document.getElementById('state');
+        const list = document.getElementById('state-list');
+        const button = document.querySelector('.rcmpaginatedselectbutton');
+        const render = (filter) => {
+          const wanted = String(filter || '').trim().toLowerCase();
+          const rows = states.filter((name) => !wanted || name.toLowerCase().includes(wanted));
+          list.innerHTML = rows.map((name) => `<li role="option"><a title="${name}">${name}</a></li>`).join('');
+          list.hidden = false;
+          input.setAttribute('aria-expanded', 'true');
+          list.querySelectorAll('[role=option]').forEach((option) => {
+            option.addEventListener('click', () => {
+              input.value = option.innerText.trim();
+              input.placeholder = '';
+              list.hidden = true;
+              input.setAttribute('aria-expanded', 'false');
+            });
+          });
+        };
+        const open = () => render('');
+        input.addEventListener('click', open);
+        button.addEventListener('click', open);
+        document.addEventListener('keydown', (event) => {
+          if (event.key !== 'Escape') return;
+          list.hidden = true;
+          input.setAttribute('aria-expanded', 'false');
+        });
+      </script>
+    </body></html>
+    """
+    previous = load_config().get("ai_provider")
+    save_config({"ai_provider": "mock"})
+    ENGINE._choice_options = {}
+    previous_pace = ENGINE._pace
+    ENGINE._pace = lambda: None
+    asked = []
+
+    def fake_complete(self, prompt):
+        asked.append(prompt)
+        if "choose_portal_option" in prompt and '"answer": "CO"' in prompt:
+            return json.dumps({"option": "Colorado", "reason": "CO is the listed Colorado option."})
+        if "choose_portal_option" in prompt and "Desert State" in prompt:
+            return json.dumps({"option": "Sonora", "reason": "invented"})
+        return json.dumps({"option": "", "reason": "No listed option matches the given answer."})
+
+    monkeypatch.setattr(AIAdapter, "complete", fake_complete)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            state = fields["State/Province"]
+            assert state.get("kind") == "select"
+            assert not state.get("options")
+            assert ENGINE._fill_easy_apply_field(page, state, "Colorado")
+            assert page.input_value("#state") == "Colorado"
+            live = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert ENGINE._field_holds_intended_value(live["State/Province"], "Colorado")
+            page.evaluate("() => { window.stateOpens = 0; document.getElementById('state').addEventListener('click', () => { window.stateOpens += 1; }); }")
+            assert ENGINE._fill_easy_apply_field(page, live["State/Province"], "Colorado")
+            assert page.input_value("#state") == "Colorado"
+            assert page.evaluate("() => window.stateOpens") == 0
+            page.evaluate("() => { const input = document.getElementById('state'); input.value = ''; input.placeholder = 'Select'; }")
+            ENGINE._choice_options = {}
+            fresh = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert ENGINE._fill_easy_apply_field(page, fresh["State/Province"], "CO")
+            assert page.input_value("#state") == "Colorado"
+            assert any("choose_portal_option" in prompt and "CO" in prompt for prompt in asked)
+            page.evaluate("() => { const input = document.getElementById('state'); input.value = ''; input.placeholder = 'Select'; }")
+            ENGINE._choice_options = {}
+            again = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert not ENGINE._fill_easy_apply_field(page, again["State/Province"], "Desert State")
+            assert page.input_value("#state") == ""
+            browser.close()
+    finally:
+        save_config({"ai_provider": previous})
+        ENGINE._pace = previous_pace
+        ENGINE._choice_options = {}
+

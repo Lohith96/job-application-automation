@@ -54,7 +54,7 @@ def address_fields(page, *, include_choices=False):
         result.append(dict(kind="select" if choice else "text", label=label, name="", required=required,
                            optional=not required, value=value, expanded=bool(props.get("expanded")),
                            disabled=bool(props.get("disabled")), managed_choice=choice,
-                           address_node=node["backendDOMNodeId"]))
+                           address_node=node["backendDOMNodeId"], role=role))
     return result
 
 
@@ -99,9 +99,26 @@ def _node_call(client, node, script, value=""):
     return result.get("result", {}).get("value")
 
 
+_CHOICE_ROLE_RANK = {"combobox": 0, "textbox": 1, "ComboBoxMenuButton": 2, "spinbutton": 3, "ComboBoxGrouping": 4}
+
+
+def _best_choice(fields):
+    usable = [field for field in fields if field.get("address_node") and not field.get("disabled")]
+    if not usable:
+        usable = [field for field in fields if field.get("address_node")]
+    if not usable:
+        return None
+    usable.sort(key=lambda field: _CHOICE_ROLE_RANK.get(field.get("role"), 5))
+    best_rank = _CHOICE_ROLE_RANK.get(usable[0].get("role"), 5)
+    top = [field for field in usable if _CHOICE_ROLE_RANK.get(field.get("role"), 5) == best_rank]
+    return top[0] if len(top) == 1 else None
+
+
 def _region(page, key):
     fields = [f for f in address_fields(page) if address_key(f["label"]) == key]
-    return fields[0] if len(fields) == 1 else None
+    if len(fields) == 1:
+        return fields[0]
+    return _best_choice(fields)
 
 
 def choice_matches(field, value):
@@ -161,32 +178,76 @@ def in_application_form(page, field):
 def _unique_choice(page, label):
     matches = [f for f in address_fields(page, include_choices=True)
                if f["label"] == label and f["managed_choice"]]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    return _best_choice(matches)
 
 
-def choice_options(page, field):
+def _read_select_options(client, node):
+    return _node_call(client, node, """function() {
+        const select = this.tagName === 'SELECT' ? this : (this.querySelector && this.querySelector('select'));
+        if (!select) return [];
+        return [...select.options].map(o => (o.label || o.text || o.value || '').trim()).filter(Boolean);
+    }""") or []
+
+
+def _read_open_options(page):
+    try:
+        return page.evaluate("""() => {
+            const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+            const skip = (text) => !text || /^(select|select one|please select|no selection)$/i.test(text);
+            const visible = (el) => {
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') return false;
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            };
+            const roots = [document, ...[...document.querySelectorAll('*')].map(el => el.shadowRoot).filter(Boolean)];
+            const options = [];
+            for (const root of roots) {
+                for (const el of root.querySelectorAll('[role=option], [role=menuitem], [role=listboxoption], li[role=option], .rcmpaginatedselectitem, [class*="paginatedselect"] li')) {
+                    if (!visible(el)) continue;
+                    const text = clean(el.getAttribute('title') || (el.querySelector('a') && (el.querySelector('a').getAttribute('title') || el.querySelector('a').innerText)) || el.innerText || el.textContent);
+                    if (!skip(text) && !options.includes(text)) options.push(text);
+                }
+            }
+            return options;
+        }""") or []
+    except BrowserError:
+        return []
+
+
+def choice_options(page, field, hint=""):
     """Open a choice control, read the portal options, then close it."""
     label = str((field or {}).get("label") or "")
     current = field if field.get("address_node") else _unique_choice(page, label)
+    if (not current or not current.get("address_node")) and address_key(label) in {"country", "state"}:
+        current = _region(page, address_key(label))
+    if not current or not current.get("address_node"):
+        current = _unique_choice(page, label)
     if not current or not current.get("address_node"):
         return []
     client = page.context.new_cdp_session(page)
     try:
         opened = _node_call(client, current["address_node"], """function() {
-            if (!this.isConnected || this.disabled || !this.getClientRects().length) return false;
-            if (this.tagName === 'SELECT') return 'select';
-            this.focus();
-            if (this.getAttribute('aria-expanded') !== 'true') this.click();
-            return 'popup';
+            const control = (this.tagName === 'SELECT' || this.matches('input,[role=combobox],button'))
+                ? this
+                : (this.querySelector && this.querySelector('select, input, [role=combobox], button')) || this;
+            if (!control.isConnected || control.disabled || !control.getClientRects().length) return false;
+            if (control.tagName === 'SELECT') return 'select';
+            control.focus();
+            if (control.getAttribute('aria-expanded') !== 'true') control.click();
+            const button = control.parentElement && control.parentElement.querySelector('button, [role=button], .rcmpaginatedselectbutton');
+            if (button && control.getAttribute('aria-expanded') !== 'true') button.click();
+            return control.matches('input:not([readonly])') ? 'editable' : 'popup';
         }""")
         if opened == "select":
-            return _node_call(client, current["address_node"], """function() {
-                return [...this.options].map(o => (o.label || o.text || o.value || '').trim()).filter(Boolean);
-            }""") or []
+            return [option for option in _read_select_options(client, current["address_node"]) if option]
         if not opened:
-            return []
+            nested = _read_select_options(client, current["address_node"])
+            return nested
         options = []
-        for _ in range(12):
+        for attempt in range(16):
             page.wait_for_timeout(120)
             nodes = client.send("Accessibility.getFullAXTree")["nodes"]
             options = []
@@ -197,10 +258,22 @@ def choice_options(page, field):
                 if role not in {"option", "menuitem", "listboxoption"}:
                     continue
                 text = str(node.get("name", {}).get("value") or "").strip()
-                if text and text not in options and text.lower() not in {"select", "select one", "please select"}:
+                if text and text not in options and text.lower() not in {"select", "select one", "please select", "no selection"}:
+                    options.append(text)
+            for text in _read_open_options(page):
+                if text not in options:
                     options.append(text)
             if options:
                 break
+            if hint and attempt in {2, 8} and opened == "editable":
+                _node_call(client, current["address_node"], """function() {
+                    const control = this.matches('input') ? this : (this.querySelector && this.querySelector('input'));
+                    if (!control || control.readOnly || control.disabled) return false;
+                    control.focus();
+                    control.select();
+                    return true;
+                }""")
+                page.keyboard.insert_text(str(hint))
         try:
             page.keyboard.press("Escape")
         except BrowserError:
@@ -227,20 +300,25 @@ def _choose(page, field, value):
     client = page.context.new_cdp_session(page)
     try:
         outcome = _node_call(client, field["address_node"], """function(value) {
-            if (!this.isConnected || this.disabled || this.getAttribute('aria-disabled') === 'true'
-                || !this.getClientRects().length) return false;
-            if (this.tagName === 'SELECT') {
-                const options = [...this.options].filter(o => !o.disabled &&
+            const control = (this.tagName === 'SELECT' || this.matches('input,[role=combobox],button'))
+                ? this
+                : (this.querySelector && this.querySelector('select, input, [role=combobox], button')) || this;
+            if (!control.isConnected || control.disabled || control.getAttribute('aria-disabled') === 'true'
+                || !control.getClientRects().length) return false;
+            if (control.tagName === 'SELECT') {
+                const options = [...control.options].filter(o => !o.disabled &&
                     o.label.trim().toLowerCase() === value.toLowerCase());
                 if (options.length !== 1) return false;
-                this.selectedIndex = options[0].index;
+                control.selectedIndex = options[0].index;
                 for (const type of ['input','change'])
-                    this.dispatchEvent(new Event(type, {bubbles:true, composed:true}));
+                    control.dispatchEvent(new Event(type, {bubbles:true, composed:true}));
                 return 'selected';
             }
-            this.focus();
-            if (this.getAttribute('aria-expanded') !== 'true') this.click();
-            return this.matches('input:not([readonly])') ? 'editable' : 'popup';
+            control.focus();
+            if (control.getAttribute('aria-expanded') !== 'true') control.click();
+            const button = control.parentElement && control.parentElement.querySelector('button, [role=button], .rcmpaginatedselectbutton');
+            if (button && control.getAttribute('aria-expanded') !== 'true') button.click();
+            return control.matches('input:not([readonly])') ? 'editable' : 'popup';
         }""", value)
         if not outcome:
             return False
@@ -265,6 +343,23 @@ def _choose(page, field, value):
                             }""", owned)]
                 if len(options) == 1 and _click_option(client, page, options[0]["backendDOMNodeId"], value):
                     break
+                if not options:
+                    clicked = page.evaluate("""(wanted) => {
+                        const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                        const visible = (el) => {
+                            const style = window.getComputedStyle(el);
+                            if (style.display === 'none' || style.visibility === 'hidden') return false;
+                            const rect = el.getBoundingClientRect();
+                            return rect.width > 0 && rect.height > 0;
+                        };
+                        const nodes = [...document.querySelectorAll('[role=option], [role=menuitem], [role=listboxoption], li[role=option] a, li[role=option]')];
+                        const match = nodes.find((el) => visible(el) && clean(el.getAttribute('title') || el.innerText || el.textContent) === clean(wanted));
+                        if (!match) return false;
+                        match.click();
+                        return true;
+                    }""", value)
+                    if clicked:
+                        break
                 if attempt in (2, 11) and outcome == "editable":
                     focused = _node_call(client, field["address_node"], """function() {
                         if (!this.isConnected || this.disabled || this.readOnly) return false;
