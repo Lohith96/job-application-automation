@@ -592,6 +592,13 @@ FIND_CARDS_JS = """
 """
 
 
+class LinkedInBusy(LinkedInError):
+    """An application is using the shared window, so nothing else can run in it."""
+
+
+BUSY = "Apply with AI is still using the LinkedIn window. Finish or cancel that application, then try again."
+
+
 class LinkedInSession:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -624,18 +631,22 @@ class LinkedInSession:
         self._thread.start()
 
     def _call(self, fn: Callable[[], Any], timeout: float = 180.0) -> Any:
+        if self._apply_busy:
+            raise LinkedInBusy(BUSY)
         self._ensure_thread()
         done = threading.Event()
         box: dict[str, Any] = {}
         self._commands.put((fn, done, box))
         if not done.wait(timeout):
+            box["cancelled"] = True
             raise LinkedInError("Timed out waiting for the LinkedIn browser session")
         if "error" in box:
             raise box["error"]
         return box.get("value")
 
     def enqueue(self, fn: Callable[[], Any]) -> None:
-        """Run work on the LinkedIn Playwright thread without waiting for it to finish."""
+        """Run an application on the LinkedIn Playwright thread without waiting for it to finish."""
+        self._apply_busy = True
         self._ensure_thread()
         done = threading.Event()
         box: dict[str, Any] = {}
@@ -665,12 +676,15 @@ class LinkedInSession:
 
     def release_apply(self) -> None:
         self._apply_busy = False
+        if self.state.get("signed_in"):
+            self._set(message="LinkedIn signed-in session is ready.")
 
     def _loop(self) -> None:
         while True:
             fn, done, box = self._commands.get()
             try:
-                box["value"] = fn()
+                if not box.get("cancelled"):
+                    box["value"] = fn()
             except Exception as exc:
                 box["error"] = exc
             done.set()
@@ -757,8 +771,10 @@ class LinkedInSession:
             except Exception:
                 pages = []
             if pages:
-                linkedin_pages = [page for page in pages if "linkedin.com" in (page.url or "")]
-                self._page = (linkedin_pages or pages)[-1]
+                # Leave an employer's page, such as a submitted application, open in its own tab.
+                usable = [page for page in pages if is_linkedin_url(page.url or "")] or [
+                    page for page in pages if (page.url or "about:blank").startswith(("about:", "chrome:"))]
+                self._page = usable[-1] if usable else self._context.new_page()
                 try:
                     self._page.bring_to_front()
                 except Exception:
