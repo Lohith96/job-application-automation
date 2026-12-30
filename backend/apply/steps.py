@@ -22,6 +22,7 @@ _BUTTONS = ("button:visible, [role=button]:visible, input[type=button]:visible, 
             "a[href]:visible, ui5-button:visible, .sapMBtn:visible")
 APPLY_TO_JOB = re.compile(r"^apply to (?:this |the )?(?:job|position|role)$", re.I)
 BACK = re.compile(r"^(?:back|previous)$", re.I)
+BACK_STEP = re.compile(r"^[\s←‹<«]*(?:go )?(?:back|previous)(?: (?:to )?(?:the )?(?:previous )?(?:step|page|section))?$", re.I)
 REVIEW_APPLY = re.compile(r"^apply$", re.I)
 REVIEW_CLOSE = re.compile(r"^close$", re.I)
 
@@ -314,6 +315,25 @@ def validation_blocker(page):
         except BrowserError:
             continue
     return ""
+
+
+def click_back(page):
+    """Click the step's one Back button and verify that the step changed."""
+    buttons = controls(page, BACK_STEP)
+    if len(buttons) != 1:
+        return False, "I can't see one Back button on this step. Use the browser window to go back."
+    if not buttons[0].is_enabled():
+        return False, "The Back button is disabled on this step."
+    before = step_signature(page)
+    try:
+        buttons[0].click(timeout=4000)
+        for _ in range(32):
+            page.wait_for_timeout(250)
+            if step_signature(page) != before:
+                return True, "Went back a step."
+    except BrowserError:
+        return False, "I couldn't go back. Check the browser for a dialog covering the page."
+    return False, "Back was clicked but the page did not change steps."
 
 
 def click_next(page, caption=""):

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
+import { readAnswer } from "./readAnswer.js";
 
 export default function AnswerSteps({state, answers, setAnswers, onDone, busy, questionRef, explain}) {
   const [index, setIndex] = useState(0);
@@ -25,27 +26,52 @@ export default function AnswerSteps({state, answers, setAnswers, onDone, busy, q
 
   useEffect(() => {
     questionRef.current = text => {
-      if (disabled || reviewing) return false;
-      const command = text.trim().toLowerCase().replace(/[.!?]+$/, "");
-      if (["why", "why are you asking", "explain", "explain this question", "what does this mean"].includes(command)) {
+      if (disabled) return false;
+      if (reviewing) {
+        const reply = readAnswer(text, {});
+        if (reply.type === "back") setIndex(questions.length - 1);
+        else if (reply.type === "next") submit();
+        else return false;
+        return true;
+      }
+      const reply = readAnswer(text, field);
+      if (reply.type === "why") {
         explain(field.reason || (field.required
           ? "The employer requires an answer, and I couldn’t verify one from your saved information."
           : "I couldn’t verify this answer. You can skip this optional question."));
         return true;
       }
-      if (["skip", "skip this", "skip this question"].includes(command)) {
+      if (reply.type === "back") {
+        if (index > 0) setIndex(index - 1);
+        else explain("This is the first question.");
+        return true;
+      }
+      if (reply.type === "next") {
+        if (valid(label)) setIndex(index + 1);
+        else explain("Answer this question first" + (field.required ? "." : ", or type “skip”."));
+        return true;
+      }
+      if (reply.type === "skip-all") {
+        const left = questions.slice(index).filter(q => !answers[q]);
+        const needed = left.filter(q => state.question_fields?.find(f => f.question === q)?.required);
+        setAnswers(old => ({...old, ...Object.fromEntries(left.filter(q => !needed.includes(q)).map(q => [q, null]))}));
+        setIndex(needed.length ? questions.indexOf(needed[0]) : questions.length);
+        explain(needed.length ? "Skipped the optional questions. The employer requires the rest." : "Skipped the remaining questions. Check your answers.");
+        return true;
+      }
+      if (reply.type === "skip") {
         if (field.required) {
           explain("The employer requires this answer before continuing.");
           return true;
         }
         change(null);
-      } else {
-        const literal = text.replace(/^(?:answer|choose|select|use)\s+/i, "");
-        const choice = options.find(o => o.toLowerCase() === literal.toLowerCase());
-        if (choice) change(choice);
-        else if (!options.length && /^answer\s+\S/i.test(text)) change(literal);
-        else return false;
-      }
+      } else if (reply.type === "answer") {
+        change(reply.value);
+        explain("“" + label.slice(0, 80) + "” → " + reply.value + ". Type “back” to change it.");
+      } else if (reply.type === "unclear") {
+        explain(reply.text);
+        return true;
+      } else return false;
       setIndex(index + 1);
       return true;
     };

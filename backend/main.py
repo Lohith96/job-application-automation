@@ -39,7 +39,7 @@ from .db import (
 )
 from .filenames import resume_filename
 from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited, jd_is_complete, stub_jd
-from .linkedin_signed import SESSION, LinkedInLoginRequired
+from .linkedin_signed import LinkedInBusy, SESSION, LinkedInLoginRequired
 from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
 from .pdf_pages import PdfRenderError, convert_docx_to_pdf, count_pdf_pages, render_pdf_preview
 from .resume_docx import compare_formatting, parse_resume
@@ -342,6 +342,8 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
         raise HTTPException(401, str(exc)) from exc
     except LinkedInRateLimited as exc:
         raise HTTPException(429, str(exc)) from exc
+    except LinkedInBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
     except LinkedInError as exc:
         raise HTTPException(502, str(exc)) from exc
 

@@ -176,6 +176,7 @@ class ApplyEngine:
         self._jd: str = ""
         self._answers: dict[str, str] = {}
         self._skipped: set[str] = set()
+        self._hold = ""
         self._rejected: set[str] = set()
         self._reworded: dict[str, str] = {}
         self._field_frames = {}
@@ -285,6 +286,7 @@ class ApplyEngine:
                             "jd_text": jd_text, "headless": headless}
         self._answers = answers or {}
         self._skipped.clear()
+        self._hold = ""
         self._rejected.clear()
         self._reworded.clear()
         self._field_frames.clear()
@@ -4710,6 +4712,9 @@ class ApplyEngine:
                 self._review_once(page)
                 if self._review_approved or self._stop_event.is_set():
                     return
+                if self._hold:
+                    message, self._hold = self._hold, ""
+                    self._pause_for_manual(page, message)
             if self._stop_event.is_set():
                 return
             self._wait_if_wall(page)
@@ -5498,6 +5503,10 @@ class ApplyEngine:
         while not self._resume_event.is_set() and not self._stop_event.is_set():
             self._drain_user_actions(page)
             self._idle_capture(page)
+            if self._hold:
+                # The user went back a step. Wait for them instead of moving forward again.
+                self._set(wall="manual", message=self._hold)
+                self._hold, wizard = "", False
             if wizard and time.time() - checked > 2 and not self._resume_event.is_set():
                 checked = time.time()
                 if self._moved_on(page, before) or (waiting and not self._next_disabled(page, True)):
@@ -5749,15 +5758,16 @@ class ApplyEngine:
             log_apply_event(job_id, "error", problem[:500])
             self._set(status="error", message=problem[:500])
         finally:
-            # Keep the browser open after submit so the confirmation stays visible.
-            if self.state.status == "applied":
+            # Keep our own browser open after submit so the confirmation stays visible. The shared
+            # LinkedIn window stays open by itself, and waiting here would block fetching jobs.
+            if self.state.status == "applied" and self._owns_browser:
                 while not self._stop_event.is_set():
                     if self._page:
                         self._drain_user_actions(self._page)
                         self._idle_capture(self._page)
                     self._stop_event.wait(0.4)
                 self._cleanup()
-            elif self._stop_event.is_set() or self.state.status in {"error", "stopped"}:
+            elif self._stop_event.is_set() or self.state.status in {"applied", "error", "stopped"}:
                 self._cleanup()
 
 

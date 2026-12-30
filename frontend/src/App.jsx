@@ -591,6 +591,21 @@ export default function App() {
     }
   }
 
+  function fetchJobs() {
+    return run("Fetching LinkedIn jobs", async () => {
+      await api.saveConfig(config);
+      const result = await api.fetchJobs({
+        keywords: config.keywords,
+        location: config.location,
+        time_filter: config.time_filter,
+      });
+      setDetailsPending(Boolean(result.details_pending));
+      setNotice(
+        `Signed-in Page 1 returned ${result.page1_count} jobs; ${result.new_count} new after SQLite dedupe.`
+      );
+    });
+  }
+
   const visibleJobs = jobs.filter((job) => includeFiltered || !job.filtered_out);
   const reviewJobs = jobs.filter(job => job.job_id === selectedId ||
     (job.status !== "skipped" && (includeFiltered || !job.filtered_out)));
@@ -767,8 +782,8 @@ export default function App() {
 
   return (
     <div className="app">
-      {applyState?.session_id && !["idle", "stopped", "applied"].includes(applyState.status) && (
-        <ApplyChat answers={applyAnswers} setAnswers={setApplyAnswers} key={applyState.session_id} state={applyState} provider={config?.ai_provider}
+      {applyState?.session_id && !["idle", "stopped"].includes(applyState.status) && (
+        <ApplyChat onFetch={() => { if (busy) { setNotice("Wait for the current task, then fetch jobs."); return; } navigateTo("fetch"); fetchJobs(); }} answers={applyAnswers} setAnswers={setApplyAnswers} key={applyState.session_id} state={applyState} provider={config?.ai_provider}
           onUpdate={({state, applied, edits}) => {
             setApplyState(prev => prev?.session_id === state.session_id ? state : prev);
             if (state.status === "resuming") {
@@ -929,20 +944,7 @@ export default function App() {
                 <button
                   className="btn"
                   disabled={!!busy}
-                  onClick={() =>
-                    run("Fetching LinkedIn jobs", async () => {
-                      await api.saveConfig(config);
-                      const result = await api.fetchJobs({
-                        keywords: config.keywords,
-                        location: config.location,
-                        time_filter: config.time_filter,
-                      });
-                      setDetailsPending(Boolean(result.details_pending));
-                      setNotice(
-                        `Signed-in Page 1 returned ${result.page1_count} jobs; ${result.new_count} new after SQLite dedupe.`
-                      );
-                    })
-                  }
+                  onClick={fetchJobs}
                 >
                   Fetch Page 1
                 </button>
