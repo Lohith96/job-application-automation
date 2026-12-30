@@ -155,3 +155,53 @@ def test_workday_automatic_information_to_review(monkeypatch):
         assert page.locator("#step").inner_text() == "Review"
         assert not engine._review_approved
         browser.close()
+
+
+def test_remove_only_duplicate_draft_rows():
+    jobs = employment.jobs_from_resume(TEXT)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        row = """<section data-automation-id="workExperience-0">
+          <button type="button" onclick="this.parentElement.remove()">Delete</button>
+          <label>Company<input value="Acme"></label><label>Job Title<input value="Lead Engineer"></label>
+          <textarea>Shared description</textarea></section>"""
+        page.set_content(row * 2 + row.replace("Acme", "Former LLC"))
+        assert employment.reconcile(page, jobs) == ""
+        assert page.locator("section").count() == 2
+        assert page.locator("textarea").first.input_value() == jobs[0].description
+        page.set_content(row + row.replace("Shared", "Distinct") + row.replace("Acme", "Former LLC"))
+        assert "extra" in employment.reconcile(page, jobs)
+        assert page.locator("section").count() == 3
+        browser.close()
+
+
+def test_workday_contact_group_and_schedule_grid(monkeypatch):
+    engine = ApplyEngine()
+    engine._answers = {"City": "Chandler", "Phone Number": "4805550100"}
+    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.set_content("""<button data-automation-id="pageFooterNextButton">Save and Continue</button>
+          <fieldset><legend>Address</legend>
+          <div data-automation-id="formField-city"><label for="city">City</label>
+            <input name="city" id="city" value="123 Example Road"></div></fieldset>
+          <div data-automation-id="formField-phone"><label>Phone Number</label>
+            <input name="phoneNumber" value="4805550100"></div>
+          <div data-automation-id="formField-extension"><label>Phone Extension</label>
+            <input name="extension" value="4805550100"></div>
+          <div data-automation-id="formField-schedule"><label>Are you applying for*</label>
+            <div role="grid"><label><input type="checkbox">Full-Time</label>
+              <label><input type="checkbox" checked>Part-Time</label></div></div>""")
+        assert engine._repair_workday_contact(page) == ""
+        assert page.locator("#city").input_value() == "Chandler"
+        assert page.locator("[name=extension]").input_value() == ""
+        fields = engine._read_easy_apply_fields(page)
+        grid, = [f for f in fields if f.get("workday") == "grid"]
+        assert grid["options"] == ["Full-Time", "Part-Time"]
+        assert engine._fill_easy_apply_field_once(page, grid, "Full-Time")
+        assert not page.locator("input[type=checkbox]").last.is_checked()
+        assert page.locator("input[type=checkbox]").first.is_checked()
+        browser.close()
