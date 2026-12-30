@@ -12,10 +12,12 @@ from typing import Any
 import httpx
 
 from ..ats_gaps import build_jd_suggestions
+from ..platform_points import platform_points
 from ..paths import DATA_DIR
 from ..settings_store import load_config
 from .payload import (
     APPLY_ACTION_PROMPT,
+    APPLY_CHOICE_PROMPT,
     APPLY_ERROR_PROMPT,
     APPLY_PAGE_PROMPT,
     APPLY_QUESTIONS_PROMPT,
@@ -174,9 +176,16 @@ class AIAdapter:
             return json.dumps(self._mock_verify_apply_fields(payload))
         if payload.get("task") == "repair_field_format":
             return json.dumps(self._mock_repair_field(payload))
+        if payload.get("task") == "choose_portal_option":
+            return json.dumps(self._mock_choose_portal_option(payload))
         if payload.get("task") == "suggest_resume_changes":
             original = payload.get("original") if isinstance(payload.get("original"), dict) else None
             built = build_jd_suggestions(slots, payload.get("jd") or jd, original=original)
+            core, optional = platform_points(original or slots, payload.get("jd") or jd)
+            for key, points in (("extra_points", core), ("optional_points", optional)):
+                # Avoid repeating a full set of tailored points with generic templates.
+                fallback = built[key] if len(points) < 10 else []
+                built[key] = [{"text": text} for text in points] + fallback
             return json.dumps(
                 {
                     "changes": built["changes"],
@@ -426,7 +435,25 @@ class AIAdapter:
             return {"value": digits[-10:], "reason": "Kept the same phone number as 10 digits."}
         return {"value": "", "reason": "The same answer could not be reformatted."}
 
+    def _mock_choose_portal_option(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from ..apply.easy_apply import choose_option
+
+        answer = str(payload.get("answer") or "").strip()
+        options = [str(option).strip() for option in (payload.get("options") or []) if str(option).strip()]
+        mapped = choose_option(answer, options)
+        if mapped:
+            return {"option": mapped, "reason": "The given answer matches one portal option."}
+        wanted = answer.lower()
+        contained = [option for option in options if wanted and (wanted in option.lower() or option.lower() in wanted)]
+        if len(contained) == 1:
+            return {"option": contained[0], "reason": "One portal option matches the given answer."}
+        return {"option": "", "reason": "No listed option matches the given answer."}
+
     def _system_prompt(self, prompt: str) -> str:
+        if prompt.startswith("Application correction assistant."):
+            return prompt.split("\nINPUT:", 1)[0]
+        if "choose_portal_option" in prompt:
+            return APPLY_CHOICE_PROMPT
         if "repair_field_format" in prompt:
             return APPLY_REPAIR_PROMPT
         if "decide_apply_page" in prompt:

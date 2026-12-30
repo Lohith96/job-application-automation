@@ -1700,3 +1700,108 @@ def test_rejected_format_is_sent_to_the_ai_and_refilled():
         assert ENGINE._field_error_text(page, phone) == ""
         browser.close()
 
+
+def test_saved_dropdown_answers_are_selected_and_filled_fields_are_left_alone(monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from backend.ai.adapter import AIAdapter
+    from backend.settings_store import load_config, save_config
+
+    html = """
+    <html><body>
+      <form id="apply-form">
+        <label for="city">City</label>
+        <input id="city" name="city" value="Chandler" />
+        <label id="race-label">What is your race/ethnicity</label>
+        <input id="race" role="combobox" aria-labelledby="race-label" aria-haspopup="listbox" aria-expanded="false" readonly />
+        <ul id="race-list" role="listbox" hidden>
+          <li role="option">Asian (Not Hispanic or Latino)</li>
+          <li role="option">White (Not Hispanic or Latino)</li>
+          <li role="option">I choose to not self-identify</li>
+        </ul>
+        <label id="vet-label">What is your veteran status?</label>
+        <input id="vet" role="combobox" aria-labelledby="vet-label" aria-haspopup="listbox" aria-expanded="false" readonly />
+        <ul id="vet-list" role="listbox" hidden>
+          <li role="option">Armed Forces Service Medal Veteran</li>
+          <li role="option">No Military Service</li>
+          <li role="option">I choose to not self-identify</li>
+        </ul>
+      </form>
+      <script>
+        window.cityWrites = 0;
+        document.getElementById('city').addEventListener('input', () => { window.cityWrites += 1; });
+        const bind = (inputId, listId) => {
+          const input = document.getElementById(inputId);
+          const list = document.getElementById(listId);
+          input.addEventListener('click', () => {
+            list.hidden = false;
+            input.setAttribute('aria-expanded', 'true');
+          });
+          list.querySelectorAll('[role=option]').forEach((option) => {
+            option.addEventListener('click', () => {
+              input.value = option.textContent.trim();
+              list.hidden = true;
+              input.setAttribute('aria-expanded', 'false');
+            });
+          });
+        };
+        bind('race', 'race-list');
+        bind('vet', 'vet-list');
+        document.addEventListener('keydown', (event) => {
+          if (event.key !== 'Escape') return;
+          document.querySelectorAll('[role=listbox]').forEach((list) => { list.hidden = true; });
+          document.querySelectorAll('[role=combobox]').forEach((input) => input.setAttribute('aria-expanded', 'false'));
+        });
+      </script>
+    </body></html>
+    """
+    previous = load_config().get("ai_provider")
+    save_config({"ai_provider": "mock"})
+    ENGINE._choice_options = {}
+    previous_pace = ENGINE._pace
+    ENGINE._pace = lambda: None
+    asked = []
+
+    def fake_complete(self, prompt):
+        asked.append(prompt)
+        if "choose_portal_option" in prompt and "Not a veteran" in prompt:
+            return json.dumps({"option": "No Military Service", "reason": "The given answer matches No Military Service."})
+        if "choose_portal_option" in prompt and "Invent a status" in prompt:
+            return json.dumps({"option": "Combat Veteran", "reason": "invented"})
+        return json.dumps({"option": "", "reason": "No listed option matches the given answer."})
+
+    monkeypatch.setattr(AIAdapter, "complete", fake_complete)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            fields = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            city = fields["City"]
+            race = fields["What is your race/ethnicity"]
+            veteran = fields["What is your veteran status?"]
+            assert race.get("kind") == "select"
+            assert veteran.get("kind") == "select"
+            assert ENGINE._fill_easy_apply_field(page, city, "Chandler")
+            assert page.input_value("#city") == "Chandler"
+            assert page.evaluate("() => window.cityWrites") == 0
+            assert ENGINE._fill_easy_apply_field(page, race, "Asian")
+            assert page.input_value("#race") == "Asian (Not Hispanic or Latino)"
+            assert ENGINE._fill_easy_apply_field(page, veteran, "Not a veteran")
+            assert page.input_value("#vet") == "No Military Service"
+            assert any("choose_portal_option" in prompt and "Not a veteran" in prompt for prompt in asked)
+            live = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert ENGINE._field_holds_intended_value(live["What is your race/ethnicity"], "Asian")
+            assert ENGINE._fill_easy_apply_field(page, live["What is your race/ethnicity"], "Asian")
+            assert page.input_value("#race") == "Asian (Not Hispanic or Latino)"
+            assert ENGINE._listed_option("Combat Veteran", ["No Military Service", "I choose to not self-identify"]) == ""
+            page.evaluate("() => { document.getElementById('vet').value = ''; }")
+            ENGINE._choice_options = {}
+            fresh = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
+            assert not ENGINE._fill_easy_apply_field(page, fresh["What is your veteran status?"], "Invent a status")
+            assert page.input_value("#vet") == ""
+            browser.close()
+    finally:
+        save_config({"ai_provider": previous})
+        ENGINE._pace = previous_pace
+        ENGINE._choice_options = {}
+
