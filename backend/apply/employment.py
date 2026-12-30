@@ -51,13 +51,22 @@ def jobs_from_resume(text: str) -> list[Job]:
     return jobs
 
 
-_SECTION = '[data-automation-id="workExperienceSection"]:visible'
+_SECTION = ':is([data-automation-id="workExperienceSection"], [data-agent-job-section]):visible'
 _ROW = '[data-agent-employment]:visible'
 
 
 def _rows(page):
     # Find the smallest container holding this job's title and company.
     page.evaluate(r"""() => {
+        for (const heading of document.querySelectorAll('h2,h3,h4,[role=heading]')) {
+            if (heading.innerText.trim() !== 'Work Experience') continue;
+            for (let el=heading.parentElement; el && !el.matches('[data-automation-id=applyFlowMyExpPage],body'); el=el.parentElement) {
+                if (el.querySelectorAll('[data-automation-id=add-button]').length === 1) {
+                    el.setAttribute('data-agent-job-section','true');
+                    break;
+                }
+            }
+        }
         const names = {'job title':'jobTitle', 'company':'company', 'role description':'roleDescription',
                        'i currently work here':'currentlyWorkHere'};
         for (const label of document.querySelectorAll('label')) {
@@ -74,6 +83,9 @@ def _rows(page):
                 if (el.querySelectorAll(companies).length !== 1) continue;
                 if (el.matches('[data-automation-id^="workExperience-"], [data-automation-id="workExperience"]')
                     || el.querySelector('textarea, [data-automation-id="dateInputWrapper"]')) {
+                    const parent = el.parentElement;
+                    if (parent.querySelectorAll(titles).length === 1 && [...parent.querySelectorAll('button')].some(b => b.innerText.trim() === 'Delete'))
+                        el = parent;
                     el.setAttribute('data-agent-employment','true');
                     break;
                 }
@@ -120,7 +132,37 @@ def _sync(row, job, write):
                 if index >= dates.count():
                     raise ValueError
                 for part, value in zip(('Month', 'Year'), date.split('/')):
-                    set_text(dates.nth(index).locator(f'[data-automation-id="dateSection{part}-input"]'), value)
+                    control = dates.nth(index).locator(f'[data-automation-id="dateSection{part}-input"]')
+                    if part == "Month" and control.input_value(timeout=1500).strip().zfill(2) == value:
+                        continue
+                    set_text(control, value)
+
+
+def _remove_duplicate(page, rows, jobs):
+    """Remove only identical copies of a unique résumé job in the draft."""
+    count = rows.count()
+    seen = set()
+    for index in range(count):
+        row = rows.nth(index)
+        company = _control(row, "company").input_value(timeout=1500).strip().casefold()
+        if not company or sum(job.company.casefold() == company for job in jobs) != 1:
+            continue
+        values = row.evaluate("""el => JSON.stringify([...el.querySelectorAll(
+            'input:not([type=hidden]),textarea,select,[contenteditable=true],button[aria-haspopup=listbox]'
+        )].map(e => [e.type, e.value ?? e.innerText, e.checked]))""")
+        if values not in seen:
+            seen.add(values)
+            continue
+        delete = row.get_by_role("button", name=re.compile(r"^Delete(?: Work Experience(?: \d+)?)?$", re.I))
+        if delete.count() != 1 or delete.get_attribute("type") == "submit":
+            return False
+        delete.click(timeout=2000)
+        for _ in range(20):
+            page.wait_for_timeout(100)
+            if rows.count() != count:
+                return _rows(page).count() == count - 1
+        return False
+    return False
 
 
 def reconcile(page, jobs: list[Job]) -> str:
@@ -134,8 +176,10 @@ def reconcile(page, jobs: list[Job]) -> str:
             return ""
         if not jobs:
             return "Check Work Experience. I couldn't identify dated employer headings in the résumé."
-        if rows.count() > len(jobs):
-            return "Workday has extra work entries. Check for duplicate client assignments before continuing."
+        while rows.count() > len(jobs):
+            if not _remove_duplicate(page, rows, jobs):
+                return "Workday has extra work entries with distinct or unverifiable details. Check them before continuing."
+            rows = _rows(page)
         while rows.count() < len(jobs):
             count = rows.count()
             add = section.get_by_role('button', name=re.compile(r'^Add(?: Another| Work Experience)?$', re.I))

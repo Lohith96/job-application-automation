@@ -99,6 +99,16 @@ def read_fields(page: Page) -> list[dict[str, Any]]:
                 el.setAttribute('data-wd-key', key);
                 return key;
               };
+              for (const grid of document.querySelectorAll('[role=grid]')) {
+                const boxes = [...grid.querySelectorAll('input[type=checkbox]')];
+                const options = boxes.map(b => clean(b.labels?.[0]?.innerText));
+                const raw = rawLabel(grid);
+                if (!visible(grid) || !raw || !['yes|no','no|yes','full-time|part-time','part-time|full-time'].includes(options.join('|').toLowerCase())) continue;
+                const chosen = options.filter((_,i) => boxes[i].checked);
+                fields.push({workday:'grid',kind:'radio',wd_key:tag(grid),name:fieldName(grid),
+                  label:clean(raw.replaceAll('*','')),options,value:chosen.length === 1 ? chosen[0] : '',
+                  required:isRequired(grid,raw)});
+              }
               for (const btn of document.querySelectorAll("button[aria-haspopup='listbox']")) {
                 if (!visible(btn)) continue;
                 const raw = rawLabel(btn);
@@ -348,6 +358,16 @@ def fill_date(page: Page, field: dict[str, Any], value: str) -> bool:
 
 def fill_field(page: Page, field: dict[str, Any], value: str) -> bool:
     kind = str(field.get("workday") or "")
+    if kind == "grid":
+        grid = page.locator(f'[data-wd-key="{field["wd_key"]}"]')
+        boxes = grid.locator('input[type=checkbox]')
+        labels = boxes.evaluate_all("es=>es.map(e=>e.labels[0].innerText.trim())")
+        matches = [i for i, label in enumerate(labels) if label.casefold() == value.strip().casefold()]
+        if labels != field["options"] or len(matches) != 1:
+            return False
+        for i in range(len(labels)):
+            boxes.nth(i).set_checked(i == matches[0], timeout=2000)
+        return all(boxes.nth(i).is_checked() == (i == matches[0]) for i in range(len(labels)))
     if kind == "dropdown":
         return fill_dropdown(page, field, value)
     if kind == "multiselect":

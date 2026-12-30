@@ -924,6 +924,9 @@ class ApplyEngine:
             page.wait_for_timeout(800)
 
     def _fill_profile(self, page: Page) -> None:
+        if workday.is_workday_page(page) and workday.step_title(page).casefold() == "my information":
+            self._repair_workday_contact(page)
+            return
         profile = load_apply_profile(self._resume_path)
         mapping = [
             (["full_name", "fullname", "applicant"], profile.get("full_name")),
@@ -2118,6 +2121,10 @@ class ApplyEngine:
                       };
                       const genericPrompt = (text) => /^(type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
                       const labelFor = (el) => {
+                        const wd = el.closest('[data-automation-id^="formField-"]');
+                        const ownLabel = wd && wd.querySelector('label,legend');
+                        if (ownLabel && !el.matches('input[type=radio]') && clean(ownLabel.innerText))
+                          return clean(ownLabel.innerText);
                         if (el.matches('select,[role=combobox],[aria-autocomplete]')) {
                           const name = clean(el.getAttribute('aria-label'));
                           if (name) return name;
@@ -2208,6 +2215,7 @@ class ApplyEngine:
                         const typ = (el.getAttribute('type') || el.tagName.toLowerCase()).toLowerCase();
                         if (['hidden', 'submit', 'button', 'file', 'password'].includes(typ)) continue;
                         if (el.closest('[data-agent-employment]')) continue;
+                        if (!el.name && !el.id && el.closest('[data-automation-id^="formField-"]')?.querySelector('button[aria-haspopup=listbox]')) continue;
                         if (el.closest('[data-automation-id="dateInputWrapper"], [data-automation-id="multiSelectContainer"], [data-uxi-widget-type="multiselect"]')) continue;
                         if (!visibleEnough(el)) continue;
                         if (el.closest('header, nav, footer, [role="banner"]')) continue;
@@ -2285,6 +2293,11 @@ class ApplyEngine:
                           continue;
                         }
                         if (typ === 'checkbox') {
+                          const grid = el.closest('[role=grid]');
+                          if (grid && grid.closest('[data-automation-id^="formField-"]')?.querySelector('label,legend')) {
+                            const options = [...grid.querySelectorAll('input[type=checkbox]')].map(b=>clean(b.labels?.[0]?.innerText));
+                            if (['yes|no','no|yes','full-time|part-time','part-time|full-time'].includes(options.join('|').toLowerCase())) continue;
+                          }
                           if (yesNoGroupFor(el)) continue;
                           fields.push({
                             kind: 'checkbox',
@@ -3478,6 +3491,7 @@ class ApplyEngine:
             "resume": self._resume_text(),
             "jd": clean_jd_text(self._jd),
             "saved_answers": load_answers(),
+            "current_application_answers_override_older_profile_and_saved_answers": self._answers,
         }
         prompt = APPLY_QUESTIONS_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
         try:
@@ -4303,6 +4317,7 @@ class ApplyEngine:
             },
             "resume": self._resume_text(),
             "saved_answers": {**load_answers(), **self._answers},
+            "current_application_answers_override_older_profile_and_saved_answers": self._answers,
         }
 
     def _ask_model_for_page(self, page: Page, goal: str) -> dict[str, Any]:
@@ -4789,6 +4804,7 @@ class ApplyEngine:
             },
             "resume": self._resume_text(),
             "saved_answers": load_answers(),
+            "current_application_answers_override_older_profile_and_saved_answers": self._answers,
         }
         prompt = APPLY_ERROR_PROMPT + "\n\nINPUT:\n" + json.dumps(payload)
         try:
@@ -4875,6 +4891,13 @@ class ApplyEngine:
     def _repair_workday_contact(self, page, *, requested=False):
         profile = load_apply_profile(self._resume_path)
         expected = {}
+        phone = page.locator('input[name="phoneNumber"]')
+        extension = page.locator('input[name="extension"]')
+        if phone.count() == extension.count() == 1 and not self._is_skipped("Phone Extension"):
+            digits = re.sub(r"\D", "", phone.input_value())
+            if len(digits) >= 10 and digits == extension.input_value().strip():
+                extension.fill("")
+                extension.blur()
         # A country change can destroy and recreate the rest of the address.
         for country_pass in (True, False):
             fields = self._read_easy_apply_fields(page)
