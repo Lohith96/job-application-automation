@@ -38,7 +38,12 @@ const titleNode = (start, own, climb) => {
 };
 const questionNode = (el) => {
   const host = choiceHost(el);
-  if (host) return titleNode(host, controlsIn(host), 4);
+  if (host) {
+    // A fieldset names its own question. Workday groups have their own handling.
+    const own = el.closest('[data-automation-id^="formField-"]') ? null : [...host.children].find((item) => item.tagName === 'LEGEND');
+    if (own && own.getClientRects().length && clean(own.innerText).length > 2 && !optionOnly(own.innerText)) return own;
+    return titleNode(host, controlsIn(host), 4);
+  }
   if (el.matches('input[type=radio], input[type=checkbox]')) return null;
   return titleNode(el, [el], 4);
 };
@@ -125,14 +130,23 @@ def chosen_options(text, options):
     return []
 
 
+def is_ticked(handle):
+    """Whether this exact choice is selected, also when the page rebuilt it after the click."""
+    return bool(handle.evaluate("""e => {
+        if (!e.isConnected) e = [...document.querySelectorAll('input')].find(o => o.type === e.type && o.name === e.name && o.value === e.value) || e;
+        return e.isConnected && !!(e.checked || e.getAttribute('aria-checked') === 'true' || e.closest('[aria-checked="true"],[aria-selected="true"]'));
+    }"""))
+
+
 def tick_options(boxes, wanted):
     """Tick exactly the wanted boxes and report whether the page kept them."""
     text = "e => (e.labels?.[0]?.innerText || e.getAttribute('aria-label') || e.value || '').replace(/\\s+/g, ' ').trim()"
-    items = [(box, box.evaluate(text) in wanted) for box in boxes.all()]
+    # Hold each box itself. A position in the list can point at another box once the page rebuilds one.
+    items = [(box, box.evaluate(text) in wanted) for box in boxes.element_handles()]
     for box, on in items:
-        if box.is_checked() != on:
-            box.set_checked(on, timeout=3000)
-    return bool(items) and sum(on for _, on in items) == len(wanted) and all(box.is_checked() == on for box, on in items)
+        if is_ticked(box) != on:
+            box.click(timeout=3000, force=True)
+    return bool(items) and sum(on for _, on in items) == len(wanted) and all(is_ticked(box) == on for box, on in items)
 
 
 def named_question(fields, target):

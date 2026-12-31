@@ -212,6 +212,8 @@ class ApplyEngine:
         self._popups_left: set[str] = set()
         self._popup_resume = ""
         self._assisted: set[str] = set()
+        self._given: set[str] = set()
+        self._unapplied: dict[str, str] = {}
         self._assisting = False
         self._submit_attempted = False
         self._start_args: dict[str, Any] = {}
@@ -297,6 +299,8 @@ class ApplyEngine:
         self._popups_left: set[str] = set()
         self._popup_resume = ""
         self._assisted: set[str] = set()
+        self._given: set[str] = set()
+        self._unapplied: dict[str, str] = {}
         self._assisting = False
         self._submit_attempted = False
         self._start_args = {"job_id": job_id, "apply_url": apply_url, "resume_path": resume_path,
@@ -414,6 +418,7 @@ class ApplyEngine:
         if not remember:
             self.chat.temporary.update(cleaned)
         self._answers.update(cleaned)
+        self._given.update(map(normalize_question, cleaned))
         self._set(
             status="resuming",
             message="Applying your answers and checking for follow-up questions",
@@ -3854,35 +3859,33 @@ class ApplyEngine:
                         self._pace()
                         return self._question_radio_accepted(page, field, option) or self._choice_checked(page, label, option)
                     return False
-                clicked = False
-                try:
-                    radio_id = matched.get_attribute("id") or ""
-                    if radio_id:
-                        lab = root.locator(f"label[for='{radio_id}']")
-                        if lab.count() and lab.first.is_visible():
-                            lab.first.click(timeout=3000)
-                            clicked = True
-                except Exception:
-                    clicked = False
-                if not clicked:
+                # Hold this exact choice. The page may rebuild it, and a position in the list could then mean another one.
+                picked = matched.element_handle()
+
+                def accepted() -> bool:
                     try:
-                        host = matched.locator("xpath=ancestor::label[1]")
-                        if host.count() and host.first.is_visible():
-                            host.first.click(timeout=3000)
-                            clicked = True
-                    except Exception:
-                        clicked = False
-                if not clicked:
+                        return questions.is_ticked(picked) or self._question_radio_accepted(page, field, option)
+                    except BrowserError:
+                        return self._question_radio_accepted(page, field, option)
+
+                def press_label() -> None:
+                    label_box = picked.evaluate_handle("""e => {
+                        const own = e.id && e.getRootNode().querySelector(`label[for="${CSS.escape(e.id)}"]`);
+                        return [own, e.closest('label')].find(l => l && l.getClientRects().length) || null;
+                    }""").as_element()
+                    if label_box:
+                        label_box.click(timeout=3000)
+
+                # Some sites ignore a click on the caption, so press the circle next, then its own handler.
+                for press in (press_label, lambda: picked.click(timeout=3000, force=True), lambda: picked.evaluate("e => e.click()")):
                     try:
-                        matched.check(timeout=3000, force=True)
-                        clicked = True
+                        press()
                     except Exception:
-                        try:
-                            matched.click(timeout=3000, force=True)
-                        except Exception:
-                            pass
-                page.wait_for_timeout(200)
-                if not self._radio_accepted(matched) and not field.get("untitled"):
+                        pass
+                    page.wait_for_timeout(200)
+                    if accepted():
+                        break
+                if not accepted() and not field.get("untitled"):
                     try:
                         option_text = root.get_by_text(re.compile(rf"^\s*{re.escape(option)}\s*$", re.I))
                         if option_text.count():
@@ -3892,13 +3895,15 @@ class ApplyEngine:
                         pass
                 self._capture_live(page)
                 self._pace()
-                return self._radio_accepted(matched) or self._question_radio_accepted(page, field, option)
+                return accepted()
             if kind == "checkbox":
                 if keyed is not None and keyed.count():
                     box = keyed.first
                 else:
                     box = root.locator(f"input[type='checkbox'][name='{name}']").first if name else root.locator("input[type='checkbox']").first
                 wanted_on = value.strip().lower() in {"yes", "true", "y", "1"}
+                if not wanted_on and value.strip().lower() not in {"no", "false", "n", "0"}:
+                    return False  # Not an answer to a single box, so nothing was done.
                 if wanted_on:
                     box.check()
                 elif box.is_checked():
@@ -4208,6 +4213,25 @@ class ApplyEngine:
             still_pending.append(field)
         return still_pending
 
+    def _apply_given_answer(self, page: Page, question: str, field: dict[str, Any], required: bool) -> str:
+        """Handle a question the user already answered here. Returns 'ask', 'done' or 'stuck'."""
+        answer = next((str(value) for key, value in self._answers.items() if normalize_question(key) == normalize_question(question)), "")
+        if normalize_question(question) not in self._given or not field.get("label") or field.get("repeated") or self._field_rejected(page, field):
+            return "ask"
+        value = self._typed_answer(field, answer)
+        options = self._listed_choice_options(field)
+        if not value or (options and field.get("kind") != "checkboxes" and value not in options):
+            return "ask"
+        if self._field_holds_intended_value(field, value) or self._fill_easy_apply_field(page, field, value):
+            return "done"
+        self._safe_log("answer_not_accepted", question)
+        if required:
+            return "stuck"
+        self._skipped.add(normalize_question(question))
+        self._unapplied[question] = answer
+        self._set(message=f"This site did not accept “{answer[:80]}” for {question[:80]}. It is optional, so I left it blank")
+        return "done"
+
     def _pause_for_questions(self, page: Page, pending: list[str], fields: list[dict[str, Any]] | None = None) -> None:
         by_label = {
             normalize_question(str(field.get("label") or "")): field
@@ -4220,6 +4244,7 @@ class ApplyEngine:
                         and not self._field_rejected(page, f) and not self._saved_answer_differs(f)}
                 pending = [q for q in pending if normalize_question(q) not in done]
         details = []
+        stuck: list[str] = []
         live_fields = self._read_easy_apply_fields(page)
         order = {normalize_question(str(field.get("label") or "")): index for index, field in reversed(list(enumerate(live_fields)))}
         pending = sorted(pending, key=lambda question: order.get(normalize_question(question), len(order)))
@@ -4232,6 +4257,11 @@ class ApplyEngine:
             required = self._field_must_be_answered(field) or self._field_rejected(page, field)
             # Every blank question is the user's to answer or skip, required or not.
             if not required and self._is_skipped(question):
+                continue
+            outcome = self._apply_given_answer(page, question, field, required)
+            if outcome != "ask":
+                if outcome == "stuck":
+                    stuck.append(question)
                 continue
             if self._is_choice_field(field) and not self._listed_choice_options(field):
                 field["options"] = self._read_page_choice_options(page, field)
@@ -4250,7 +4280,10 @@ class ApplyEngine:
                 }
             )
         pending = [item["question"] for item in details]
-        if not pending:
+        if stuck and not self._stop_event.is_set():
+            self._pause_for_manual(page, "I have your answer, but this site did not accept it from me: " + "; ".join(stuck)[:300]
+                                   + ". Please choose it in the browser window, then type “continue”.", assist=False)
+        if not pending or self._stop_event.is_set():
             return
         self._resume_event.clear()
         self._set(
@@ -4344,8 +4377,16 @@ class ApplyEngine:
             return bool(saved) and self._decline_answer(saved)
         return True
 
+    def _name_part_absent(self, field: dict[str, Any]) -> bool:
+        """The saved answer says the user has no middle name or suffix, so an optional box stays blank."""
+        label = str(field.get("label") or "")
+        if field.get("required") or not re.search(r"\bmiddle (?:name|initial)\b|^(?:name )?suffix\b", label, re.I):
+            return False
+        saved = str(self._answers.get(label) or "") or remembered_answer(label) or self._related_saved_answer(label)
+        return bool(re.fullmatch(r"\W*(?:n/?a|none|no|nil|not applicable|(?:i have )?no middle (?:name|initial)|)\W*", saved, re.I)) and bool(saved.strip())
+
     def _known_easy_apply_answer(self, field: dict[str, Any], profile: dict[str, Any]) -> str:
-        if self._is_skipped(field.get("label")):
+        if self._is_skipped(field.get("label")) or self._name_part_absent(field):
             return ""
         label = str(field.get("label") or "").strip()
         hay = " ".join(
@@ -4412,7 +4453,7 @@ class ApplyEngine:
                     pending.append(field)
                 continue
             label = str(field.get("label") or "").strip()
-            if not label:
+            if not label or (self._name_part_absent(field) and not self._field_rejected(page, field)):
                 continue
             if (field.get("optional") and not field.get("required")
                     and not self._field_rejected(page, field)
@@ -4965,7 +5006,8 @@ class ApplyEngine:
         self._review_edits = {}
         self._set(
             status="review",
-            message="Review this application. It will submit only after you approve it.",
+            message="Review this application. It will submit only after you approve it."
+            + (" Left blank because the site did not accept your answer: " + ", ".join(self._unapplied) + "." if self._unapplied else ""),
             review=review,
             screenshot=str(shot) if shot.exists() else "",
             questions=[],
@@ -5129,6 +5171,19 @@ class ApplyEngine:
             return None
         label = str(field.get("label") or "")
         name = str(field.get("name") or "")
+        # The caption may not be linked to its box, so use the box that was read.
+        keyed = root.locator(questions.selector(field, "input, textarea")) if field.get("node_key") else None
+        if keyed is not None and keyed.count() == 1:
+            try:
+                keyed.fill("")
+                if keyed.input_value():
+                    keyed.press("ControlOrMeta+a")
+                    keyed.press("Backspace")
+                keyed.blur()
+                page.wait_for_timeout(200)
+            except Exception:
+                pass
+            return
         loc = root.locator("input, textarea, select")
         for i in range(loc.count()):
             el = loc.nth(i)
