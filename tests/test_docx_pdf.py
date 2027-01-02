@@ -37,7 +37,7 @@ def test_real_resume_formatting_and_one_page(real_resume, tmp_path):
     replacements = {}
     for slot in parsed.slots:
         if slot.kind == "summary":
-            replacements[slot.id] = slot.text.replace("Lead DevSecOps", "Senior Cloud / DevSecOps")
+            replacements[slot.id] = slot.text.replace("Lead Platform", "Senior Cloud / Platform")
         elif slot.kind == "bullet":
             replacements[slot.id] = slot.text.replace("AWS", "AWS cloud", 1)
     apply_slot_replacements(real_resume, dest, replacements)
@@ -88,7 +88,7 @@ def test_shorten_text_reduces_length():
 
 def test_shorten_text_keeps_complete_sentences_and_metrics():
     summary = (
-        "Lead DevSecOps Engineer with 6+ years of experience in cloud security, "
+        "Lead Platform Engineer with 8+ years of experience in online retail, "
         "Kubernetes, infrastructure automation, and CI/CD. Runs a group of 7 engineers, "
         "securing production workloads, strengthening compliance controls, and maintaining "
         "99.99% availability. Experienced in AI/ML infrastructure. Speaks Spanish and French."
@@ -102,9 +102,9 @@ def test_shorten_text_keeps_complete_sentences_and_metrics():
     assert "99.99%." not in tighter
     assert "availability" in shorter
     bullet = (
-        "Run a group of 7 platform engineers, driving secure engineering practices, "
+        "Run a group of 7 platform engineers, holding weekly design reviews, "
         "reviewing code and pipelines, and mentoring engineers, improving delivery "
-        "velocity by 30% and meeting 100% of release commitments."
+        "speed by 45% and finishing every planned release on time."
     )
     trimmed = shorten_text(bullet, 0.12)
     assert trimmed.endswith(".")
