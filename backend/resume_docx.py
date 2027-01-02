@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 import uuid
 import zipfile
 from copy import deepcopy
@@ -26,6 +27,28 @@ HEADINGS = {
     "WORK EXPERIENCE",
     "EXPERIENCE",
 }
+# The same sections under the names other people give them.
+_SECTIONS = {
+    "summary": "professional summary|summary|career summary|executive summary|profile|professional profile|career profile|about|about me|objective|career objective"
+               "|professional objective|summary of qualifications|personal statement|qualifications summary",
+    "experience": "professional experience|work experience|experience|employment|employment history|work history|career history|employment experience|relevant experience"
+                  "|professional background|clinical experience|teaching experience|experience and achievements",
+    "skills": "technical skills|skills|key skills|core skills|professional skills|core competencies|competencies|areas of expertise|expertise|technologies"
+              "|technical proficiencies|skills and tools|skills and abilities|tools and technologies|skills and competencies|additional skills|skills and expertise",
+    "education": "education|education and training|academic background|education and certifications",
+    "other": "certifications|licenses|licenses and certifications|certifications and licenses|projects|personal projects|key projects|awards|awards and honors|honors and awards"
+             "|achievements|volunteer experience|volunteering|volunteer work|languages|interests|hobbies|references|publications|activities|extracurricular activities"
+             "|professional affiliations|memberships|training|courses|leadership|additional information",
+}
+_SECTION_OF = {name: section for section, names in _SECTIONS.items() for name in names.split("|")}
+# A bullet typed as a character. A dash or star counts only with a space after it.
+BULLET_MARK = re.compile(r"^\s*(?:[•●▪◦‣■□➢➤❖✓✔∙○◆►\uf0b7\uf0a7]\s*|[·»–—*-]\s+)(?=\S)")
+
+
+def section_of(text: str) -> str:
+    """summary, experience, skills, education or other for a section heading. Empty for any other line."""
+    plain = re.sub(r"\s+", " ", str(text or "").replace("&", " and ")).strip(" :|-–—_").lower()
+    return _SECTION_OF.get(plain, "")
 
 
 def qn(tag: str) -> str:
@@ -113,11 +136,46 @@ def _direct_runs(paragraph: etree._Element) -> list[etree._Element]:
     return runs
 
 
+def _paragraphs(body: etree._Element) -> list[etree._Element]:
+    """Every line in reading order, also in tables and content controls. Floating text boxes are left out."""
+    return [p for p in body.iter(qn("p")) if next(p.iterancestors(qn("txbxContent")), None) is None]
+
+
+def _list_styles(path: Path) -> tuple[set[str], set[str]]:
+    """Paragraph styles that draw a bullet by themselves, and the ones for main headings."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            root = etree.fromstring(zf.read("word/styles.xml"))
+    except (KeyError, etree.XMLSyntaxError):
+        return set(), set()
+    styles = {s.get(qn("styleId")): s for s in root.findall("w:style", NSMAP) if s.get(qn("type")) == "paragraph"}
+    label = lambda s: (s.find("w:name", NSMAP).get(qn("val")) if s.find("w:name", NSMAP) is not None else "").lower()
+    listed = set()
+    for key, style in styles.items():
+        seen, now = set(), style
+        while now is not None and id(now) not in seen:
+            seen.add(id(now))
+            if label(now).startswith("heading"):
+                break
+            if now.find("w:pPr/w:numPr", NSMAP) is not None or re.match(r"list (?:bullet|number)\b", label(now)):
+                listed.add(key)
+                break
+            parent = now.find("w:basedOn", NSMAP)
+            now = styles.get(parent.get(qn("val"))) if parent is not None else None
+    return listed, {key for key, style in styles.items() if label(style) == "heading 1"}
+
+
+def _style(paragraph: etree._Element) -> str:
+    node = paragraph.find("w:pPr/w:pStyle", NSMAP)
+    return node.get(qn("val")) if node is not None else ""
+
+
 def _has_numbering(paragraph: etree._Element) -> bool:
     ppr = paragraph.find("w:pPr", NSMAP)
     if ppr is None:
         return False
-    return ppr.find("w:numPr", NSMAP) is not None
+    number = ppr.find("w:numPr/w:numId", NSMAP)
+    return ppr.find("w:numPr", NSMAP) is not None and (number is None or number.get(qn("val")) != "0")
 
 
 def _skill_prefix_run_count(paragraph: etree._Element) -> tuple[int, str, str]:
@@ -159,7 +217,8 @@ def parse_resume(docx_path: Path | str) -> ParsedResume:
     body = root.find("w:body", NSMAP)
     if body is None:
         raise ValueError("Resume is missing word/document.xml body")
-    paragraphs = body.findall("w:p", NSMAP)
+    paragraphs = _paragraphs(body)
+    list_styles, main_headings = _list_styles(path)
     slots: list[Slot] = []
     preview: list[dict[str, Any]] = []
     section = "header"
@@ -171,26 +230,34 @@ def parse_resume(docx_path: Path | str) -> ParsedResume:
         text = paragraph_text(para).strip()
         texts.append(text)
         kind = "other"
-        upper = text.upper()
-        if idx == 0 and text:
-            name = text
+        named = section_of(text)
+        mark = BULLET_MARK.match(text)
+        if section == "header" and not name and text and not named and not re.fullmatch(r"(?i)(?:résumé|resume|curriculum vitae|cv)", text):
+            # Some people write the contact details on the same line as the name.
+            name = re.split(r"\s*[|•·]\s*|\s{2,}|\s+(?=[\w.+-]+@|\+?\(?\d{3})", text)[0].strip(" ,") if re.search(r"@|\d{3}", text) else text
+            contact = text if name != text else contact
             kind = "name"
-        elif section == "header" and text and upper not in HEADINGS:
+        elif section == "header" and text and not named:
             contact = (contact + " " + text).strip()
             kind = "contact"
-        if upper in HEADINGS:
-            section = upper
+        if named:
+            section = named
             kind = "heading"
-        elif section == "PROFESSIONAL SUMMARY" and text:
+        elif text and section != "header" and section != "experience" and _style(para) in main_headings and len(text) < 60:
+            section = "other"  # A section with a name of its own.
+            kind = "heading"
+        elif section == "summary" and text and not any(s.id == "summary" for s in slots):
             kind = "summary"
             slots.append(Slot(id="summary", kind="summary", para_index=idx, text=text))
-        elif _has_numbering(para) and text:
+        elif text and section != "header" and (_has_numbering(para) or (section != "skills" and (mark or _style(para) in list_styles))):
             kind = "bullet"
             slots.append(
-                Slot(id=f"bullet_{idx}", kind="bullet", para_index=idx, text=text)
+                Slot(id=f"bullet_{idx}", kind="bullet", para_index=idx, text=text[mark.end():] if mark else text)
             )
-        elif section in {"TECHNICAL SKILLS", "SKILLS"} and text:
+        elif section == "skills" and text:
             prefix, label, rest = _skill_prefix_run_count(para)
+            if mark and not label:
+                rest = text[mark.end():]
             kind = "skill"
             slots.append(
                 Slot(
@@ -238,7 +305,21 @@ def _set_text_node(node: etree._Element, value: str) -> None:
 def _replace_runs_text(
     paragraph: etree._Element, new_text: str, prefix_run_count: int = 0
 ) -> None:
-    runs = [r for r in _direct_runs(paragraph) if r.findall("w:t", NSMAP) or True]
+    mark = BULLET_MARK.match(paragraph_text(paragraph)) if prefix_run_count == 0 else None
+    if mark:
+        # Keep a typed bullet, and the tab or space after it, in front of the new words.
+        new_text, left, placed = BULLET_MARK.sub("", new_text, count=1), mark.end(), False
+        for node in [t for run in _direct_runs(paragraph) for t in run.findall("w:t", NSMAP)]:
+            size = len(node.text or "")
+            if placed:
+                node.text = None
+            elif size > left:
+                _set_text_node(node, (node.text or "")[:left] + new_text)
+                placed = True
+            else:
+                left -= size
+        if placed:
+            return
     text_runs = [r for r in _direct_runs(paragraph) if r.find("w:t", NSMAP) is not None]
     if not text_runs:
         # Create nothing new if the paragraph had no text runs; skip rather than alter structure.
@@ -296,7 +377,7 @@ def apply_slot_replacements(
         parser = etree.XMLParser(remove_blank_text=False)
         root = etree.fromstring(xml, parser)
         body = root.find("w:body", NSMAP)
-        paragraphs = body.findall("w:p", NSMAP)
+        paragraphs = _paragraphs(body)
 
         for slot_id, new_text in replacements.items():
             slot = slot_map.get(slot_id)
@@ -353,7 +434,7 @@ def _load_body(docx_path: Path) -> tuple[zipfile.ZipFile, etree._Element, etree.
     if body is None:
         zin.close()
         raise ValueError("Resume is missing word/document.xml body")
-    paragraphs = body.findall("w:p", NSMAP)
+    paragraphs = _paragraphs(body)
     return zin, root, body, paragraphs
 
 
@@ -434,7 +515,10 @@ def remove_bullet(
         raise ValueError(f"Unknown resume bullet {slot_id}")
     zin, root, body, paragraphs = _load_body(src)
     try:
-        body.remove(paragraphs[slot.para_index])
+        line = paragraphs[slot.para_index]
+        if line.getparent().tag == qn("tc") and len(line.getparent().findall("w:p", NSMAP)) == 1:
+            raise ValueError("This line is the only one in its table cell, so it can't be removed. Edit its text instead.")
+        line.getparent().remove(line)
         new_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
         _write_document_xml(src, dest, new_xml, zin)
     finally:

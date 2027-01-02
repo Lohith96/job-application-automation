@@ -186,6 +186,13 @@ When Settings is not in Copy prompt / paste JSON mode, Apply asks the selected p
 
 The fill loop stops after 6 rounds on one page so a stuck form cannot spin forever.
 
+### What the bot learns, and what is shared
+
+- Each person's copy learns from their own applications: which way of filling a box worked, which button got past a step, and which answers they corrected. This stays on their computer in `data/`, like their answers, resumes and job history. Git ignores that folder.
+- `backend/apply/shared_lessons.json` comes with the app, so a new user starts with what already worked. Each entry only names the form system, the kind of box and the way that worked. It holds no question, answer, employer, date or personal detail.
+- What a copy learned itself always comes before a shared lesson.
+- To share new lessons, run `python -m backend.share_lessons`, check the file, then commit it.
+
 ### Workday
 
 If the company posting is a Workday page (`myworkdayjobs`, `myworkdaysite`, `wdN.myworkday`, or `workday.com`), Apply opens the Workday application, prefers **Autofill with Resume**, and falls back to **Apply Manually**. It reads Workday dropdowns, multi-select chips, and split date inputs, fills each step, and clicks **Save and Continue** / Next. It never clicks Submit on its own. After the review step, the same approval screen is used as every other application. If Workday stays stuck, Apply pauses and the button reads **Resume**.

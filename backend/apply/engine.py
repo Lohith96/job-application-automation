@@ -4334,6 +4334,8 @@ class ApplyEngine:
         if place is not None:
             return self._pick_place(page, place, value)
         if field.get("address_node"):
+            if field.get("kind") == "date":
+                value = format_date_value(value, str(field.get("format") or "YYYY-MM-DD")) or value
             return fill_address(page, field, value)
         root = self._field_scope(page, field)
         if root is None:

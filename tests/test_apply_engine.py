@@ -1786,8 +1786,7 @@ def test_saved_dropdown_answers_are_selected_and_filled_fields_are_left_alone(mo
             assert page.input_value("#race") == "Asian (Not Hispanic or Latino)"
             assert ENGINE._fill_easy_apply_field(page, veteran, "Not a veteran")
             assert page.input_value("#vet") == "No Military Service"
-            assert any("choose_portal_option" in prompt for prompt in asked)
-            assert not any("Not a veteran" in prompt for prompt in asked)
+            assert not asked, "The app knows these mean the same, so nothing goes to the AI"
             live = {str(field.get("label") or ""): field for field in ENGINE._read_easy_apply_fields(page)}
             assert ENGINE._field_holds_intended_value(live["What is your race/ethnicity"], "Asian")
             assert ENGINE._fill_easy_apply_field(page, live["What is your race/ethnicity"], "Asian")

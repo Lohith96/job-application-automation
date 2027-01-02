@@ -2,12 +2,17 @@
 
 A lesson says how to work a kind of box, which box a site refused although it looked filled, which
 button got past a step, or that the user corrected a saved answer. It never holds an answer. A lesson that stops working is dropped.
+
+`shared_lessons.json` comes with the app, so a new user starts with what already worked. It only says which way
+worked for a kind of box on a form system that many employers share. No question, employer, date or count is in it.
+What this computer learned always comes first. `python -m backend.share_lessons` adds its lessons to the shared file.
 """
 import hashlib
 import json
 import re
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..paths import DATA_DIR
@@ -24,6 +29,7 @@ METHODS = {
     "keys": "type it one key at a time",
 }
 LIMIT = 300
+SHARED = Path(__file__).with_name("shared_lessons.json")
 _LOCK = threading.RLock()
 
 
@@ -60,6 +66,35 @@ def caption_is_safe(text) -> bool:
         return build_vault().hide(text) == text
     except Exception:
         return False
+
+
+_SHAPE = re.compile(r"(?:text|textarea|select)\|(?:combobox|textbox|spinbutton|listbox|button)?(?:\|(?:searchable|managed_choice|unlinked|untitled))*")
+
+
+def shared(path=None) -> list[dict]:
+    """The lessons that come with the app. Anything else in the file is ignored."""
+    try:
+        rows = json.loads((path or SHARED).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    known = set(SYSTEMS.values())
+    return [{"system": row["system"], "shape": row["shape"], "method": row["method"]} for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and row.get("system") in known and row.get("method") in METHODS and _SHAPE.fullmatch(str(row.get("shape") or ""))]
+
+
+def shareable(rows, before=()) -> list[dict]:
+    """What may leave this computer: the form system, how the box is built and the way that worked. Built from a fixed list, never copied."""
+    known, score = set(SYSTEMS.values()), {}
+    for row in rows:
+        built = str(row.get("shape") or "")
+        if row.get("kind") == "box" and row.get("system") in known and row.get("method") in METHODS and _SHAPE.fullmatch(built):
+            key = (row["system"], built, row["method"])
+            score[key] = score.get(key, 0) + row.get("worked", 0) - row.get("failed", 0)
+    best = {(row["system"], row["shape"]): (0, row["method"]) for row in before}
+    for (place, built, method), net in sorted(score.items()):
+        if net > best.get((place, built), (0, ""))[0]:
+            best[place, built] = (net, method)
+    return [{"system": place, "shape": built, "method": method} for (place, built), (_, method) in sorted(best.items())]
 
 
 class Lessons:
@@ -123,7 +158,13 @@ class Lessons:
         rows = [row for row in self.all() if row.get("kind") == "box" and row.get("system") == place and row.get("shape") == built
                 and row.get("method") in METHODS and row["worked"] > row["misses"]]
         rows.sort(key=lambda row: (row.get("question") == label, row["worked"] - row["failed"]), reverse=True)
-        return rows[0]["method"] if rows else ""
+        if rows:
+            return rows[0]["method"]
+        here = [row for row in self.all() if row.get("kind") == "box" and row.get("system") == place and row.get("shape") == built]
+        for row in shared():
+            if row["system"] == place and row["shape"] == built and not any(own.get("method") == row["method"] and own["misses"] for own in here):
+                return row["method"]
+        return ""
 
     # ---- boxes that looked filled but the site refused ---------------------
     def refused(self, place, field, message="") -> None:

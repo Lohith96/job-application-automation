@@ -47,6 +47,8 @@ COMMON = {
     "tech", "technologies", "technology", "united",
 }
 ROLE = re.compile(r"\b(?:engineer|developer|manager|administrator|admin|analyst|architect|consultant|lead|intern|specialist|director|sre|devops)\b", re.I)
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+DATES_ON = re.compile(rf"\s*(?:\b{_MONTH}\s*)?(?:(?:19|20)\d{{2}}\b.*)?$", re.I)
 WHEN = re.compile(r"\b(?:19|20)\d{2}\b|\bpresent\b|\bcurrent\b", re.I)
 
 # Words that may leave in a chat message. Anything else could be an answer, so it becomes a token.
@@ -125,16 +127,50 @@ class Vault:
         return out
 
 
+JOB_TITLE = re.compile(
+    r"\b(?:nurse|teacher|tutor|professor|lecturer|instructor|accountant|bookkeeper|auditor|cashier|clerk|assistant|associate|coordinator|supervisor|representative|agent|advisor|adviser"
+    r"|designer|artist|writer|editor|journalist|photographer|producer|scientist|researcher|technician|technologist|therapist|physician|doctor|dentist|pharmacist|paramedic|caregiver|aide"
+    r"|attorney|lawyer|paralegal|recruiter|planner|buyer|broker|banker|teller|trader|underwriter|actuary|economist|statistician|driver|operator|mechanic|electrician|plumber|carpenter|welder"
+    r"|chef|cook|baker|barista|server|bartender|host|hostess|stylist|executive|officer|president|head|chief|owner|founder|partner|trainer|coach|counselor|social worker|worker|librarian"
+    r"|programmer|tester|strategist|marketer|engineer|developer|manager|administrator|analyst|architect|consultant|specialist|director|intern|lead)s?(?:\s+(?:i{1,3}|iv|v|\d))?$", re.I)
+
+
+def _beside_dates(paragraphs: list) -> set[int]:
+    """Short lines next to a job's dates. Many people write the employer on a line of its own."""
+    from ..resume_docx import section_of
+
+    section, lines, found = "", [], set()
+    for index, item in enumerate(paragraphs):
+        text = str(item.get("text") or "").strip()
+        section = section_of(text) or section if item.get("kind") == "heading" else section
+        if text:
+            lines.append((index, text, section == "experience" and item.get("kind") == "other"))
+    for spot, (index, text, header) in enumerate(lines):
+        near = [lines[i] for i in (spot - 1, spot + 1, spot + 2) if 0 <= i < len(lines) and (i != spot + 2 or lines[spot + 1][2])]
+        if header and len(text.split()) <= 8 and not text.endswith(".") and not WHEN.search(text) and any(ok and len(line) < 200 and WHEN.search(line) for _, line, ok in near):
+            found.add(index)
+    return found
+
+
 def _employers(parsed: Any) -> list[str]:
     found = []
-    for item in parsed.paragraphs:
+    beside = _beside_dates(parsed.paragraphs)
+    for index, item in enumerate(parsed.paragraphs):
         text = str(item.get("text") or "").strip()
         client = re.match(r"^client\b(?:\s*\d+)?\s*[:|–-]\s*(.+)", text, re.I)
-        if item.get("kind") != "other" or not (client or (len(text) < 200 and WHEN.search(text))):
+        if item.get("kind") != "other" or not (client or index in beside or (len(text) < 200 and WHEN.search(text))):
             continue
-        for part in re.split(r"\s*[|\t–—•]\s*|\s{2,}|\s+-\s+", client.group(1) if client else text):
+        parts = re.split(r"\s*[|\t–—•]\s*|\s{2,}|\s+-\s+", client.group(1) if client else text)
+        for part in list(parts):
+            # “Account Executive, Brightline” and “Nurse at Lakeside” hold the title and the employer together.
+            pieces = re.split(r"\s*,\s*|\s+at\s+", part)
+            titles = [bool(JOB_TITLE.search(DATES_ON.sub("", piece.strip(), count=1))) for piece in pieces]
+            if not client and len(pieces) > 1 and any(titles):
+                parts.remove(part)
+                parts += [DATES_ON.sub("", piece.strip(), count=1) for piece, title in zip(pieces, titles) if not title]
+        for part in parts:
             part = part.strip(" ,:;()")
-            if part and not ROLE.search(part) and not WHEN.search(part) and not SCHOOL.search(part) and re.match(r"[A-Z0-9]", part):
+            if part and not ROLE.search(part) and not JOB_TITLE.search(DATES_ON.sub("", part, count=1)) and not WHEN.search(part) and not SCHOOL.search(part) and re.match(r"[A-Z0-9]", part):
                 found.append(part)
                 head = re.split(r"\s*[,(]\s*", part)[0]
                 found.append(head)

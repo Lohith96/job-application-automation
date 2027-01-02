@@ -51,6 +51,33 @@ def jobs_from_resume(text: str) -> list[Job]:
     return jobs
 
 
+def latest_title(parsed) -> str:
+    """The newest job title, however the job's heading is laid out. Empty when no line clearly holds one."""
+    jobs = jobs_from_resume(parsed.full_text)
+    newest = next((job for job in jobs if not job.end), jobs[0] if jobs else None)
+    if newest:
+        return newest.title
+    from ..ai.privacy import JOB_TITLE
+    from ..resume_docx import section_of
+
+    section, seen = "", 0
+    for item in parsed.paragraphs:
+        text = str(item.get("text") or "").strip()
+        if item.get("kind") == "heading":
+            section = section_of(text)
+            continue
+        if section != "experience" or not text:
+            continue
+        seen += 1
+        if item.get("kind") == "bullet" or seen > 3:
+            break
+        text = re.sub(r"\(?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*|\d{1,2}/)?(?:19|20)\d{2}\b.*$", "", text)
+        for part in re.split(r"\s*[|,•·–—]\s*|\s+-\s+|\s{2,}|\s+at\s+", text):
+            if 1 <= len(part.split()) <= 6 and JOB_TITLE.search(part.strip()):
+                return part.strip()
+    return ""
+
+
 _SECTION = ':is([data-automation-id="workExperienceSection"], [data-agent-job-section]):visible'
 _ROW = '[data-agent-employment]:visible'
 

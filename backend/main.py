@@ -42,7 +42,7 @@ from .db import (
     upsert_job,
     utcnow,
 )
-from .apply.employment import jobs_from_resume
+from .apply.employment import latest_title
 from .filenames import name_in_file, name_prefix, resume_filename
 from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited, jd_is_complete, stub_jd
 from .linkedin_signed import LinkedInBusy, SESSION, LinkedInLoginRequired
@@ -259,7 +259,7 @@ def put_profile(body: ProfileUpdate) -> dict[str, Any]:
     return save_profile(body.data)
 
 
-def _learn_from_resume(path: Path, text: str, filename: str) -> None:
+def _learn_from_resume(path: Path, parsed: Any, filename: str) -> None:
     """A new user's own details and latest job title fill the settings they left empty. Nothing already set changes."""
     profile = load_profile()
     missing = {field: value for field, value in contact_from_resume(str(path)).items()
@@ -268,10 +268,7 @@ def _learn_from_resume(path: Path, text: str, filename: str) -> None:
         save_profile(missing)
     update = {"uploaded_resume_name": filename}
     if not str(load_config().get("keywords") or "").strip():
-        jobs = jobs_from_resume(text)
-        latest = next((job for job in jobs if not job.end), jobs[0] if jobs else None)
-        if latest and latest.title:
-            update["keywords"] = latest.title
+        update["keywords"] = latest_title(parsed)
     save_config(update)
 
 
@@ -281,13 +278,22 @@ async def upload_resume(file: UploadFile = File(...)) -> dict[str, Any]:
         raise HTTPException(400, "Resume must be a .docx file")
     dest = DATA_DIR / "resumes" / "base_resume.docx"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open("wb") as fh:
-        shutil.copyfileobj(file.file, fh)
-    parsed = parse_resume(dest)
-    if not parsed.slots:
-        raise HTTPException(400, "Could not find resume bullet or skill slots in the .docx")
+    fresh = dest.with_name("new_upload.docx")  # A file the app can't use must not replace the resume already there.
+    try:
+        with fresh.open("wb") as fh:
+            shutil.copyfileobj(file.file, fh)
+        try:
+            parsed = parse_resume(fresh)
+        except Exception as exc:
+            raise HTTPException(400, "This file could not be opened as a Word resume. Save it as .docx in Word and upload it again.") from exc
+        if not parsed.slots:
+            raise HTTPException(400, "No bullets, summary or skills were found in this resume. Give those sections a heading such as "
+                                     "Summary, Experience or Skills, then upload it again.")
+        fresh.replace(dest)
+    finally:
+        fresh.unlink(missing_ok=True)
     set_current_resume(dest)
-    _learn_from_resume(dest, parsed.full_text, file.filename)
+    _learn_from_resume(dest, parsed, file.filename)
     pdf = convert_docx_to_pdf(dest, DATA_DIR / "pdfs" / "base_resume.pdf")
     from .pdf_pages import count_pdf_pages
 

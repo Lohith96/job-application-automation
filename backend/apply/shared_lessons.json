@@ -1,0 +1,22 @@
+[
+ {
+  "system": "Greenhouse",
+  "shape": "select|combobox|searchable|managed_choice",
+  "method": "open"
+ },
+ {
+  "system": "Greenhouse",
+  "shape": "select||searchable",
+  "method": "open"
+ },
+ {
+  "system": "Rippling",
+  "shape": "select|textbox|searchable|managed_choice",
+  "method": "type"
+ },
+ {
+  "system": "Workday",
+  "shape": "textarea|",
+  "method": "keys"
+ }
+]

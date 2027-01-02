@@ -95,6 +95,14 @@ def address_fields(page, *, include_choices=False, include_text=False):
                     if near["value"] or not near["typed"]:
                         node["value"] = {"value": near["value"]}
             for node in nodes:
+                # The month, day and year inside the browser's own date box are not questions.
+                if node.get("role", {}).get("value") == "spinbutton" and node.get("backendDOMNodeId") and not node.get("ignored"):
+                    try:
+                        if _node_call(client, node["backendDOMNodeId"], "function(){return this.getRootNode().host?.localName === 'input'}"):
+                            node["ignored"] = True
+                    except BrowserError:
+                        continue
+            for node in nodes:
                 name = str(node.get("name", {}).get("value") or "").strip(" *:")
                 if node.get("ignored") or not node.get("backendDOMNodeId") or node.get("role", {}).get("value") not in _CHOICE_ROLE_RANK or not re.fullmatch(r"country(?: code)?", name, re.I):
                     continue
