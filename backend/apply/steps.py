@@ -105,40 +105,53 @@ def accessible_next(page):
 def controls(page, pattern):
     matches = []
     for frame in page.frames:
-        if frame.is_detached():
-            continue
-        # Include accessible buttons in web components and form footers inside iframes.
-        buttons = frame.get_by_role("button", name=pattern)
-        visible = [button for button in buttons.all() if button.is_visible()]
-        if not visible:
-            # UI5/SAP controls can expose a long accessible name or no role.
-            # Read the rendered caption on the actionable host. Never match
-            # arbitrary prose or click a fixed position in the screenshot.
-            candidates = frame.locator(
-                'button:visible, [role=button]:visible, input[type=button]:visible, '
-                'input[type=submit]:visible, ui5-button:visible, [ui5-button]:visible, '
-                '.sapMBtn:visible, [onclick]:visible, a[href]:visible, [tabindex]:visible'
-            )
-            indexes = candidates.evaluate_all(r"""(els, pattern) => {
-                const match = new RegExp(pattern, 'i');
-                return els.flatMap((el,i) => {
-                    const text = (el.innerText || el.value || el.textContent || el.title || '').trim();
-                    const aria = el.getAttribute('aria-label') || '';
-                    if (!match.test(text) || (/^next/i.test(text) && /submit|send application|finish/i.test(aria))) return [];
-                    if (els.some(other => other !== el && el.contains(other) &&
-                        match.test((other.innerText || other.value || '').trim()))) return [];
-                    return [i];
-                });
-            }""", pattern.pattern)
-            visible = [candidates.nth(i) for i in indexes]
-        if not visible and pattern is NEXT:
-            for item in frame.get_by_text(pattern).all():
-                if item.is_visible() and item.evaluate("""el =>
-                    getComputedStyle(el).cursor === 'pointer' &&
-                    !el.closest('[aria-disabled=true],[disabled],[aria-label*="submit" i]')"""):
-                    visible.append(item)
-        matches.extend(visible)
+        try:
+            if not frame.is_detached():
+                matches.extend(_frame_controls(frame, pattern))
+        except BrowserError:
+            if frame == page.main_frame:
+                raise
+            continue  # An advert or widget frame went away while the page was loading.
+    if pattern is NEXT and matches and not all(map(_worded, matches)) and len(controls(page, FINAL)) == 1:
+        # A wordless “Next” beside a Submit button is the arrow of a picture carousel, not another step.
+        matches = [button for button in matches if _worded(button)]
+        if not matches:
+            return []
     return accessible_next(page) if not matches and pattern is NEXT else matches
+
+
+def _frame_controls(frame, pattern):
+    # Include accessible buttons in web components and form footers inside iframes.
+    buttons = frame.get_by_role("button", name=pattern)
+    visible = [button for button in buttons.all() if button.is_visible()]
+    if not visible:
+        # UI5/SAP controls can expose a long accessible name or no role.
+        # Read the rendered caption on the actionable host. Never match
+        # arbitrary prose or click a fixed position in the screenshot.
+        candidates = frame.locator(
+            'button:visible, [role=button]:visible, input[type=button]:visible, '
+            'input[type=submit]:visible, ui5-button:visible, [ui5-button]:visible, '
+            '.sapMBtn:visible, [onclick]:visible, a[href]:visible, [tabindex]:visible'
+        )
+        indexes = candidates.evaluate_all(r"""(els, pattern) => {
+            const match = new RegExp(pattern, 'i');
+            return els.flatMap((el,i) => {
+                const text = (el.innerText || el.value || el.textContent || el.title || '').trim();
+                const aria = el.getAttribute('aria-label') || '';
+                if (!match.test(text) || (/^next/i.test(text) && /submit|send application|finish/i.test(aria))) return [];
+                if (els.some(other => other !== el && el.contains(other) &&
+                    match.test((other.innerText || other.value || '').trim()))) return [];
+                return [i];
+            });
+        }""", pattern.pattern)
+        visible = [candidates.nth(i) for i in indexes]
+    if not visible and pattern is NEXT:
+        for item in frame.get_by_text(pattern).all():
+            if item.is_visible() and item.evaluate("""el =>
+                getComputedStyle(el).cursor === 'pointer' &&
+                !el.closest('[aria-disabled=true],[disabled],[aria-label*="submit" i]')"""):
+                visible.append(item)
+    return visible
 
 
 def _words(text):
@@ -227,6 +240,13 @@ def last_step_apply(page):
     footer = """el => [el.parentElement, el.parentElement?.parentElement].some(box => box && box !== document.body &&
         [...box.querySelectorAll('button,[role=button]')].some(b => /^(back|previous)$/i.test(b.innerText.trim())))"""
     return buttons[0] if buttons[0].evaluate(footer) else None
+
+
+def _worded(button):
+    try:
+        return bool((button.inner_text(timeout=1000) or button.get_attribute("value") or "").strip())
+    except BrowserError:
+        return True
 
 
 def final_control(page):

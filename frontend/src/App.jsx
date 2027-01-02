@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import ApplyChat from "./ApplyChat.jsx";
+import BotHealth from "./BotHealth.jsx";
+import JobComments from "./JobComments.jsx";
+import Lessons from "./Lessons.jsx";
+import TrackJob from "./TrackJob.jsx";
 import { api } from "./api.js";
 
 function FitScore({ value }) {
@@ -343,6 +347,7 @@ export default function App() {
   const [resume, setResume] = useState({ loaded: false });
   const [jobs, setJobs] = useState([]);
   const [trackerStatus, setTrackerStatus] = useState("all");
+  const [botHealth, setBotHealth] = useState(null);
   const [detail, setDetail] = useState(null);
   const [showDiff, setShowDiff] = useState(false);
   const [pastePrompt, setPastePrompt] = useState("");
@@ -498,6 +503,7 @@ export default function App() {
 
   useEffect(() => {
     if (view !== "tracker") return;
+    api.botHealth().then((health) => setBotHealth(health?.jobs ? health : null)).catch(() => setBotHealth(null));
     api.jobs(true).then((jobList) => setJobs(jobList.jobs || [])).catch(() => {});
   }, [view]);
 
@@ -783,7 +789,7 @@ export default function App() {
   return (
     <div className="app">
       {applyState?.session_id && !["idle", "stopped"].includes(applyState.status) && (
-        <ApplyChat onFetch={() => { if (busy) { setNotice("Wait for the current task, then fetch jobs."); return; } navigateTo("fetch"); fetchJobs(); }} answers={applyAnswers} setAnswers={setApplyAnswers} key={applyState.session_id} state={applyState} provider={config?.ai_provider}
+        <ApplyChat onJobs={() => api.jobs(true).then((jobList) => setJobs(jobList.jobs || [])).catch(() => {})} onFetch={() => { if (busy) { setNotice("Wait for the current task, then fetch jobs."); return; } navigateTo("fetch"); fetchJobs(); }} answers={applyAnswers} setAnswers={setApplyAnswers} key={applyState.session_id} state={applyState} provider={config?.ai_provider}
           onUpdate={({state, applied, edits}) => {
             setApplyState(prev => prev?.session_id === state.session_id ? state : prev);
             if (state.status === "resuming") {
@@ -1518,6 +1524,8 @@ export default function App() {
           </section>
         )}
 
+        {view === "tracker" && botHealth && <BotHealth health={botHealth} />}
+        {view === "tracker" && <Lessons />}
         {view === "tracker" && (
           <section className="card stack">
             <div className="row">
@@ -1537,6 +1545,7 @@ export default function App() {
                 Export CSV
               </a>
             </div>
+            <TrackJob onJobs={setJobs} />
             <div className="table-wrap">
             <table>
               <thead>
@@ -1545,6 +1554,7 @@ export default function App() {
                   <th>Role</th>
                   <th>Score</th>
                   <th>Status</th>
+                  <th>Comments</th>
                   <th>LinkedIn</th>
                   <th>Job link</th>
                   <th>Resume</th>
@@ -1557,7 +1567,13 @@ export default function App() {
                     <td>{job.company}</td>
                     <td>{job.role}</td>
                     <td>{job.fit_score}</td>
-                    <td>{job.status}</td>
+                    <td>
+                      {job.status}
+                      {job.confirmation_notes?.startsWith("Applied by you") && <small className="muted"><br />{job.confirmation_notes}</small>}
+                    </td>
+                    <td>
+                      <JobComments job={job} onSaved={(id, comments) => setJobs((prev) => prev.map((item) => (item.job_id === id ? { ...item, comments } : item)))} />
+                    </td>
                     <td>
                       {job.linkedin_url ? (
                         <a href={job.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a>

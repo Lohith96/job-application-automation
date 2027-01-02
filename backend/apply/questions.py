@@ -39,6 +39,14 @@ const titleNode = (start, own, climb) => {
 const questionNode = (el) => {
   const host = choiceHost(el);
   if (host) {
+    // The wording can sit in the same box, just above the first choice.
+    const inside = [];
+    for (const item of host.children) {
+      if (item.matches('input') || controlsIn(item).length) break;
+      const text = clean(item.innerText);
+      if (item.matches('p,span,div,h3,h4,h5,h6,strong,b,label') && !(item.htmlFor) && item.getClientRects().length && text.length > 2 && !optionOnly(text) && !genericPrompt(text)) inside.push(item);
+    }
+    if (inside.length && !el.closest('[data-automation-id^="formField-"]')) return inside.find((item) => /[?*:]\s*$|\((?:required|optional)\)$/i.test(clean(item.innerText))) || inside[0];
     // A fieldset names its own question. Workday groups have their own handling.
     const own = el.closest('[data-automation-id^="formField-"]') ? null : [...host.children].find((item) => item.tagName === 'LEGEND');
     if (own && own.getClientRects().length && clean(own.innerText).length > 2 && !optionOnly(own.innerText)) return own;
@@ -53,12 +61,36 @@ const genericSlider = (text) => /^(?:percent(?:age)?|slider|range|value)?(?: val
 AGREEMENT = re.compile(
     r"\b(?:i (?:hereby |also )?(?:agree|certify|consent|acknowledge|attest|authorize|confirm|understand|accept|have read)"
     r"|you (?:confirm|agree|consent|certify|acknowledge)|(?:do|can|may|would) (?:you|we) (?:agree|consent|certify|acknowledge)"
-    r"|(?:complete|true) and accurate)\b", re.I)
-_PERSONAL = re.compile(r"\brelocat|\btravel|\bown expense\b", re.I)
+    r"|(?:indicate|give|provide|confirm) your (?:agreement|consent)|(?:complete|true) and accurate)\b", re.I)
+_PERSONAL = re.compile(r"\brelocat|\btravel|\bown expense\b|\bpermission to (?:text|call|contact|message|e-?mail)|\b(?:receive|get) (?:sms|text)|\bsms\b", re.I)
+
+
+# Words on the control itself, or an internal code. Neither says what is being asked.
+UNNAMED = re.compile(r"[\W_]*|(?:please )?(?:select|choose|pick)(?: (?:an?|one|the|your))?(?: (?:item|option|answer|value|choice|one|response))?(?: from (?:the )?(?:list|below))?\W*"
+                     r"|open (?:the )?(?:dropdown|menu|list)|[a-z]*(?:question|answer|field|input|select|dropdown)[a-z]*[-_ ]?\d[\w-]*|[\w-]*\d{5,}[\w-]*", re.I)
+
+
+def unnamed(label):
+    return bool(UNNAMED.fullmatch(str(label or "").strip(" *:")))
+
+
+def named_by_options(options):
+    """What a list of choices is about, when the page does not say."""
+    text = " | ".join(str(option) for option in options or []).casefold()
+    groups = (r"\basian\b", r"\bwhite\b|caucasian", r"\bblack\b|african", r"hispanic|latin[oax]", r"native|indigenous|american indian", r"two or more")
+    if sum(bool(re.search(pattern, text)) for pattern in groups) >= 3:
+        return "Race/Ethnicity"
+    if "veteran" in text:
+        return "Veteran status"
+    if "disabilit" in text:
+        return "Disability status"
+    if re.search(r"(?:^|\| )(?:male|man)\b", text) and re.search(r"\b(?:female|woman)\b", text):
+        return "Gender"
+    return ""
 
 
 def agreement(label):
-    return bool(AGREEMENT.search(str(label or "")))
+    return bool(AGREEMENT.search(str(label or "")) or re.search(r"\btype (?:in )?your (?:full |legal |full legal )*name\b", str(label or ""), re.I))
 
 
 def personal_choice(label):
@@ -70,6 +102,30 @@ def worth_asking(label):
     """An unticked box that asks something, unlike a site preference such as following a company."""
     text = str(label or "").strip()
     return "?" in text or agreement(text) or bool(re.match(r"(?:i|i'm|i’m|my)\b", text, re.I))
+
+
+# The country menu inside a phone number box only picks the dialling code.
+PHONE_CODE = "Country phone code"
+PHONE_CODE_JS = r"""((el) => {
+    if (el.closest('[data-testid="phone_number-code"]')) return true;
+    if (!el.matches('select,[role=combobox],[aria-autocomplete]')) return false;
+    for (let box = el.parentElement, depth = 0; box && depth < 12; box = box.parentElement, depth++) {
+        const typed = [...box.querySelectorAll('input:not([type=hidden]):not([type=search]),select,textarea')].filter((other) => other !== el);
+        if (!typed.length) continue;
+        const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+        const name = (ids.map((id) => el.ownerDocument.getElementById(id)?.textContent || '').join(' ') || el.getAttribute('aria-label')
+            || el.labels?.[0]?.innerText || '').replace(/[*\s]+/g, ' ').trim();
+        return typed.length === 1 && typed[0].type === 'tel' && /^country(?: code)?$/i.test(name);
+    }
+    return false;
+})"""
+# What a search menu shows as chosen: one value, or chips with a cross.
+CHOSEN_JS = r"""((el) => {
+    const box = el.closest('[class*=value-container i],[class*=valuecontainer i]');
+    if (!box) return '';
+    return [...box.querySelectorAll('[class*=single-value i],[class*=singlevalue i],[class*=multi-value__label i]')]
+        .map((node) => (node.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).join('; ');
+})"""
 
 
 def selector(field, kinds="input, textarea, select"):

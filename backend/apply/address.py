@@ -2,6 +2,8 @@
 import re
 from playwright.sync_api import Error as BrowserError
 
+from .questions import CHOSEN_JS, PHONE_CODE, PHONE_CODE_JS, unnamed
+
 
 def address_key(label):
     text = re.sub(r"[*:]+|\((?:required|optional)\)", "", label.lower()).strip()
@@ -11,12 +13,47 @@ def address_key(label):
         ("address", r"(?:street )?address(?: ?(?:line ?)?1)?|street"),
         ("city", r"city(?: town)?|town"),
         ("postal", r"(?:zip )?postal(?: code)?|zip(?: code)?|postcode"),
-        ("state", r"state(?: province)?|province"),
+        ("state", r"state(?: (?:or )?(?:province|region))*|province"),
         ("country", r"country(?: region)?"),
     ):
         if re.fullmatch(pattern, text):
             return key
     return ""
+
+
+# A menu whose caption is only written near it. Returns that caption and what the closed menu shows.
+UNLINKED_CHOICE = r"""function() {
+    const clean = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+    if (!this.getClientRects || !this.getClientRects().length || this.matches('select,textarea')) return null;
+    const typed = this.matches('input');
+    const controls = 'input:not([type=hidden]),select,textarea,[role=combobox]';
+    let label = '';
+    for (let node = this.parentElement, depth = 0; node && depth < 6 && !label; node = node.parentElement, depth++) {
+        if ([...node.querySelectorAll(controls)].some((el) => el !== this && !this.contains(el))) break;
+        const near = [...node.querySelectorAll('label,legend,[class*=label i],[class*=question i]')].filter((el) =>
+            !el.contains(this) && !this.contains(el) && el.getClientRects().length && clean(el.innerText).length > 2
+            && (el.compareDocumentPosition(this) & Node.DOCUMENT_POSITION_FOLLOWING));
+        if (near.length) label = clean(near[0].innerText);
+        else if (depth < 4) {
+            for (let before = node.previousElementSibling; before && !label; before = before.previousElementSibling) {
+                if (before.querySelector(controls) || before.matches(controls)) break;
+                const text = clean(before.innerText);
+                if (before.getClientRects().length && !before.matches('button,a,svg') && text.length > 2 && text.length < 160) label = text;
+            }
+        }
+    }
+    let shown = '';
+    if (typed) {
+        // The chosen option is often written beside the search box, which stays empty.
+        for (let node = this.parentElement, depth = 0; node && depth < 5 && !shown && node.querySelectorAll(controls).length < 2; node = node.parentElement, depth++)
+            shown = clean(node.querySelector('[class*=single-value i],[class*=singlevalue i]')?.innerText);
+        return {label, typed, value: /^(?:please )?(?:select|choose)\b/i.test(shown) ? '' : shown};
+    }
+    const walk = document.createTreeWalker(this, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode())
+        if (!walk.currentNode.parentElement.closest('[role=listbox],[role=option],[role=menu],[aria-hidden=true],style,script')) shown += ' ' + walk.currentNode.data;
+    return {label, typed, value: clean(shown)};
+}"""
 
 
 def address_fields(page, *, include_choices=False, include_text=False):
@@ -26,19 +63,39 @@ def address_fields(page, *, include_choices=False, include_text=False):
         try:
             nodes = client.send("Accessibility.getFullAXTree")["nodes"]
             # React Select clears its search box after committing an option.
-            if page.locator(".select__single-value").count():
+            if page.locator(".select__single-value, .select__multi-value").count():
                 for node in nodes:
                     if node.get("role", {}).get("value") != "combobox" or not node.get("backendDOMNodeId"):
                         continue
                     try:
-                        selected = _node_call(client, node["backendDOMNodeId"], """function(){
-                            return this.closest('.select__value-container')
-                                ?.querySelector('.select__single-value')?.innerText;
-                        }""")
+                        selected = _node_call(client, node["backendDOMNodeId"], "function(){return " + CHOSEN_JS + "(this)}")
                         if selected:
                             node["value"] = {"value": selected}
                     except BrowserError:
                         continue
+            for node in nodes if include_choices else []:
+                name = str(node.get("name", {}).get("value") or "").strip()
+                if (node.get("ignored") or node.get("role", {}).get("value") not in {"combobox", "ComboBoxGrouping", "ComboBoxMenuButton"}
+                        or not node.get("backendDOMNodeId") or not unnamed(name)):
+                    continue
+                try:
+                    near = _node_call(client, node["backendDOMNodeId"], UNLINKED_CHOICE)
+                except BrowserError:
+                    continue
+                # A search box with no name at all is read with the other inputs.
+                if near and (name if near["typed"] else near["label"] or name):
+                    node["name"], node["unlinked"] = {"value": near["label"] or name}, True
+                    if near["value"] or not near["typed"]:
+                        node["value"] = {"value": near["value"]}
+            for node in nodes:
+                name = str(node.get("name", {}).get("value") or "").strip(" *:")
+                if node.get("ignored") or not node.get("backendDOMNodeId") or node.get("role", {}).get("value") not in _CHOICE_ROLE_RANK or not re.fullmatch(r"country(?: code)?", name, re.I):
+                    continue
+                try:
+                    if _node_call(client, node["backendDOMNodeId"], "function(){return " + PHONE_CODE_JS + "(this)}"):
+                        node["name"] = {"value": PHONE_CODE}
+                except BrowserError:
+                    continue
         finally:
             client.detach()
     except (BrowserError, AttributeError):
@@ -68,12 +125,12 @@ def address_fields(page, *, include_choices=False, include_text=False):
             continue
         required = bool(props.get("required") or "*" in raw or "(required)" in raw.lower())
         value = str(node.get("value", {}).get("value") or "").strip()
-        if value.lower() in {"not selected", "select", "select...", "please select", "no data", "no selection"}:
+        if value.lower() in {"not selected", "select", "select...", "please select", "no data", "no selection"} or re.fullmatch(r"[-–—.\s]+", value):
             value = ""
         result.append(dict(kind="select" if choice else "text", label=label, name="", required=required,
                            optional=not required, value=value, expanded=bool(props.get("expanded")),
                            disabled=bool(props.get("disabled")), managed_choice=choice,
-                           address_node=node["backendDOMNodeId"], role=role))
+                           address_node=node["backendDOMNodeId"], role=role, **({"unlinked": True} if node.get("unlinked") else {})))
     return result
 
 
@@ -144,11 +201,12 @@ def _region(page, key):
 
 
 def is_country_label(label):
-    return address_key(label) == "country" or label.strip(" *:").casefold() == "country of residence"
+    return address_key(label) == "country" or label == PHONE_CODE or label.strip(" *:").casefold() == "country of residence"
 
 
 def country_name(value):
     name = " ".join(str(value or "").casefold().split())
+    name = re.sub(r"(?<=[^\W\d])[ .]*\(?\+\d[\d -]*\)?$", "", name)  # United States +1
     if name in {"us", "usa", "u.s.", "u.s.a.", "united states of america"}:
         return "united states"
     return name
@@ -164,6 +222,8 @@ def choice_matches(field, value):
     wanted = str(value or "").strip()
     if not wanted or field.get("expanded") or field.get("disabled") or not current:
         return False
+    if field.get("label") == PHONE_CODE and re.fullmatch(r"\+\d+", current) and (code := re.search(r"\+\d+(?=\)?$)", wanted)):
+        return code[0] == current  # The closed menu shows only +1.
     if is_country_label(field.get("label", "")):
         return country_name(current) == country_name(wanted)
     if current.casefold() == wanted.casefold():
@@ -201,23 +261,28 @@ def in_application_form(page, field):
     """Limit extra accessibility-only controls to form content."""
     client = page.context.new_cdp_session(page)
     try:
-        return bool(_node_call(client, field["address_node"], """function(){
+        return bool(_node_call(client, field["address_node"], """function(among){
             let form = false;
             for(let el=this; el; el=el.parentElement || el.getRootNode().host) {
                 if(el.matches('header,nav,footer,[role=search],[role=banner]')) return false;
                 if(el.matches('form,[role=form]')) form=true;
+                // Some sites use no form element. A captioned menu among other answer boxes is still part of the form.
+                if(among && !form && el !== document.body && [...el.querySelectorAll('input,textarea,select')].filter(i =>
+                    !/^(hidden|submit|button|search|checkbox)$/.test(i.type) && i.getClientRects().length).length > 1) form=true;
             }
             return form;
-        }"""))
+        }""", bool(field.get("unlinked"))))
     except BrowserError:
         return False
     finally:
         client.detach()
 
 
-def _unique_choice(page, label):
+def _unique_choice(page, label, node=None):
     matches = [f for f in address_fields(page, include_choices=True)
                if f["label"] == label and f["managed_choice"]]
+    if node and (same := [f for f in matches if f["address_node"] == node]):
+        return same[0]
     if len(matches) == 1:
         return matches[0]
     return _best_choice(matches)
@@ -341,6 +406,18 @@ def choice_options(page, field, hint=""):
                     page.keyboard.insert_text(str(hint))
         try:
             page.keyboard.press("Escape")
+            # Some menus ignore Escape. One left open would be taken for the one the user is looking at.
+            # Others fold away slowly, and opening them again half closed leaves them stuck.
+            for attempt in range(12):
+                page.wait_for_timeout(80)
+                if not _node_call(client, current["address_node"], """function(press) {
+                    if (!this.isConnected || !this.matches('[role=combobox]:not(input),button')) return false;
+                    if (press && this.getAttribute('aria-expanded') === 'true') this.click();
+                    const id = this.getAttribute('aria-controls') || this.getAttribute('aria-owns');
+                    const menu = id && this.getRootNode().getElementById(id);
+                    return this.getAttribute('aria-expanded') === 'true' || !!(menu && menu.getClientRects().length);
+                }""", attempt == 2):
+                    break
         except BrowserError:
             pass
         return options
@@ -350,10 +427,10 @@ def choice_options(page, field, hint=""):
         client.detach()
 
 
-def select_choice(page, label, value):
+def select_choice(page, label, value, node=None):
     # Re-read after parent changes, which can replace or enable this control.
     for _ in range(16):
-        field = _unique_choice(page, label)
+        field = _unique_choice(page, label, node)
         if field and not field["disabled"]:
             return choice_matches(field, value) or _choose(page, field, value)
         page.wait_for_timeout(150)
@@ -409,6 +486,14 @@ def _choose(page, field, value):
                                 return false;
                             }""", owned)]
                 if len(options) == 1 and _click_option(client, page, options[0]["backendDOMNodeId"], value):
+                    # A menu that keeps several choices would keep the old answer too.
+                    _node_call(client, field["address_node"], """function(value) {
+                        const box = this.closest('[class*=value-container i]');
+                        for (const chip of box ? [...box.querySelectorAll('[class*=multi-value]')] : []) {
+                            const label = chip.querySelector('[class*=multi-value__label]'), cross = chip.querySelector('[class*=multi-value__remove]');
+                            if (label && cross && label.innerText.trim().toLowerCase() !== value.toLowerCase()) cross.click();
+                        }
+                    }""", value)
                     break
                 if attempt in (2, 11) and outcome == "editable":
                     focused = _node_call(client, field["address_node"], """function() {
@@ -443,7 +528,7 @@ def _choose(page, field, value):
         stable = 0
         for _ in range(18):
             page.wait_for_timeout(120)
-            actual = _unique_choice(page, field["label"])
+            actual = _unique_choice(page, field["label"], field.get("address_node"))
             stable = stable + 1 if actual and choice_matches(actual, value) else 0
             if stable >= 3:
                 return True

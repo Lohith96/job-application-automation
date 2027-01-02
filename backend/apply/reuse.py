@@ -7,7 +7,7 @@ import re
 
 from .answers import normalize_question
 from .easy_apply import choose_option
-from .questions import agreement, personal_choice
+from .questions import agreement, named_by_options, personal_choice
 
 _FILLER = set("""a an the is are am be been do does did you your yours i my we our us it this that these those of to for in on at by with and or
 as if so what which who how many much please can could will would shall may have has had currently current status select choose enter provide
@@ -62,6 +62,19 @@ def topic(question):
     return ""
 
 
+def core(question):
+    """The question itself, when a sponsorship or work permit question is followed by its own explanation."""
+    asked = question = str(question or "")
+    if topic(question) in {"sponsorship", "authorized"}:  # “(for example, H-1B)” is not part of what is asked.
+        question = re.sub(r"\s*\((?:e\.?g\.?|i\.?e\.?|such as|for example|including)\b[^)?]*\)", "", question, flags=re.I)
+    head, mark, tail = question.partition("?")
+    if not mark or not tail.strip() or topic(head) not in {"sponsorship", "authorized"}:
+        return question
+    if re.search(r"\b(?:answer|select|choose|check|enter|mark)\W{1,3}(?:yes|no)\b|\bunless\b|\bexcept\b|\?", tail.lower()):
+        return asked  # The explanation says how to answer, or asks something more.
+    return head.strip() + "?"
+
+
 def _words(question):
     text = re.sub(r"\([^)]*\)", " ", _text(question))
     words = re.findall(r"[a-z0-9+#.]*[a-z0-9+#]", text)
@@ -103,21 +116,124 @@ def same_question(new, old, answer=""):
     return topic(new) not in {"", "other identity", "accommodation"} or (bool(words) and words == _words(old))
 
 
+def stance(answer):
+    """yes, no or declined, for a veteran or disability answer however it is phrased."""
+    text = str(answer or "").strip().lower().replace("’", "'")
+    if _DECLINE.search(text) or re.search(r"\bnot to (?:answer|disclose|say|identify|self)|(?:do not|don't) (?:wish|want|care)", text):
+        return "declined"
+    if re.match(r"no\b", text) or re.search(r"\b(?:i am|i'm|am) not\b|\bnot an? (?:\w+ )?veteran|(?:do not|don't) have|\bnon-?veteran|no (?:military|disability)|never served", text):
+        return "no"
+    if re.match(r"yes\b", text) or re.search(r"\bi (?:am|have|identify)\b|^(?:protected |disabled )?veteran\b", text):
+        return "yes"
+    return ""
+
+
+def same_answer(topic_name, first, second):
+    if first.strip().casefold() == second.strip().casefold() or fit(first, [second]) or fit(second, [first]):
+        return True
+    return topic_name in {"veteran", "disability"} and bool(stance(first)) and stance(first) == stance(second)
+
+
+def disagreeing(question, answer, saved):
+    """Older saved answers about the same personal fact that say something else."""
+    name = topic(question)
+    if name not in {"veteran", "disability", "race", "gender", "hispanic"}:
+        return []
+    return [old for old, value in saved.items() if topic(old) == name and compatible(question, old) and not same_answer(name, str(value), str(answer))]
+
+
 def saved_match(question, saved):
     """The answer to an equivalent saved question. Nothing when saved answers disagree."""
+    question = core(question)
     found = [(old, answer.strip()) for old, answer in saved.items() if answer.strip() and same_question(question, old, answer)]
-    agree = all(answer.casefold() == found[0][1].casefold() or fit(answer, [found[0][1]]) or fit(found[0][1], [answer]) for _, answer in found)
+    agree = all(same_answer(topic(question), answer, found[0][1]) for _, answer in found)
     return found[0] if found and agree else None
+
+
+_OTHER_COMPANY = re.compile(r"\b(?:(?:contractor|contingent|vendor|client|customer|subsidiar|affiliat|relative|famil|spouse|friend|refer|competitor|clearance)\w*)\b")
+
+
+def plain_fact(question, saved, company="", resume_text="", source=""):
+    """A new question whose answer follows from facts already on file. Empty when it does not follow for certain."""
+    text = _text(question)
+    if topic(question) == "hispanic":
+        groups = {bool(re.search(r"\bnot hispanic|\bnon-?hispanic", str(value).lower())) for key, value in saved.items()
+                  if re.search(r"hispanic|latin[ox]", str(value).lower())}
+        return "No" if groups == {True} else ""
+    if re.fullmatch(r"(?:current |home )?location,? \(?city(?:,? (?:and |& )?state)?\)?", text):
+        parts = [str(saved.get(key) or "").strip() for key in ("city", "state", "country")]
+        return ", ".join(parts) if all(parts) else ""
+    if (re.search(r"\b(?:country|countries)\b.*\b(?:citizen|citizenship|nationality)\b|^(?:your )?(?:citizenship|nationality)$|\b(?:citizenship|nationality)\b.*\bcountry\b", text)
+            and not re.search(r"\bother than|any other|additional|dual|second|\bvalid passport|authori[sz]ed|\byes\b", text)):
+        return str(saved.get("country of citizenship") or "")
+    if source and re.search(r"\b(?:how|where) (?:did you (?:first )?(?:hear|learn|find out)|you (?:first )?(?:heard|learned|found out)) (?:about|of)\b", text):
+        return source
+    city, state, country = (str(saved.get(key) or "").strip() for key in ("city", "state", "country"))
+    if city and state and country and re.match(r"(?:where (?:are you|do you) (?:currently |presently |physically )*(?:located|live|living|reside|residing|based)"
+                                               r"|(?:your )?(?:current|present|physical) location)\b(?:\?|\W*$|\W*\(?\W*city\b)", text):
+        return f"{city}, {state}, {country}"
+    listed = re.match(r"(?:do|are) you (?:currently |presently |permanently )*(?:reside|live|living|located|residing|based) in (?:one|any) of (?:the following|these) states\b[^:]*:(.+)$", text)
+    if listed and state and not re.search(r"\bexcept|other than|\bnot\b|\bwilling|\bable", listed[1]):
+        from .prefill import _STATES
+
+        code = lambda name: _STATES.get(name, name)
+        names = {code(name) for part in re.split(r"[,;/]", listed[1]) if (name := re.sub(r"^(?:or|and) ", "", part.strip(" ?."))) }
+        if names <= set(_STATES.values()) and code(state.lower()) in _STATES.values():
+            return "Yes" if code(state.lower()) in names else "No"
+    if resume_text and re.fullmatch(r"(?:your |name of )?(?:current|present) (?:company|employer)(?: name)?\??", text):
+        from .employment import jobs_from_resume
+
+        now = [job for job in jobs_from_resume(resume_text) if not job.end]
+        return now[0].company if len(now) == 1 else ""
+    place = re.fullmatch(r"are you (?:currently |presently )?(?:located|based|living|residing) in (?:the )?(?:greater )?([a-z .,/-]+?)(?: (?:metro )?area)?\??", text)
+    home = [str(saved.get(key) or "").strip().lower() for key in ("city", "state", "country")]
+    if place and all(home) and not any(part in place[1] for part in home) and not re.search(
+            r"\b(?:or|and|us|u\.s\.?|usa|america|country|region|zone|time|[a-z]st|[a-z]t|coast|west|southwest|az)\b", place[1]):
+        return "No"
+    name = (re.findall(r"[a-z0-9]{3,}", str(company).lower()) or [""])[0]
+    if (name and resume_text and re.search(rf"\b{re.escape(name)}", text) and not re.search(rf"\b{re.escape(name)}", resume_text.lower())
+            and not _OTHER_COMPANY.search(text) and re.match(r"(?:are|have|were|do) you\b", text)
+            and re.search(r"\b(?:current|former|previous|existing)(?:ly)? (?:\w+ ){0,2}(?:employee|employed|team member)|\bcurrently (?:work|employed)|\bever (?:been )?(?:worked|employed)|\bpreviously (?:been )?(?:worked|employed)", text)):
+        return "No"
+    return ""
+
+
+def _amount_range(answer, options):
+    """“160000” belongs in “150,000 to 170,000”. A number on the edge of two ranges is left to the user."""
+    amount = re.fullmatch(r"\$?\s*([\d,]{5,})(?:\.0+)?(?:\s*(?:usd|dollars))?", str(answer).strip().lower())
+    if not amount:
+        return ""
+    value, picks = int(amount[1].replace(",", "")), []
+    for option in options:
+        ends = [int(n.replace(",", "")) * (1000 if k else 1) for n, k in re.findall(r"(\d[\d,]*)\s*(k\b)?", option, re.I)]
+        ends = [n for n in ends if n >= 1000]  # “8 - $200,000+” starts with the number of the choice.
+        if len(ends) == 2 and re.search(r"\dk?\s*(?:to|-|–|—)\s*\$?\d", option, re.I) and ends[0] <= value <= ends[1]:
+            picks.append(option)
+        elif len(ends) == 1 and re.search(r"\band up\b|\+|or more|and above", option.lower()) and value >= ends[0]:
+            picks.append(option)
+    return picks[0] if len(picks) == 1 else ""
 
 
 def fit(answer, options):
     """The listed option meaning the same as a saved answer, or ''."""
     options = [str(option).strip() for option in options if str(option).strip()]
+    if options and (ranged := _amount_range(answer, options)):
+        return ranged
+    if options and re.fullmatch(r"\$?\s*\d[\d,]{4,}(?:\.\d+)?", str(answer).strip()) and str(answer).strip() not in options:
+        return ""  # An amount that fits no single range is for the user, never for a near match.
     if not options or (chosen := choose_option(answer, options)):
         return chosen if options else answer
+    if named_by_options(options) == "Race/Ethnicity":
+        # “Asian (Not Hispanic or Latino)” and “Asian (United States of America)” are the same group.
+        bare = lambda text: re.sub(r"\s*\([^)]*\)\s*$", "", str(text)).strip().lower()
+        same = [option for option in options if bare(option) == bare(answer)]
+        if len(same) == 1:
+            return same[0]
     text = str(answer).strip().lower().replace("’", "'")
     if _DECLINE.search(text):
         picks = [option for option in options if _DECLINE.search(option.lower().replace("’", "'"))]
+    elif named_by_options(options) in {"Veteran status", "Disability status"} and stance(text):
+        picks = [option for option in options if stance(option) == stance(text)]
     elif lead := re.match(r"(yes|no)\b", text):
         picks = [option for option in options if re.match(lead[1] + r"\b", option.lower())]
     elif text in _SAME:

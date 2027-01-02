@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from ..ats_gaps import analyze_ats_gaps, slots_text
+from .playbook import ANSWER, FORM, MATCH, OPEN, STUCK, taught
 
 FORBIDDEN_MARKERS = (
     "<html",
@@ -42,6 +43,7 @@ Rules:
 - First name and last name are different fields. Do not put the full name into both.
 - Do not treat willing_to_relocate as an answer to a hybrid, in-office, or onsite question.
 - If the materials do not support an answer, set unknown to true and leave answer empty.
+""" + taught(ANSWER) + """
 JSON shape:
 {"answers":[{"question":"...","answer":"...","unknown":false}]}
 """
@@ -55,6 +57,7 @@ Rules:
 - Work authorization, sponsorship and citizenship are three different facts.
 - If the same answer would mean the opposite, it is not a match. When unsure, leave it out.
 - Never write an answer.
+""" + taught(MATCH) + """
 JSON shape:
 {"matches":[{"question":"...","saved_question":"..."}]}
 """
@@ -62,13 +65,14 @@ JSON shape:
 APPLY_ERROR_PROMPT = """You decide the next Apply step after a job application page failed or returned an error.
 Rules:
 - Return JSON only, no markdown.
-- Use only the page text.
+- Use only page_map, page_state, and the listed fields and controls. page_map lists what is on the page in order. Lines starting with Error say what went wrong.
 - Do not invent a city, work authorization, sponsorship, or any other fact.
 - Do not choose submit. A failed submit must go back to review.
 - If a required field is missing and app_has_answer is true for it, use fix_field and leave value empty.
 - If the page asks whether the application was finished and the form still shows an error, click No.
 - If the form is not open and the page shows Application or Apply for this Job, click that control.
 - Otherwise use ask_user or stop.
+""" + taught(STUCK) + """
 JSON shape:
 {"decision":"fix_field","field":"Location","value":"","click":"","reason":""}
 """
@@ -76,7 +80,7 @@ JSON shape:
 APPLY_ACTION_PROMPT = """You decide the next Apply action from the current job page.
 Rules:
 - Return JSON only, no markdown.
-- Read the goal, page text, and visible controls.
+- Read the goal, page_map, page_state, and visible controls.
 - Choose one action: click, fill, upload, ask_user, wait, or stop.
 - Click only a control that is listed on the page.
 - To open an application, click Apply, Apply Now, Apply for this Job, or Application.
@@ -84,6 +88,7 @@ Rules:
 - Do not submit the application. Filling and review happen before any submit.
 - Never write a field value.
 - If the application form is already visible, use wait.
+""" + taught(OPEN) + """
 JSON shape:
 {"action":"click","target":"Apply Now","value":"","reason":""}
 """
@@ -91,7 +96,7 @@ JSON shape:
 APPLY_PAGE_PROMPT = """You decide the next Apply step from the current application page.
 Rules:
 - Return JSON only, no markdown.
-- Read the goal, page text, visible controls, and each field's label, kind, format, value, and options.
+- Read the goal, page_map, page_state, visible controls, and each field's label, kind, format, value, and options.
 - Choose one action: click, fill, upload, ask_user, verify, wait, review, or stop.
 - Click only a control that is listed on the page.
 - To open an application, click Apply, Apply Now, Apply for this Job, Application, Next, Continue, or Review.
@@ -104,6 +109,7 @@ Rules:
 - If the current step is complete and Next is listed, return click with target Next. If the button has another caption, such as Save & Go to Next Section, return that exact caption. A future Review label in a progress indicator is not the current page. Only use review when the final submission control is visible.
 - Sign-in, 2FA, and CAPTCHA are not yours to complete. Use wait.
 - A date field must keep that control's format.
+""" + taught(FORM) + """
 JSON shape:
 {"action":"fill","target":"","value":"","fields":[{"label":"First name","value":""}],"reason":""}
 """

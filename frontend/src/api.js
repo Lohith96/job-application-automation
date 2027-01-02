@@ -49,6 +49,15 @@ export const api = {
   linkedinStatus: () => request("/api/linkedin/status"),
   linkedinLogin: () => request("/api/linkedin/login", { method: "POST" }),
   linkedinResume: () => request("/api/linkedin/resume", { method: "POST" }),
+  saveComments: (id, comments) => request(`/api/jobs/${encodeURIComponent(id)}/comments`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ comments }),
+  }),
+  trackJob: (data) => request("/api/jobs/track", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  }),
+  lessons: () => request("/api/apply/lessons"),
+  forgetLesson: (id) => request(id ? `/api/apply/lessons/${id}` : "/api/apply/lessons", { method: "DELETE" }),
+  botHealth: () => request("/api/apply/health"),
   jobs: (includeFiltered = true) =>
     request(`/api/jobs?include_filtered=${includeFiltered ? "true" : "false"}`),
   job: (id) => request(`/api/jobs/${id}`),

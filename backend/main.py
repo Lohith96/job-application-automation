@@ -26,12 +26,17 @@ from .ai.payload import (
     validate_tailor_json,
 )
 from .apply.engine import ENGINE
+from . import track
+from .ai import playbook
+from .apply.lessons import Lessons
 from .db import (
+    bot_health,
     export_rows,
     get_job,
     init_db,
     list_jobs,
     remember_search_order,
+    save_comments,
     seen_job_ids,
     update_job,
     upsert_job,
@@ -392,15 +397,15 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
             current = get_job(card.job_id)
             role = (current or {}).get("role") or card.role
             company = (current or {}).get("company") or card.company
-            location = (current or {}).get("location") or card.location
+            place = (current or {}).get("location") or card.location
             jd = (current or {}).get("jd_snapshot") or card.jd_snapshot or ""
-            if current is None or not jd_is_complete(jd, role, company, location):
+            if current is None or not jd_is_complete(jd, role, company, place):
                 pending.append(
                     {
                         "job_id": card.job_id,
                         "role": role,
                         "company": company,
-                        "location": location,
+                        "location": place,
                         "url": card.url,
                     }
                 )
@@ -544,6 +549,19 @@ def _enrich_job_details(cards: list[dict[str, str]], time_filter: str) -> None:
     SESSION._set(message="Job descriptions are up to date.")
 
 
+class TrackRequest(BaseModel):
+    link: str = Field(min_length=8, max_length=2000)
+    applied: bool = True
+    note: str = Field(default="", max_length=300)
+
+
+@app.post("/api/jobs/track")
+def track_job(body: TrackRequest) -> dict[str, Any]:
+    if not track.LINK.fullmatch(body.link.strip()):
+        raise HTTPException(422, "Paste the full link to the job, starting with https://")
+    return {"reply": track.track(f"{body.link.strip()} {body.note}", "applied" if body.applied else "new"), "jobs": list_jobs()}
+
+
 @app.get("/api/jobs")
 def jobs(include_filtered: bool = True, status: str | None = None) -> dict[str, Any]:
     return {"jobs": list_jobs(status=status, include_filtered=include_filtered)}
@@ -576,6 +594,17 @@ def job_detail(job_id: str) -> dict[str, Any]:
         "pages": pages,
         "over_page": bool(pages and pages > 1),
     }
+
+
+class CommentsRequest(BaseModel):
+    comments: str = Field(max_length=5000)
+
+
+@app.put("/api/jobs/{job_id}/comments")
+def job_comments(job_id: str, body: CommentsRequest) -> dict[str, Any]:
+    if not save_comments(job_id, body.comments.strip()):
+        raise HTTPException(404, "That job is no longer on your list.")
+    return {"comments": body.comments.strip()}
 
 
 @app.post("/api/jobs/{job_id}/skip")
@@ -1016,6 +1045,29 @@ def apply_stop() -> dict[str, Any]:
     return ENGINE.stop()
 
 
+@app.get("/api/apply/lessons")
+def apply_lessons() -> dict[str, Any]:
+    return {"lessons": Lessons().shown(), "taught": playbook.shown()}
+
+
+@app.delete("/api/apply/lessons/{lesson_id}")
+def forget_lesson(lesson_id: str) -> dict[str, Any]:
+    if not Lessons().forget(lesson_id):
+        raise HTTPException(404, "That lesson is already gone.")
+    return {"lessons": Lessons().shown(), "taught": playbook.shown()}
+
+
+@app.delete("/api/apply/lessons")
+def forget_lessons() -> dict[str, Any]:
+    Lessons().forget_all()
+    return {"lessons": [], "taught": playbook.shown()}
+
+
+@app.get("/api/apply/health")
+def apply_health() -> dict[str, Any]:
+    return bot_health()
+
+
 @app.get("/api/tracker")
 def tracker() -> dict[str, Any]:
     jobs = list_jobs(include_filtered=True)
@@ -1043,6 +1095,7 @@ def tracker_csv():
         "saved_resume_path",
         "saved_pdf_path",
         "confirmation_notes",
+        "comments",
         "created_at",
         "updated_at",
         "reviewed_at",

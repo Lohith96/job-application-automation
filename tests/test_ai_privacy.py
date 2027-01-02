@@ -56,7 +56,10 @@ PRIVATE = {"profile": PROFILE, "saved_answers": {"race": "Two or More Races", "s
            privacy.CURRENT: {"visa": "H1B holder"}}
 PAGE = {
     "goal": "Fill the form", "url": "https://jobs.test/apply/123456789?email=jq.private@mail.test",
-    "page": LEAKY + "\nRace\nTwo or More Races\nWhite\nVisa: H1B holder\nPay 187500\nSponsorship? Yes\nWork Details",
+    "page": LEAKY, "page_state": ["wants_resume", LEAKY],
+    "page_map": [{"kind": "heading", "text": "Work Details"}, {"kind": "heading", "text": LEAKY}, {"kind": "error", "text": "Visa: H1B holder is wrong"},
+                 {"kind": "button", "id": "b0", "text": "Two or More Races"}, {"kind": "text", "text": "Northfield"}, {"kind": "progress", "text": "187500 of 2"},
+                 {"kind": "question", "id": "f0", "text": "Race", "control": "Two or More Races", "filled": "187500", "place": "Tucson", "value": "187500"}, "Tucson"],
     "controls": ["Next", "Two or More Races", "Signed in as Jordan"], "fields": ["Race"], "jd": "Cloud role",
     "field_details": [{"label": "Race", "kind": "select", "value": "Two or More Races", "options": ["White", "Asian"], "required": True,
                        "app_has_answer": True, "surprise": "187500"}], **PRIVATE,
@@ -93,10 +96,12 @@ def test_no_personal_data_reaches_a_provider(sent, provider, data):
 
 
 def test_short_and_saved_address_answers_are_removed(sent):
-    data = {"task": "decide_apply_page", "page": "Review\nState: AZ\nYears 12\nMiddle name Lee\nSuffix: iv\nLives in Marana 85799\nWork in teams",
+    data = {"task": "decide_apply_page", "page_map": [{"kind": "heading", "text": t} for t in
+            ("Review", "State: AZ", "Years 12", "Middle name Lee", "Suffix: iv", "Lives in Marana 85799", "Work in teams")],
             "saved_answers": {"state": "AZ", "years": "12", "x": "Lee", "suffix": "iv"}}
     ask("openai_api", "Rules.", data)
-    page = json.loads(json.loads(sent["bodies"][0])["messages"][1]["content"].split("\nINPUT:\n")[1])["page"]
+    page = json.loads(json.loads(sent["bodies"][0])["messages"][1]["content"].split("\nINPUT:\n")[1])["page_map"]
+    page = "\n".join(page)
     assert not re.search(r"AZ|12|Marana|85799|Lee|iv\b", page) and "Work in teams" in page
 
 
@@ -147,10 +152,11 @@ def test_page_keeps_what_the_ai_needs(sent):
     ask("openai_api", "Rules.", REQUESTS[0])
     text = json.loads(sent["bodies"][0])["messages"][1]["content"]
     data = json.loads(text.split("\nINPUT:\n")[1])
-    assert "Work Details" in data["page"] and data["controls"][0] == "Next"
+    assert "page" not in data and data["page_state"] == ["wants_resume"]
+    assert "Heading: Work Details" in data["page_map"] and "[f0] Question: Race · choice · filled" in data["page_map"] and data["controls"][0] == "Next"
     assert data["field_details"][0]["value"] == "(filled)" and data["field_details"][0]["app_has_answer"] is True
     assert "surprise" not in data["field_details"][0]
-    assert "White" not in data["page"], "a missing choice would reveal the answer"
+    assert "White" not in " ".join(data["page_map"]), "a missing choice would reveal the answer"
 
 
 def test_cli_agent_runs_in_an_empty_folder(sent, monkeypatch):
@@ -172,3 +178,39 @@ def test_cli_agent_runs_in_an_empty_folder(sent, monkeypatch):
 ])
 def test_formats_are_applied_on_this_computer(value, fmt, expected):
     assert apply_field_format(value, fmt) == expected
+
+
+def chat_words(text, **extra):
+    prompt, vault = privacy.guard("Rules\nINPUT:\n" + json.dumps({"task": "application_chat", "request": text, "status": "questions", **extra}))
+    return json.loads(prompt.split("\nINPUT:\n")[1]), vault
+
+
+@pytest.mark.parametrize("text", ["you answered this question correct, proceed further", "this one is fine already, lets move to the following one",
+                                  "thats selected already, carry on please", "why are you repeatedly asking the same thing"])
+def test_everyday_wording_reaches_the_ai(sent, text):
+    assert chat_words(text)[0]["request"] == text
+
+
+def test_a_typo_is_sent_as_the_everyday_word_only(sent):
+    assert chat_words("you anwsered it, procced furthur")[0]["request"] == "you answered it, proceed further".replace("it,", "it,")
+    request, vault = chat_words("my manager is Furthur")
+    assert "urth" not in request["request"] and "Furthur" in vault.values.values()
+
+
+@pytest.mark.parametrize("text,secret", [("I am married and hispanic", "married hispanic"), ("i am disabled", "disabled"), ("no I was fired", "fired"), ("my notice is fourteen days", "fourteen"),
+                                         ("yes i need sponsorship", "sponsorship"), ("put kestrel there", "kestrel"), ("i can start immediately", "immediately"), ("i live in marana", "marana"),
+                                         ("my pay was 187500", "187500"), ("i am pregnant", "pregnant"), ("i moved from peru", "peru"), ("they call me zelda", "zelda")])
+def test_answers_in_a_message_stay_hidden(sent, text, secret):
+    request = chat_words(text)[0]["request"].split()
+    assert not set(secret.split()) & set(request)
+
+
+def test_an_everyday_word_that_is_the_users_own_stays_hidden(sent, monkeypatch):
+    monkeypatch.setattr(privacy, "load_answers", lambda: {"Preferred name": "Skipper", "How are you?": "Great", "Manager name": "Further", "Gender": "Other"})
+    request = chat_words("great, further skipper other")[0]["request"]
+    assert not {"great", "further", "skipper", "other"} & set(request.replace(",", "").split())
+
+
+def test_the_chat_sends_filled_as_a_plain_yes_or_no(sent):
+    data = chat_words("go on", waiting_for=["Race"], fields=[{"index": 0, "label": "Race", "filled": "Two or More Races", "value": "Two or More Races"}, {"index": 1, "label": "Team", "filled": True}])[0]
+    assert [f["filled"] for f in data["fields"]] == [False, True] and "More" not in json.dumps(data) and data["waiting_for"] == ["Race"]

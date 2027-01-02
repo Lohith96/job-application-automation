@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .ai.adapter import AIAdapter, PasteRequired, prompt_for_payload
+from .ats_gaps import claims_unevidenced_text
 from .ai.payload import build_tailor_payload, validate_tailor_json
 from .paths import DATA_DIR
 from .pdf_pages import render_and_count
@@ -142,6 +143,12 @@ def tailor_resume(
             raise
         model_json = validate_tailor_json(raw, allowed)
     replacements = replacements_from_model(parsed, model_json)
+    if instruction is None:
+        # The AI may only reword. A line naming a skill from the job that the resume never mentions goes back to the original.
+        originals = current_replacements(parsed)
+        for slot_id, text in list(replacements.items()):
+            if text != originals.get(slot_id) and claims_unevidenced_text(text, jd_text, parsed.full_text):
+                replacements[slot_id] = originals[slot_id]
     if not replacements:
         replacements = current_replacements(parsed)
     dest = _working_docx(job_id)

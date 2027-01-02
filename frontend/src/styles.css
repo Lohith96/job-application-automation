@@ -582,3 +582,14 @@ th {
   .mobile-jobs { display: block; width: 100%; min-width: 0; position: sticky; top: 4px; z-index: 3; }
   .job { grid-template-columns: minmax(0,1fr) auto; overflow-wrap: anywhere; }
 }
+
+.bot-health { display: flex; flex-wrap: wrap; gap: 16px 40px; }
+.bot-health > div { display: grid; }
+.bot-health strong { font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+
+.lessons { list-style: none; margin: 0; padding: 0; max-height: 360px; overflow: auto; }
+.lessons li { display: flex; gap: 16px; align-items: center; justify-content: space-between; padding: 8px 0; border-top: 1px solid #e6dfd0; }
+.lessons li > div { display: grid; overflow-wrap: anywhere; min-width: 0; }
+
+.job-comments { display: grid; min-width: 220px; }
+.job-comments textarea { resize: vertical; font: inherit; }

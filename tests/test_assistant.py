@@ -32,7 +32,7 @@ def bot(monkeypatch, tmp_path):
             data = json.loads(prompt.split("\nINPUT:\n")[1])
             seen.append(data)
             move = dict(queue.pop(0) if queue else {"action": "ask_user", "reason": "What next?"})
-            for item in data["buttons"] + [{"id": f["id"], "text": f["label"]} for f in data["fields"]]:
+            for item in data.get("buttons", []) + [{"id": f.get("id"), "text": f["label"]} for f in data["fields"]]:
                 if item["text"].strip(" *") == move.get("id"):
                     move["id"] = item["id"]
                     break
@@ -151,3 +151,12 @@ def test_the_reply_reports_only_what_happened():
     nothing = {"did": [], "ask": "", "done": False}
     assert "nothing changed" in report(nothing)
     assert report({**nothing, "did": ["Clicked “A”"], "ask": "Which visa?"}) == "Clicked “A”. Which visa?"
+
+
+@pytest.mark.parametrize("request_text,count", [("I need one more job entry here", 1), ("add two more jobs", 2)])
+def test_add_is_pressed_only_as_often_as_asked(bot, request_text, count):
+    engine, page, play, _ = bot
+    page.set_content("""<h2>Work history</h2><button onclick="this.after('Job added');window.n=(window.n||0)+1">+ Add position</button><label>City <input></label>""")
+    play(*[click("+ Add position")] * 6)
+    engine.chat.assist(engine.state, request_text)
+    assert page.evaluate("window.n") == count

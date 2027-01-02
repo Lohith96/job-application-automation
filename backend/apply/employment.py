@@ -186,7 +186,7 @@ def reconcile(page, jobs: list[Job]) -> str:
             if add.count() != 1:
                 return "Check Work Experience. Workday has fewer rows than résumé employers."
             add.click(timeout=2000)
-            for _ in range(30):
+            for _ in range(80):
                 page.wait_for_timeout(100)
                 rows = _rows(page)
                 if rows.count() != count:
@@ -216,3 +216,79 @@ def reconcile(page, jobs: list[Job]) -> str:
         return ""
     except (BrowserError, ValueError):
         return "Check Work Experience. Workday didn't retain the résumé employer, title, description or dates."
+
+
+@dataclass
+class School:
+    name: str
+    start: str
+    end: str
+    gpa: str = ""
+    degree: str = ""
+    field: str = ""
+    start_month: str = ""
+    end_month: str = ""
+
+
+_MONTHS = {name[:3]: name for name in ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")}
+
+
+def school_answers(labels, schools: list[School]) -> dict[str, str]:
+    """Answers for one plain School / Degree / Discipline block, from the newest school on the resume."""
+    wanted = {"School", "Degree", "Discipline", "Start date month", "Start date year", "End date month", "End date year"}
+    present = [label for label in labels if label in wanted]
+    if not schools or not {"School", "Degree"} <= set(present) or len(present) != len(set(present)):
+        return {}
+    newest = max(schools, key=lambda school: school.end)
+    values = {"School": newest.name, "Degree": newest.degree, "Discipline": newest.field, "Start date month": newest.start_month,
+              "Start date year": newest.start, "End date month": newest.end_month, "End date year": newest.end}
+    return {label: values[label] for label in present if values[label]}
+
+
+def schools_from_resume(text: str) -> list[School]:
+    """“Master’s in X, Some University, Tempe (GPA 4.0/4) Aug 2021 – May 2023” → school, years and grade."""
+    found, active = [], False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if re.fullmatch(r"education(?: .*)?:?", line, re.I):
+            active = True
+            continue
+        if active and re.fullmatch(r"(?:(?:technical )?skills|certifications.*|projects|references|(?:work |professional )?experience):?", line, re.I):
+            break
+        years = re.findall(r"\b(?:19|20)\d\d\b", line)
+        if not active or not years:
+            continue
+        name = next((part.strip() for part in re.split(r"[,|]|\(", line) if re.search(r"universi|college|institut|school|academy", part, re.I)), "")
+        name = re.split(rf"\s*{_MONTH}", name, flags=re.I)[0].strip()
+        gpa = re.search(r"GPA:?\s*(\d(?:\.\d+)?)", line, re.I)
+        if name:
+            studied = re.match(r"\s*([^,|]+?)\s+in\s+([^,|(]+)", line)
+            months = [_MONTHS[part[:3].title()] for part in re.findall(_MONTH, line, re.I)]
+            found.append(School(name, years[0] if len(years) > 1 else "", years[-1], gpa[1] if gpa else "",
+                                studied[1] if studied else "", studied[2].strip() if studied else "",
+                                months[0] if len(months) > 1 else "", months[-1] if months else ""))
+    return found
+
+
+def fill_school(page, schools: list[School]) -> None:
+    """Complete the first education row with the newest school. What is already there stays."""
+    section = page.locator('[role=group][aria-labelledby="Education-section"]:visible')
+    if section.count() != 1 or not schools:
+        return
+    newest = max(schools, key=lambda school: school.end)
+    def put(box, value):
+        if value and box.count() == 1 and not box.input_value(timeout=1500).strip():
+            box.fill(value, timeout=2000)
+            box.blur(timeout=2000)
+    try:
+        names = section.locator('[data-automation-id="formField-schoolName"] input[type=text], input[name=schoolName]')
+        if names.count() != 1 or names.input_value(timeout=1500).strip():
+            return  # Several schools, a school list, or already answered.
+        put(names, newest.name)
+        put(section.locator('[data-automation-id="formField-gradeAverage"] input, input[name=gradeAverage]').first, newest.gpa)
+        years = section.locator('[data-automation-id="dateSectionYear-input"]')
+        if years.count() == 2:
+            put(years.nth(0), newest.start)
+            put(years.nth(1), newest.end)
+    except BrowserError:
+        return

@@ -64,8 +64,18 @@ def _country_only_location(location: str) -> bool:
     }
 
 
+# These name a country or place, but never ask where the applicant lives.
+NOT_AN_ADDRESS = re.compile(r"citizen|national(?:ity|ities)\b|passport|\bvisa\b|\bborn\b|birth|\bemployer|\bschool|universit|clearance", re.I)
+# Typing a name here signs the statement above it. Only the user may do that.
+SIGNATURE = re.compile(r"\b(?:type|enter|print|write) (?:in )?your (?:full |legal |first and last |full legal )*name\b|\b(?:e-?|electronic |digital |applicant(?:'s)? )signature\b|\bsign (?:here|below)\b|\bsignature\b", re.I)
+# Money that is not the salary the applicant asks for.
+NOT_BASE_PAY = re.compile(r"equity|\bstock|\brsus?\b|\bshares\b|\bbonus|commission|variable|current (?:base |annual )?(?:salary|compensation|pay)|previous|history", re.I)
+
+
 def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
     hay = (label or "").lower()
+    if NOT_AN_ADDRESS.search(hay) or SIGNATURE.search(hay) or re.search(r"\bext(?:ension|n)?\b|phone[ _-]?ext", hay):
+        return ""
     profile = usable_apply_profile(profile)
     if "country" in hay and "code" in hay:
         return country_code_label(str(profile.get("phone") or ""), str(profile.get("location") or ""))
@@ -136,6 +146,19 @@ def option_matches(label: str, option: str) -> bool:
     return bool(re.search(rf"\b{re.escape(wanted)}\b", hay))
 
 
+_DEGREES = {"master": r"master|m\.?s\.?c?\b|m\.?tech\b", "bachelor": r"bachelor|b\.?s\.?c?\b|b\.?tech\b|b\.?e\.?\b", "associate": r"associate", "doctor": r"doctorate|ph\.? ?d"}
+
+
+def _degree_option(wanted: str, options: list[str]) -> str | None:
+    """A plain degree level picks the plain option for that level, never a named degree such as an MBA. None when this is not about degrees."""
+    wanted = wanted.replace("’", "'")
+    level = next((name for name, pattern in _DEGREES.items() if re.match(pattern, wanted)), "")
+    if not level or "business" in wanted or sum(bool(re.search(r"degree|bachelor|master|doctor|diploma", o, re.I)) for o in options) < 2:
+        return None
+    plain = [o for o in options if re.fullmatch(rf"{level}(?:'?s)?(?:'s)?(?: degree)?(?: or equivalent)?|{_DEGREES[level]}", o.lower().replace("’", "'"))]
+    return plain[0] if len(plain) == 1 else ""
+
+
 def choose_option(answer: str, options: list[str]) -> str:
     wanted = _norm_choice(answer)
     if not wanted:
@@ -146,6 +169,10 @@ def choose_option(answer: str, options: list[str]) -> str:
         return exact[0]
     if len(exact) > 1:
         return ""
+    if re.match(r"master|m\.|ms\b|bachelor|b\.|bs\b|associate|ph\.? ?d|doctorate", wanted):
+        degree = _degree_option(wanted, cleaned)
+        if degree or (degree == "" and re.fullmatch(r"(?:master|bachelor|associate)(?:['’]?s)?(?: degree)?", wanted)):
+            return degree
     usable = [
         option
         for option in cleaned
@@ -256,6 +283,10 @@ def parse_date_value(value: str) -> datetime | None:
     text = re.sub(r"\s+", " ", (value or "").strip())
     if not text:
         return None
+    # “5th of March 2027”, “March 5 2027” and “Mar. 5, 2027” are the same day.
+    text = re.sub(r"(\d)(?:st|nd|rd|th)\b(?: of\b)?", r"\1", text, flags=re.I)
+    text = re.sub(r"\b([A-Za-z]{3})(?:t)?\.(?= )", r"\1", text)
+    text = re.sub(r"^([A-Za-z]+ \d{1,2}) (\d{4})$", r"\1, \2", text)
     candidates = (
         "%Y-%m-%d",
         "%Y-%m-%dT%H:%M",
