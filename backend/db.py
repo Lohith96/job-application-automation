@@ -318,11 +318,11 @@ def list_jobs(
     return [_row_to_job(r) for r in rows if r is not None]  # type: ignore[misc]
 
 
-def remember_search_order(job_ids: list[str], path: Path | None = None) -> None:
-    """Keep the latest LinkedIn page in the order the signed-in search returned it."""
+def remember_search_order(job_ids: list[str], path: Path | None = None, first: int = 1) -> None:
+    """Keep LinkedIn's order. A later page goes below the earlier ones, so their places stay."""
     with connect(path) as conn:
-        conn.execute("UPDATE jobs SET search_rank = 0")
-        for rank, job_id in enumerate(job_ids, start=1):
+        conn.execute("UPDATE jobs SET search_rank = 0 WHERE search_rank >= ?", (first if first > 1 else 0,))
+        for rank, job_id in enumerate(job_ids, start=first):
             conn.execute(
                 "UPDATE jobs SET search_rank = ? WHERE job_id = ?",
                 (rank, str(job_id)),

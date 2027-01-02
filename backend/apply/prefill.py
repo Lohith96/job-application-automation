@@ -124,3 +124,14 @@ def same_value(key, current, wanted):
             return shorter[0] == longer[0] and set(shorter) <= set(longer)
         return have[0] == want[0]
     return _plain(current) == _plain(wanted)
+
+
+def same_place(one, other):
+    """“Reno, NV, USA” is “Reno, Nevada, United States”. City and state must both be there."""
+    def parts(text):
+        words = [part.strip().casefold().replace(".", "") for part in str(text or "").split(",") if part.strip()]
+        if len(words) == 3 and words[2] in {"us", "usa", "united states", "united states of america"}:
+            words.pop()
+        return [words[0], _STATES.get(words[1], words[1])] if len(words) == 2 else None
+    first = parts(one)
+    return first is not None and first == parts(other)

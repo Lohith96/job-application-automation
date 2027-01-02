@@ -26,7 +26,7 @@ def _reuse():
 
 _BARE_DATE = re.compile(r"(?:from|to|start|end|start date|end date|from date|to date)(?: \(.*\))?[ *:]*", re.I)
 # The day a form is signed is always today, never the day an earlier one was signed.
-SIGNED_DATE = re.compile(r"(?:disability date|date signed|signature date|signed on|today'?s date)[ *:?]*", re.I)
+SIGNED_DATE = re.compile(r"(?:disability (?:status )?(?:last )?(?:updated? )?date|date signed|signature date|signed on|today'?s date)[ *:?]*", re.I)
 
 
 _PRIVATE_NUMBER = re.compile(

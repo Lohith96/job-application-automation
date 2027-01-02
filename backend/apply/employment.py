@@ -245,6 +245,24 @@ def school_answers(labels, schools: list[School]) -> dict[str, str]:
     return {label: values[label] for label in present if values[label]}
 
 
+def degree_option(degree: str, options) -> str:
+    """The listed level a degree belongs to: “B.Tech” is “Bachelors”, never “Executive Masters”."""
+    text = str(degree or "").strip().lower()
+    for level, pattern in (("doctor|ph\\.?d", r"ph\.?\s?d|doctor"), ("master", r"master|m\.?\s?(?:s|sc|tech|eng|e|a)\b"),
+                           ("bachelor", r"bachelor|b\.?\s?(?:s|sc|tech|eng|e|a)\b"), ("associate", r"associate")):
+        if re.match(pattern, text):
+            hits = [o for o in options if re.match(rf"(?:{level})", str(o).strip().lower())]
+            return hits[0] if len(hits) == 1 else ""
+    return ""
+
+
+def shown_school(name: str, schools: list[School]) -> School | None:
+    """The school on the resume that a page already names."""
+    words = lambda text: set(re.findall(r"[a-z]{3,}", str(text).lower())) - {"the", "and", "university", "college", "institute", "school", "engineering", "state", "technology"}
+    hits = [school for school in schools if words(name) and words(name) & words(school.name)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def schools_from_resume(text: str) -> list[School]:
     """“Master’s in X, Some University, Tempe (GPA 4.0/4) Aug 2021 – May 2023” → school, years and grade."""
     found, active = [], False

@@ -72,6 +72,9 @@ SIGNATURE = re.compile(r"\b(?:type|enter|print|write) (?:in )?your (?:full |lega
 NOT_BASE_PAY = re.compile(r"equity|\bstock|\brsus?\b|\bshares\b|\bbonus|commission|variable|current (?:base |annual )?(?:salary|compensation|pay)|previous|history", re.I)
 
 
+OPEN_QUESTION = re.compile(r"\b(?:tell (?:us|me)|describe|explain|why|favou?rite|your experience|experience (?:with|in)|anything else)\b", re.I)
+
+
 def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
     hay = (label or "").lower()
     if NOT_AN_ADDRESS.search(hay) or SIGNATURE.search(hay) or re.search(r"\bext(?:ension|n)?\b|phone[ _-]?ext", hay):
@@ -79,7 +82,10 @@ def profile_value_for_field(label: str, profile: dict[str, Any]) -> str:
     profile = usable_apply_profile(profile)
     if "country" in hay and "code" in hay:
         return country_code_label(str(profile.get("phone") or ""), str(profile.get("location") or ""))
-    if any(token in hay for token in ("mobile", "phone number", "phone", "tel")):
+    # “Tell us more” once received the phone number, because it starts with “tel”. An open question never asks for contact details.
+    if OPEN_QUESTION.search(hay):
+        return ""
+    if re.search(r"(?<![a-z])(?:mobile|cell ?phone|telephone|tel)(?![a-z])|phone", hay) and not re.search(r"\bmobile (?:app|dev|device|engineer|platform|test)", hay):
         phone = str(profile.get("phone") or "")
         national = national_phone(phone)
         return national or phone

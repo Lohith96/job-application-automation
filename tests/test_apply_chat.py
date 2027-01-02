@@ -13,7 +13,7 @@ def test_chat_preview_and_browser_edit(monkeypatch):
     engine.state.job_id = "chat-test"
     session = engine.state.session_id
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page()
@@ -89,7 +89,7 @@ def test_signin_chat_rechecks_visible_prompt_and_uploads(fixture_resume, monkeyp
     engine._resume_path = str(fixture_resume)
     engine.state.job_id = "signin-chat"
     engine.state.status = "opening"
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page()
@@ -156,7 +156,7 @@ def test_wizard_requires_fresh_approval_after_next(monkeypatch):
     engine.state.status = "filling"
     engine.state.job_id = "wizard-review"
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     # Chat drives this step. Continuing without the user is covered in test_saved_answer_steps.
     monkeypatch.setattr(engine, "_next_disabled", lambda *a: False)
     with sync_playwright() as pw:

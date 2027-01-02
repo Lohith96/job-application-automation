@@ -77,7 +77,7 @@ def engine(monkeypatch):
     init_db()
     engine = ApplyEngine()
     engine._running = True
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "paste")
     monkeypatch.setattr(engine_module, "load_apply_profile", lambda *_: {})
     monkeypatch.setattr(engine_module, "remembered_answer", lambda *_: "")

@@ -439,3 +439,35 @@ def test_fetch_requires_signed_in_linkedin(monkeypatch):
     )
     assert response.status_code == 401
     assert "Sign in to LinkedIn" in response.json()["detail"]
+
+
+def test_later_pages_of_the_search_can_be_fetched(monkeypatch):
+    from backend.apply.commands import wants_next_page
+    from backend.db import get_job
+    from backend.linkedin_client import JobCard
+    from backend.linkedin_signed import signed_in_search_url
+
+    assert "start=0" in signed_in_search_url() and "start=25" in signed_in_search_url(page_number=2)
+    asked = []
+
+    class FakeSession:
+        def search_page1(self, page_number=1, **kwargs):
+            asked.append(page_number)
+            if page_number > 2:
+                return []
+            job = str(4600000000 + page_number)
+            return [JobCard(job_id=job, role="SRE", company=f"Co {page_number}", location="Remote", url=f"https://www.linkedin.com/jobs/view/{job}")]
+
+        def _set(self, **kwargs):
+            return None
+
+    init_db()
+    monkeypatch.setattr("backend.main.SESSION", FakeSession())
+    client = TestClient(app)
+    for number in (1, 2, 3):
+        result = client.post("/api/jobs/fetch", json={"page": number, "fetch_details": False}).json()
+        assert result["page"] == number and result["page1_count"] == (1 if number < 3 else 0)
+    assert asked == [1, 2, 3]
+    assert get_job("4600000001")["search_rank"] == 1 and get_job("4600000002")["search_rank"] == 26
+    assert [wants_next_page(text) for text in ("fetch the second page", "fetch page 3", "get the next page of jobs", "fetch more jobs")] == [2, 3, 0, 0]
+    assert [wants_next_page(text) for text in ("go to the next page", "fetch new jobs", "open page 2", "don't fetch page 2")] == [None] * 4

@@ -179,13 +179,14 @@ def signed_in_search_url(
     location: str = "United States",
     time_filter: str = "24h",
     job_type: str = "F",
+    page_number: int = 1,
 ) -> str:
     tpr = TIME_FILTERS.get(time_filter, time_filter if str(time_filter).startswith("r") else "r86400")
     params: dict[str, str | int] = {
         "keywords": keywords,
         "f_TPR": tpr,
         "f_SAL": employment_sal_token(job_type),
-        "start": 0,
+        "start": (max(1, page_number) - 1) * PAGE1_LIMIT,
     }
     geo_id = geo_id_for_location(location)
     if geo_id:
@@ -942,10 +943,12 @@ class LinkedInSession:
         location: str = "United States",
         time_filter: str = "24h",
         job_type: str = "F",
+        page_number: int = 1,
     ) -> list[JobCard]:
+        """One page of 25 results from the signed-in search."""
         def work() -> list[JobCard]:
             page = self._launch()
-            url = signed_in_search_url(keywords, location, time_filter, job_type)
+            url = signed_in_search_url(keywords, location, time_filter, job_type, page_number)
             self._set(
                 status="searching",
                 message="Opening the LinkedIn job search in the browser window.",
@@ -990,6 +993,9 @@ class LinkedInSession:
                 if not employment_filter_selected(page, job_type):
                     apply_employment_filter(page, job_type)
                     self._wait_for_results(page)
+                    if page_number > 1:  # Choosing a filter goes back to the first page.
+                        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                        self._wait_for_results(page)
                 self._set(page_url=page.url, message=f"LinkedIn window opened {page.url}")
                 if not employment_filter_selected(page, job_type):
                     raise LinkedInError(
@@ -1016,6 +1022,9 @@ class LinkedInSession:
                     blob = "\n".join([html, page.url, *blobs])
                     cards = cards_from_job_ids(job_ids_from_html(blob))
                 cards = cards[:PAGE1_LIMIT]
+                if not cards and page_number > 1:
+                    self._set(status="signed_in", message=f"LinkedIn has no jobs on page {page_number} of this search.")
+                    return []
                 if not cards:
                     debug_dir = self._save_debug(page)
                     title = ""
@@ -1038,7 +1047,7 @@ class LinkedInSession:
                 status="signed_in",
                 signed_in=True,
                 login_required=False,
-                message=f"Fetched {len(cards)} signed-in Page 1 jobs.",
+                message=f"Fetched {len(cards)} signed-in Page {page_number} jobs.",
             )
             return cards
 

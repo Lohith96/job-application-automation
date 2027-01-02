@@ -45,7 +45,7 @@ export default function ApplyChat({ state, provider, onUpdate, onFetch, onJobs, 
       onUpdate(result);
       setMessages(prev => [...prev, { text: result.reply }]);
       setPreview(result.preview || null);
-      if (result.action === "fetch_jobs") onFetch();
+      if (result.action === "fetch_jobs") onFetch(result.page);
       if (result.action === "refresh_jobs") onJobs();
     } catch (error) {
       setMessages(prev => [...prev, { text: error.message }]);

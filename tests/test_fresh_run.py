@@ -404,9 +404,11 @@ def test_being_located_elsewhere_follows_from_the_home_address():
     from backend.apply.reuse import plain_fact
     home = {"city": "Reno", "state": "Nevada", "country": "United States"}
     assert plain_fact("Are you currently located in the Greater Austin area?", home) == "No"
-    for question in ("Are you currently located in the Reno area?", "Are you located in the United States?", "Are you located in the US?", "Are you based in Austin or willing to move?",
+    for question in ("Are you currently located in the Reno area?", "Are you based in Austin or willing to move?",
                      "Are you located in the Pacific time zone?", "Are you currently located in the West Coast area?"):
         assert plain_fact(question, home) == ""
+    for question in ("Are you located in the United States?", "Are you located in the US?"):
+        assert plain_fact(question, home) == "Yes"  # The home address says so.
     assert plain_fact("Choose how you heard about us", home, source="LinkedIn") == "LinkedIn"
 
 

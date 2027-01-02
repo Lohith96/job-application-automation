@@ -13,7 +13,7 @@ from .address import address_key, choice_matches
 from .easy_apply import format_date_value
 from .commands import (
     clears, describes_problem, find_fields, linked, match_option, money, normal, option_plan, picks, plain_request, without_opening, split_edits, trim_value,
-    uses_saved, wants_accept, wants_back, wants_fetch, wants_go_on, wants_next_question, wants_wait, wants_reason, wants_scroll, wants_stop, wants_values,
+    uses_saved, wants_accept, wants_back, wants_fetch, wants_next_page, wants_go_on, wants_next_question, wants_wait, wants_reason, wants_scroll, wants_stop, wants_values,
 )
 from .assistant import Assistant, click_open_option, report
 from .steps import step_signature, NEXT, click_back, click_next, final_control, mentioned_button, requests_next, navigation_status
@@ -540,10 +540,10 @@ class ApplicationChat:
                 if not track.LINK.search(message) and state.status not in {"applied", "error", "stopped"}:
                     done["reply"] += " This application is still open here. Type “stop the application” to close it."
                 return done
-            if not token and wants_fetch(message):
+            if not token and (wants_fetch(message) or wants_next_page(message) is not None):
                 if engine._shared_linkedin and state.status not in {"applied", "error", "stopped", "idle"}:
                     return {"reply": "This application is using the LinkedIn window. Finish it or type “stop the application”, then ask me to fetch jobs."}
-                return {"reply": "Fetching jobs from LinkedIn.", "action": "fetch_jobs"}
+                return {"reply": "Fetching jobs from LinkedIn.", "action": "fetch_jobs", "page": wants_next_page(message)}
             if state.status == "applied":
                 return {"reply": "This application was submitted, so I can't change it. Type “fetch jobs” to load new ones, or open a job and click Apply with AI."}
             if not token and state.status == "error" and not wants_stop(message):

@@ -92,7 +92,7 @@ def site():
 def run(site, fixture_resume, tmp_path, monkeypatch):
     init_db()
     save_profile({"full_name": "Casey Applicant", "email": "casey@apply.test", "phone": "+1 415 014 8821"})
-    monkeypatch.setattr(ApplyEngine, "_pace", lambda self: None)
+    monkeypatch.setattr(ApplyEngine, "_pace", lambda self, **_: None)
     resume = tmp_path / "Casey_resume.docx"
     resume.write_bytes(fixture_resume.read_bytes())
     client = TestClient(studio)

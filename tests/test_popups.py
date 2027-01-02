@@ -25,7 +25,7 @@ def app(monkeypatch, tmp_path):
     engine = ApplyEngine()
     resume = tmp_path / "Casey_resume.docx"
     resume.write_bytes(b"resume")
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "openai_api")
     monkeypatch.setattr(engine_module, "log_apply_event", lambda *args: None)

@@ -97,6 +97,7 @@ class FetchRequest(BaseModel):
     location: str | None = None
     time_filter: str | None = None
     fetch_details: bool = True
+    page: int = Field(1, ge=1, le=40)
 
 
 class ConfigUpdate(BaseModel):
@@ -341,6 +342,7 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
             location=location,
             time_filter=time_filter,
             job_type=str(cfg.get("job_type") or "F"),
+            **({"page_number": body.page} if body.page > 1 else {}),
         )
     except LinkedInLoginRequired as exc:
         SESSION.start_login()
@@ -353,7 +355,8 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
         raise HTTPException(502, str(exc)) from exc
 
     page1_ids = [c.job_id for c in cards]
-    ranks = {job_id: index for index, job_id in enumerate(page1_ids, start=1)}
+    first_rank = (body.page - 1) * 25 + 1
+    ranks = {job_id: index for index, job_id in enumerate(page1_ids, start=first_rank)}
     new_cards = [c for c in cards if c.job_id not in skip]
     stored = []
     errors = []
@@ -389,7 +392,7 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
     for card in new_cards:
         jd = card.jd_snapshot or stub_jd(card.role, card.company, card.location)
         stored.append(store_card(card, jd))
-    remember_search_order(page1_ids)
+    remember_search_order(page1_ids, first=first_rank)
 
     pending = []
     if body.fetch_details:
@@ -422,6 +425,7 @@ def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
         "location": location,
         "time_filter": time_filter,
         "search_mode": "signed_in",
+        "page": body.page,
         "page1_count": len(cards),
         "page1_ids": page1_ids,
         "new_count": len(stored),

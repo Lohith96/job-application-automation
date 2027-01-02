@@ -49,7 +49,7 @@ def test_application_assistant_acts_on_nomura_instructions(monkeypatch):
     engine.state.job_id = "assistant-agent"
     engine._answers = {}
     engine._choice_options = {}
-    engine._pace = lambda: None
+    engine._pace = lambda **_: None
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
     session = engine.state.session_id
 

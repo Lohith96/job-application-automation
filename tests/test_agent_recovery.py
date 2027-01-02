@@ -108,7 +108,7 @@ def test_agent_recovers_unknown_field_and_proceeds_to_review(agent, monkeypatch)
         if kw.get("status") == "questions":
             pytest.fail("unnecessary question")
     monkeypatch.setattr(engine, "_set", no_questions)
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     engine._wait_for_review(page)
     assert page.locator("input").input_value() == "Boston"
     assert page.locator("button").inner_text() == "Submit Application"

@@ -1760,7 +1760,7 @@ def test_saved_dropdown_answers_are_selected_and_filled_fields_are_left_alone(mo
     save_config({"ai_provider": "mock"})
     ENGINE._choice_options = {}
     previous_pace = ENGINE._pace
-    ENGINE._pace = lambda: None
+    ENGINE._pace = lambda **_: None
     asked = []
 
     def fake_complete(self, prompt):
@@ -1858,7 +1858,7 @@ def test_successfactors_state_dropdown_selects_saved_arizona(monkeypatch):
     save_config({"ai_provider": "mock"})
     ENGINE._choice_options = {}
     previous_pace = ENGINE._pace
-    ENGINE._pace = lambda: None
+    ENGINE._pace = lambda **_: None
     asked = []
 
     def fake_complete(self, prompt):
@@ -1933,7 +1933,7 @@ def test_nomura_page_keeps_selected_veteran_and_fills_given_salary_notice(monkey
     previous_session = ENGINE.state.session_id
     previous_resume = ENGINE._resume_event.is_set()
     previous_stop = ENGINE._stop_event.is_set()
-    ENGINE._pace = lambda: None
+    ENGINE._pace = lambda **_: None
     ENGINE._answers = {}
     ENGINE._choice_options = {}
     ENGINE.state.status = "questions"
@@ -2097,7 +2097,7 @@ def test_chat_apply_fills_known_answers_and_continues_without_submitting(monkeyp
         "Notice Period (in weeks)": "2",
     })
     monkeypatch.setattr(ENGINE, "_ai_provider", lambda: "mock")
-    monkeypatch.setattr(ENGINE, "_pace", lambda: None)
+    monkeypatch.setattr(ENGINE, "_pace", lambda **_: None)
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)

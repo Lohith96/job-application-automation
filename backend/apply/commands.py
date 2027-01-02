@@ -131,6 +131,19 @@ def trim_value(value, field):
     return value
 
 
+def wants_next_page(message):
+    """“Fetch the second page”, “next page of jobs”: a page number, 0 for the one after the last, or None."""
+    text = str(message or "").lower()
+    if _NOT.search(text) or not re.search(r"\b(?:fetch|get|load|pull)\b|\bjobs?\b", text):
+        return None
+    numbers = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+    if found := re.search(r"\b(" + "|".join(numbers) + r") page\b", text):
+        return numbers[found[1]]
+    if found := re.search(r"\bpage (\d{1,2})\b", text):
+        return int(found[1]) or None
+    return 0 if re.search(r"\bnext page\b[^.?!]*\bjobs?\b|\b(?:fetch|get|load|pull)\b[^.?!]{0,20}\bnext page\b|\b(?:fetch|get|load|pull) (?:some )?more jobs\b", text) else None
+
+
 def wants_fetch(message):
     return bool(re.search(r"\b(?:fetch|find|get|search(?: for)?|load|refresh|pull|show)\b[^.?!]{0,30}\bjobs?\b(?! (?:title|history|description))", message, re.I)
                 and not _NOT.search(message))

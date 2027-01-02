@@ -22,7 +22,7 @@ REGISTER = """<p>Personal info, step 2 of 2</p><form onsubmit="window.sent=1;ret
 @pytest.fixture
 def site(monkeypatch):
     engine, seen = ApplyEngine(), []
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
     monkeypatch.setattr(engine, "_save_apply_links", lambda url: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "openai_api")

@@ -84,7 +84,7 @@ def test_workday_information_repair_and_chat(monkeypatch):
                        "Address Line 1": "123 Example Rd", "Phone Number": "4805550100"}
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page()
@@ -119,7 +119,7 @@ def test_workday_automatic_information_to_review(monkeypatch):
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
     monkeypatch.setattr(engine, "_employment_history", lambda: employment.jobs_from_resume(TEXT))
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
 
     def unexpected_pause(*args, **kwargs):
         raise AssertionError("Unexpected pause on a known answer")
@@ -179,7 +179,7 @@ def test_remove_only_duplicate_draft_rows():
 def test_workday_contact_group_and_schedule_grid(monkeypatch):
     engine = ApplyEngine()
     engine._answers = {"City": "Chandler", "Phone Number": "4805550100"}
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
     with sync_playwright() as pw:
         browser = pw.chromium.launch()

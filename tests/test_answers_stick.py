@@ -20,7 +20,7 @@ HEAR = "How did you hear about us?(optional)"
 @pytest.fixture
 def form(monkeypatch):
     engine = ApplyEngine()
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "paste")
     monkeypatch.setattr(engine_module, "log_apply_event", lambda *args: None)

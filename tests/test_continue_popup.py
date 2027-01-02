@@ -19,7 +19,7 @@ SAME_TAB = "location.href='https://employer.test/job'"
 @pytest.mark.parametrize("already_open", [True, False])
 def test_continue_is_clicked_as_soon_as_it_appears(monkeypatch, target, already_open):
     engine = ApplyEngine()
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
     monkeypatch.setattr(engine, "_save_apply_links", lambda url: None)
     monkeypatch.setattr(engine_module, "log_apply_event", lambda *args: None)
