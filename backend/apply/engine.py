@@ -433,6 +433,8 @@ class ApplyEngine:
                 value = cleaned.get(item["question"])
                 if value and item.get("input_type") == "range" and not questions.slider_number(value, item.get("format")):
                     raise RuntimeError(f"Enter one number from {item.get('format')} for " + item["question"])
+                if value and item.get("input_type") == "number" and not re.search(r"\d", value):
+                    raise RuntimeError("This box only takes a number. Enter one for " + item["question"])
                 if value and item.get("kind") == "checkboxes":
                     if not questions.chosen_options(value, item["options"]):
                         raise RuntimeError("Choose from the listed options for " + item["question"])
@@ -4175,17 +4177,23 @@ class ApplyEngine:
         ).lower()
         if "notice" in label and "week" in label:
             match = re.search(r"\d+", text.replace(",", ""))
-            return match.group(0) if match else ""
+            return match.group(0) if match else self._own_words(field, text)
         if "salary" in label or "compensation" in label:
             if options and (listed := questions.amount_option(text, options)):
                 return listed
             match = re.search(r"\d[\d,]*", text)
-            return match.group(0).replace(",", "") if match else ""
+            return match.group(0).replace(",", "") if match else self._own_words(field, text)
         if field.get("kind") == "text" and not options and re.match(r"\W*(?:how many|number of|total) (?:\w+ ){0,3}years\b", label):
             # A box that asks how many wants a number. Many refuse “6+ years”.
             if years := re.fullmatch(r"(?:about |around |over )?(\d{1,2}(?:\.\d)?)\s*\+?\s*(?:years?|yrs?)?\.?", text, re.I):
                 return years[1]
         return text
+
+    def _own_words(self, field: dict[str, Any], text: str) -> str:
+        """“Negotiable” goes in as the user wrote it, unless the box takes only a number. Never words the AI came up with."""
+        label = str(field.get("label") or "")
+        own = normalize_question(label) in self._given or remembered_answer(label) == text
+        return text if own and field.get("input_type") != "number" else ""
 
     def _numeric_answer_matches(self, field: dict[str, Any], current: str, known: str) -> bool:
         label = str(field.get("label") or "").lower()
