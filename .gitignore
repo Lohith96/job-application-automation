@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local runtime data (never commit resumes, DBs, browser profiles, or secrets)
+data/
+uploads/
+*.db
+*.sqlite
+*.sqlite3
+profile.json
+config.json
+browser-profiles/
+
+# Personal resumes — only the sanitized fixture is committed
+*.docx
+!fixtures/*.docx
+*.pdf
+!fixtures/*.pdf
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+
+# LibreOffice lock files
+.~lock.*
