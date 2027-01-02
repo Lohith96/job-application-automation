@@ -218,6 +218,9 @@ def plain_fact(question, saved, company="", resume_text="", source=""):
         now = [job for job in jobs_from_resume(resume_text) if not job.end]
         return now[0].company if len(now) == 1 else ""
     given = {_text(key): str(value).strip().lower() for key, value in saved.items()}
+    if re.search(r"^(?:do|are) you\b.*\b(?:member|part) of the (?:lesbian|lgb)\b", text) and not re.search(r"trans|queer|lgbt|\+|\bally\b|\bnot\b", text):
+        said = {value for key, value in given.items() if re.fullmatch(r"(?:what is your )?sexual orientation\W*", key)}
+        return "No" if said and said <= {"straight", "heterosexual", "heterosexual / straight", "straight / heterosexual", "heterosexual/straight"} else ""
     if re.fullmatch(r"are you (?:currently |presently |physically )*(?:located|living|residing|based) in the (?:united states|u\.?s\.?a?\.?)\W*", text) and country:
         return "Yes" if _COUNTRIES_US.fullmatch(country.strip()) else "No"
     if re.fullmatch(r"(?:will|do) you (?:need|require) relocation (?:assistance|support)(?: (?:to|for) [^?]*\b(?:role|job|position|location)\b[^?]*)?\W*", text):
@@ -253,6 +256,17 @@ def plain_fact(question, saved, company="", resume_text="", source=""):
             and re.search(r"\b(?:current|former|previous|existing)(?:ly)? (?:\w+ ){0,2}(?:employee|employed|team member)|\bcurrently (?:work|employed)|\bever (?:been )?(?:worked|employed)|\bpreviously (?:been )?(?:worked|employed)", text)):
         return "No"
     return ""
+
+
+def yes_or_no(question, answer, options):
+    """“I am not a veteran” is “No” to “Are you a veteran?”. Only for a plain question with Yes and No to choose from."""
+    picks = {str(option).strip().lower(): option for option in options}
+    if topic(question) not in {"veteran", "disability"} or not {"yes", "no"} <= set(picks) or _NEGATIVE.search(_text(question)):
+        return ""
+    if not re.match(r"(?:do|are|have) you\b", _text(question)) or re.search(r"\b(?:protected|spouse|family|disabled veteran)\b", _text(question)):
+        return ""
+    said = stance(answer)
+    return picks[said] if said in {"yes", "no"} else ""
 
 
 def _amount_range(answer, options):

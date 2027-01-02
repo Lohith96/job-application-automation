@@ -1293,10 +1293,15 @@ class ApplyEngine:
             fields = self._read_easy_apply_fields(page)
             self._fill_shown_degree(page, fields)
             answers = employment.school_answers([str(f.get("label") or "") for f in fields], self._schools())
+            if answers and any(f.get("label") == "Still Student?" for f in fields) and employment.finished(self._schools()):
+                self._skipped.add(normalize_question("Still Student?"))  # The resume shows an end date that has passed.
+            before = {f["label"]: f for f in fields if f.get("label") in answers}
+            # Some sites put in today's year once a month is picked, so what was empty is settled before typing.
+            empty = {label for label, f in before.items() if not self._easy_apply_field_answered(f)}
             for label, value in answers.items():
-                field = self._same_box(page, {"label": label, "frame_key": next(f for f in fields if f["label"] == label).get("frame_key")})
-                if field and not str(field.get("value") or "").strip() and not self._is_skipped(label) and not self._stop_event.is_set():
-                    if label.endswith("year"):
+                field = self._same_box(page, {"label": label, "frame_key": before[label].get("frame_key")})
+                if field and label in empty and not self._is_skipped(label) and not self._stop_event.is_set():
+                    if label.endswith("year") and field.get("kind") != "select":
                         control = self._find_field_control(page, field)
                         if control is not None:
                             self._write_value(control, value)
@@ -1542,8 +1547,10 @@ class ApplyEngine:
             label = el.evaluate(
                 """e => {
                   const clean = (text) => String(text || '').replace(/\\s+/g, ' ').replace(/\\*+$/g, '').trim();
-                  const generic = (text) => /^((?:search|select|textbox)(?:\\.{3}|…)?|(?:please )?(?:select|choose|pick)(?: (?:an?|one|the|your))?(?: (?:item|option|answer|value|choice|one))?(?: from (?:the )?list)?(?:\\.{3}|…)?|type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
+                  const generic = (text) => /^((?:search|select|textbox)(?:\\.{3}|…)?|(?:please )?(?:select|choose|pick)(?: (?:an?|one|the|your))?(?: (?:item|option|answer|value|choice|one))?(?: from (?:the )?list)?(?:\\.{3}|…)?|type here\\.{0,3}|type your (?:response|answer)(?: here)?\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
                   if (PHONE_CODE_CHECK(e)) return 'Country phone code';
+                  const part = (SCHOOL_PART)(e);
+                  if (part) return part;
                   const refs = (e.getAttribute('aria-labelledby') || '').split(/\\s+/);
                   const linked = clean(refs.map(id => e.ownerDocument.getElementById(id)?.textContent || '').join(' '));
                   if (linked && !generic(linked)) return linked;
@@ -1564,7 +1571,7 @@ class ApplyEngine:
                   const placeholder = clean(e.getAttribute('placeholder') || '');
                   if (placeholder && !generic(placeholder)) return placeholder;
                   return clean(e.getAttribute('name') || '');
-                }""".replace("PHONE_CODE_CHECK", questions.PHONE_CODE_JS)
+                }""".replace("PHONE_CODE_CHECK", questions.PHONE_CODE_JS).replace("SCHOOL_PART", questions.SCHOOL_PART_JS)
             )
         except Exception:
             label = el.get_attribute("name") or "question"
@@ -2984,7 +2991,7 @@ class ApplyEngine:
                           return rect.width > 0 && rect.height > 0;
                         });
                       };
-                      const genericPrompt = (text) => /^((?:search|select|textbox)(?:\\.{3}|…)?|(?:please )?(?:select|choose|pick)(?: (?:an?|one|the|your))?(?: (?:item|option|answer|value|choice|one))?(?: from (?:the )?list)?(?:\\.{3}|…)?|type here\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
+                      const genericPrompt = (text) => /^((?:search|select|textbox)(?:\\.{3}|…)?|(?:please )?(?:select|choose|pick)(?: (?:an?|one|the|your))?(?: (?:item|option|answer|value|choice|one))?(?: from (?:the )?list)?(?:\\.{3}|…)?|type here\\.{0,3}|type your (?:response|answer)(?: here)?\\.{0,3}|start typing\\.{0,3}|hello@example\\.com\\.{0,3})$/i.test(clean(text));
                       QUESTION_TITLES
                       const untitled = new Set();
                       const titled = (el, node) => { untitled.add(el); return clean(node.innerText); };
@@ -2998,6 +3005,8 @@ class ApplyEngine:
                       };
                       const labelFor = (el) => {
                         if (PHONE_CODE_CHECK(el)) return 'Country phone code';
+                        const part = (SCHOOL_PART)(el);
+                        if (part) return part;
                         const wd = el.closest('[data-automation-id^="formField-"]');
                         const ownLabel = wd && wd.querySelector('label,legend');
                         if (ownLabel && !el.matches('input[type=radio]') && clean(ownLabel.innerText))
@@ -3326,7 +3335,7 @@ class ApplyEngine:
                       }
                       return fields;
                     }""".replace("HISTORY_CHECK", prefill.HISTORY_JS).replace("QUESTION_TITLES", questions.TITLE_JS)
-                    .replace("PHONE_CODE_CHECK", questions.PHONE_CODE_JS).replace("CHOSEN_VALUE", questions.CHOSEN_JS)
+                    .replace("PHONE_CODE_CHECK", questions.PHONE_CODE_JS).replace("SCHOOL_PART", questions.SCHOOL_PART_JS).replace("CHOSEN_VALUE", questions.CHOSEN_JS)
                 )
                 or []
             )
@@ -3366,6 +3375,8 @@ class ApplyEngine:
                     prepared.append(item)
                     existing[key] = item
                     continue
+                if not matches and any(f.get("placeholder") == item["label"] and f["label"] != item["label"] for f in prepared):
+                    continue  # Already read under its question. This is only the hint inside the box.
                 if matches:
                     target = matches[0]
                     if item.get("required"):
@@ -5150,7 +5161,7 @@ class ApplyEngine:
         if known and options:
             if key == "country":
                 return country_option(known, options) or known
-            mapped = reuse.fit(known, options)
+            mapped = reuse.fit(known, options) or reuse.yes_or_no(label, known, options)
             if mapped:
                 known = mapped
             elif "year" in label.lower() and "experience" in label.lower() and re.search(r"\d", known):

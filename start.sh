@@ -3,11 +3,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
+# The packages in requirements.txt are built for these versions. A newer Python has to compile them, and fails.
+SUPPORTED='import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 1)'
+
 pick_python() {
   local candidate
-  for candidate in python3.13 python3.12 python3.11 python3; do
+  for candidate in python3.13 python3.12 python3.14 python3.11 python3 \
+    /opt/homebrew/opt/python@3.1[1-4]/bin/python3.1[1-4] /usr/local/opt/python@3.1[1-4]/bin/python3.1[1-4]; do
     if command -v "$candidate" >/dev/null 2>&1; then
-      if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+      if "$candidate" -c "$SUPPORTED" 2>/dev/null; then
         echo "$candidate"
         return 0
       fi
@@ -17,7 +21,12 @@ pick_python() {
 }
 
 PYTHON="$(pick_python)" || {
-  echo "Python 3.11 or newer is required. Install Python 3.12 or 3.13, then rerun ./start.sh" >&2
+  echo "This app needs Python 3.11, 3.12, 3.13 or 3.14. Yours: $(python3 --version 2>/dev/null || echo none)." >&2
+  if [[ "$(uname)" == Darwin ]]; then
+    echo "Run this, then ./start.sh again:  brew install python@3.13" >&2
+  else
+    echo "Install Python 3.13, then run ./start.sh again. Your current Python can stay." >&2
+  fi
   exit 1
 }
 
@@ -29,7 +38,7 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 if [[ -d .venv ]]; then
-  if [[ ! -x .venv/bin/python ]] || ! .venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+  if [[ ! -x .venv/bin/python ]] || ! .venv/bin/python -c "$SUPPORTED" 2>/dev/null; then
     echo "Recreating the virtualenv because the existing one is unusable."
     rm -rf .venv
   fi

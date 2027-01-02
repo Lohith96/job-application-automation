@@ -239,3 +239,16 @@ _NO_AI = re.compile(
 def asks_for_no_ai(text):
     """The employer wants the candidate's own words. The saved details may still be filled in, but the AI writes nothing."""
     return bool(_NO_AI.search(re.sub(r"\s+", " ", str(text or "").replace("’", "'"))))
+
+
+# One education entry on Ashby: every box has a title, but the lists are not tied to theirs.
+SCHOOL_PART_JS = """e => {
+  const entry = e.closest('.ashby-application-form-input-education-entry');
+  if (!entry || e.matches('button')) return '';
+  let title = e.closest('label');
+  for (let box = e.parentElement; !title && box && box !== entry; box = box.parentElement) title = [...box.children].find(c => c.matches('label'));
+  const text = String(title?.textContent || '').replace(/\\s+/g, ' ').replace(/\\*+$/, '').trim();
+  const date = /^(start|end) date$/i.exec(text);
+  if (!date || !e.matches('select')) return text;
+  return date[1][0].toUpperCase() + date[1].slice(1).toLowerCase() + ' date ' + (/^month/i.test(e.options[0]?.text || '') ? 'month' : 'year');
+}"""

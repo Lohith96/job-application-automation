@@ -20,7 +20,7 @@ Each person runs their own copy on their own computer, with their own LinkedIn s
 
 ## Requirements
 
-- Python 3.11 or newer, including 3.14. The start script installs packages that ship prebuilt wheels for those versions.
+- Python 3.11, 3.12, 3.13 or 3.14. Python 3.15 does not work yet, because some packages are not built for it. The start script picks a version that works, so you can keep a newer one installed too.
 - Node.js 18+
 - LibreOffice (`soffice`) or, on a Mac, Microsoft Word, for PDF conversion and the 1-page check
 - Playwright Chromium (installed by the start script)
@@ -28,7 +28,7 @@ Each person runs their own copy on their own computer, with their own LinkedIn s
 ### macOS
 
 ```bash
-brew install python node
+brew install python@3.13 node
 ./start.sh
 ```
 
@@ -52,7 +52,7 @@ sudo apt-get install -y python3 python3-venv python3-pip nodejs npm libreoffice 
 
 ### Windows
 
-1. Install [Python 3](https://www.python.org/downloads/), [Node.js](https://nodejs.org/), and [LibreOffice](https://www.libreoffice.org/).
+1. Install [Python 3.13](https://www.python.org/downloads/), [Node.js](https://nodejs.org/), and [LibreOffice](https://www.libreoffice.org/).
 2. Add LibreOffice to PATH, or set `LIBREOFFICE_PATH` to `C:\Program Files\LibreOffice\program\soffice.exe`.
 3. In PowerShell or Command Prompt:
 
@@ -79,7 +79,7 @@ The launcher creates a virtualenv, installs Python and Node dependencies, builds
 Manual start:
 
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python -m playwright install chromium

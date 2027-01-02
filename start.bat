@@ -2,9 +2,13 @@
 setlocal
 cd /d "%~dp0"
 
-py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
-if errorlevel 1 (
-  echo Python 3.11 or newer is required.
+rem The packages are built for these versions. A newer Python has to compile them, and fails.
+set PY=
+for %%V in (3.11 3.14 3.12 3.13) do (
+  py -%%V -c "import sys" >nul 2>nul && set PY=py -%%V
+)
+if "%PY%"=="" (
+  echo This app needs Python 3.11, 3.12, 3.13 or 3.14. Install Python 3.13 from https://www.python.org/downloads/, then run start.bat again.
   exit /b 1
 )
 
@@ -15,7 +19,7 @@ if errorlevel 1 (
 )
 
 if exist .venv\Scripts\python.exe (
-  .venv\Scripts\python.exe -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+  .venv\Scripts\python.exe -c "import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 1)"
   if errorlevel 1 (
     echo Recreating the virtualenv because the existing one is unusable.
     rmdir /s /q .venv
@@ -23,7 +27,7 @@ if exist .venv\Scripts\python.exe (
 )
 
 if not exist .venv (
-  py -3 -m venv .venv
+  %PY% -m venv .venv
 )
 call .venv\Scripts\activate.bat
 python -m pip install -q --upgrade pip

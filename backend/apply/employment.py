@@ -2,6 +2,7 @@
 import calendar
 import re
 from dataclasses import dataclass
+from datetime import date
 
 from playwright.sync_api import Error as BrowserError
 
@@ -262,14 +263,19 @@ _MONTHS = {name[:3]: name for name in ("January", "February", "March", "April", 
 
 def school_answers(labels, schools: list[School]) -> dict[str, str]:
     """Answers for one plain School / Degree / Discipline block, from the newest school on the resume."""
-    wanted = {"School", "Degree", "Discipline", "Start date month", "Start date year", "End date month", "End date year"}
+    wanted = {"School", "Degree", "Discipline", "Field of Study", "Start date month", "Start date year", "End date month", "End date year"}
     present = [label for label in labels if label in wanted]
     if not schools or not {"School", "Degree"} <= set(present) or len(present) != len(set(present)):
         return {}
     newest = max(schools, key=lambda school: school.end)
-    values = {"School": newest.name, "Degree": newest.degree, "Discipline": newest.field, "Start date month": newest.start_month,
+    values = {"School": newest.name, "Degree": newest.degree, "Discipline": newest.field, "Field of Study": newest.field, "Start date month": newest.start_month,
               "Start date year": newest.start, "End date month": newest.end_month, "End date year": newest.end}
     return {label: values[label] for label in present if values[label]}
+
+
+def finished(schools: list[School]) -> bool:
+    """Every school on the resume ended in an earlier year."""
+    return bool(schools) and all(re.fullmatch(r"\d{4}", school.end) and int(school.end) < date.today().year for school in schools)
 
 
 def degree_option(degree: str, options) -> str:

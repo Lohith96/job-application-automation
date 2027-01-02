@@ -98,3 +98,11 @@ def real_resume() -> Path | None:
         if item and Path(item).exists():
             return Path(item)
     return None
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _tables():
+    """Any test may run first, so the test database always has its tables."""
+    from backend.db import init_db
+
+    init_db()
