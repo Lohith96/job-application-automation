@@ -115,6 +115,8 @@ def init_db(path: Path | None = None) -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN search_rank INTEGER NOT NULL DEFAULT 0")
         if "suggestions_json" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN suggestions_json TEXT NOT NULL DEFAULT '{}'")
+        if "comments" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN comments TEXT NOT NULL DEFAULT ''")
         if "linkedin_url" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN linkedin_url TEXT NOT NULL DEFAULT ''")
         if "job_url" not in columns:
@@ -279,6 +281,12 @@ def upsert_job(job: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     return stored
 
 
+def save_comments(job_id: str, comments: str, path: Path | None = None) -> bool:
+    """The user's own notes. Kept apart from upsert_job, so fetching or tailoring never overwrites them."""
+    with connect(path) as conn:
+        return conn.execute("UPDATE jobs SET comments = ? WHERE job_id = ?", (comments, str(job_id))).rowcount == 1
+
+
 def get_job(job_id: str, path: Path | None = None) -> dict[str, Any] | None:
     with connect(path) as conn:
         row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -345,6 +353,32 @@ def apply_events(job_id: str, path: Path | None = None) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def bot_health(limit: int = 20, path: Path | None = None) -> dict[str, Any]:
+    """How often the bot needed help in recent applications. Counts only, kept on this computer."""
+    with connect(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT e.job_id, COALESCE(j.company, '') AS company, COALESCE(j.role, '') AS role, MAX(e.id) AS last, MAX(e.created_at) AS at,
+                   SUM(e.event IN ('stuck', 'answer_not_accepted', 'error')) AS stuck,
+                   SUM(e.event = 'correction') AS corrections,
+                   SUM(e.event = 'questions') AS asked,
+                   SUM(e.event = 'submitted') AS submitted
+            FROM apply_events e LEFT JOIN jobs j ON j.job_id = e.job_id
+            WHERE e.job_id IN (SELECT job_id FROM apply_events WHERE event = 'help_counted')
+            GROUP BY e.job_id ORDER BY last DESC LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    jobs = [{**dict(row), "submitted": bool(row["submitted"])} for row in rows]
+    for job in jobs:
+        job.pop("last")
+
+    def average(group: list[dict[str, Any]]) -> dict[str, float] | None:
+        return {key: round(sum(job[key] for job in group) / len(group), 1) for key in ("stuck", "corrections", "asked")} if group else None
+
+    return {"jobs": jobs, "recent": average(jobs[:10]), "before": average(jobs[10:20])}
+
+
 def daily_apply_count(path: Path | None = None) -> int:
     day = today_stamp()
     with connect(path) as conn:
@@ -385,6 +419,7 @@ def export_rows(path: Path | None = None) -> list[dict[str, Any]]:
                 "saved_resume_path": job["saved_resume_path"],
                 "saved_pdf_path": job["saved_pdf_path"],
                 "confirmation_notes": job["confirmation_notes"],
+                "comments": job["comments"],
                 "created_at": job["created_at"],
                 "updated_at": job["updated_at"],
                 "reviewed_at": job["reviewed_at"],

@@ -51,6 +51,18 @@ def match_option(value, options):
     return hits[0] if len(hits) == 1 else ""
 
 
+def without_opening(message):
+    """“open the dropdown and select X” asks for “select X”. Opening it is only the way there."""
+    return re.sub(r"^\s*(?:please )?(?:open|expand|click(?: on)?|go to) (?:the |that |this )?(?:drop ?-?down|menu|list|options?)(?: menu| list)?,? ?(?:and then|and|then|,) ", "", message, flags=re.I)
+
+
+def picks(message):
+    """“click on no” or “choose the Yes option” → the words of the option. The page decides whether it exists."""
+    match = re.fullmatch(_POLITE + r"(?:click|select|choose|pick|press|tap|hit)(?: on)?(?: the)? (.{1,80}?)(?: (?:option|choice|answer|one))?(?: (?:there|here|now|please|from (?:the |that )?(?:list|menu|drop ?down)|in (?:the |that )?(?:list|menu|drop ?down)))*[ .!]*",
+                         message.strip(), re.I)
+    return "" if not match or _NOT.search(message) else match.group(1).strip(" \"'“”")
+
+
 def option_plan(message, fields):
     """“I can start immediately” names no field, but only one dropdown offers Immediately."""
     if message.rstrip().endswith("?") or _NOT.search(message) or re.search(r"\b(?:not|no longer|instead)\b", message, re.I):
@@ -150,6 +162,32 @@ def wants_go_on(message):
     """A plain yes. It never approves a submission."""
     return bool(re.fullmatch(r"(?:(?:yes|yep|yeah|yup|ok|okay|sure|done|go|go ahead|all good|looks good|correct|fine|please|continue|next)[ ,.!]*)+",
                              message.strip(), re.I))
+
+
+def wants_accept(message):
+    """“You answered this correctly, go on”: the page is right, so stop asking."""
+    if re.search(r"\b(?:not|isn['’]?t|wasn['’]?t|never|don['’]?t|didn['’]?t|do not|did not|wrong|incorrect\w*|except|but|change|stop|wait)\b", message, re.I) or message.rstrip().endswith("?"):
+        return False
+    return bool(re.search(r"\b(?:you|i|it|that|this|already|is|was)(?:['’](?:ve|s))?\b[^.?!]{0,25}\b(?:answered|filled|selected|chosen|chose|picked|done)\b"
+                          r"|\b(?:it|that|this|answer|answers|they)(?:['’]s|['’]re| is| are| was| looks?)? (?:already )?(?:\w+ )?(?:correct|right|fine|good|ok|okay)\b", message, re.I))
+
+
+def wants_scroll(message):
+    """“scroll up”, “go to the top” → how far to move the page. Empty for anything else."""
+    found = re.fullmatch(_POLITE + r"(?:scroll|go|move)(?: back| all the way)*(?: to)?(?: the)? (up|down|top|bottom)(?: of(?: the)? (?:page|form))?(?: a (?:bit|little))?(?: please)?[ .!]*", message.strip(), re.I)
+    return found.group(1).casefold() if found else ""
+
+
+def wants_wait(message):
+    """“Hold on, I’m thinking”. “Don’t wait for me” and “stop asking” mean the opposite."""
+    text = re.sub(r"\b(?:don['’]?t|do not|no need to|without|stop|quit|never) (?:wait\w*|stop\w*|ask\w*|repeat\w*|hold\w*)", " ", message, flags=re.I)
+    return bool(re.search(r"\b(?:wait|stop|hold on|hang on|hold off|not yet|pause|one (?:sec|second|moment|minute)|let me (?:think|check|see)|thinking"
+                          r"|(?:don['’]?t|do not|not) (?:\w+ )?(?:go|continue|proceed|move|carry|start)|wrong|incorrect|not (?:right|correct))\b", text, re.I))
+
+
+def wants_next_question(message):
+    """“Go to the next question” moves one on. It does not give up the questions after it."""
+    return bool(re.search(r"\b(?:next|following|other|another) (?:question|one)\b", message, re.I))
 
 
 def clears(message):

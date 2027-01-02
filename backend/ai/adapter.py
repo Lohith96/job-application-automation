@@ -129,6 +129,12 @@ def available_providers() -> list[dict[str, Any]]:
     ]
 
 
+def _shown(payload: dict[str, Any]) -> str:
+    """The page map as text, for the built-in stand-in AI."""
+    lines = [item.get("text", "") if isinstance(item, dict) else re.sub(r"^(?:\[\w+\] )?\w+: ", "", str(item)) for item in payload.get("page_map") or []]
+    return "\n".join([str(payload.get("page") or ""), *lines, ""])
+
+
 class AIAdapter:
     def __init__(self, provider: str | None = None):
         cfg = load_config()
@@ -288,7 +294,7 @@ class AIAdapter:
         return {"answers": answers}
 
     def _mock_apply_error(self, payload: dict[str, Any]) -> dict[str, Any]:
-        page = str(payload.get("page") or "").lower()
+        page = str(_shown(payload) or "").lower()
         profile = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
         location = str(profile.get("location") or "").strip()
         if "missing entry for required field: location" in page or "required field: location" in page:

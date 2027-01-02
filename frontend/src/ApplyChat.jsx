@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import AnswerSteps from "./AnswerSteps.jsx";
 import { api } from "./api.js";
 
-export default function ApplyChat({ state, provider, onUpdate, onFetch, answers, setAnswers }) {
+export default function ApplyChat({ state, provider, onUpdate, onFetch, onJobs, answers, setAnswers }) {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState("");
@@ -46,6 +46,7 @@ export default function ApplyChat({ state, provider, onUpdate, onFetch, answers,
       setMessages(prev => [...prev, { text: result.reply }]);
       setPreview(result.preview || null);
       if (result.action === "fetch_jobs") onFetch();
+      if (result.action === "refresh_jobs") onJobs();
     } catch (error) {
       setMessages(prev => [...prev, { text: error.message }]);
     } finally {

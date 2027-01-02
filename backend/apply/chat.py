@@ -5,15 +5,17 @@ import secrets
 import time
 from threading import Lock
 
+from .. import track
 from ..ai.adapter import AIAdapter
 from .answers import normalize_question, remember_answers
-from . import resume_gate, workday
+from . import controls, lessons, popups, resume_gate, workday
 from .address import address_key, choice_matches
+from .easy_apply import format_date_value
 from .commands import (
-    clears, describes_problem, find_fields, linked, match_option, money, normal, option_plan, plain_request, split_edits, trim_value,
-    uses_saved, wants_back, wants_fetch, wants_go_on, wants_reason, wants_stop, wants_values,
+    clears, describes_problem, find_fields, linked, match_option, money, normal, option_plan, picks, plain_request, without_opening, split_edits, trim_value,
+    uses_saved, wants_accept, wants_back, wants_fetch, wants_go_on, wants_next_question, wants_wait, wants_reason, wants_scroll, wants_stop, wants_values,
 )
-from .assistant import Assistant, report
+from .assistant import Assistant, click_open_option, report
 from .steps import step_signature, NEXT, click_back, click_next, final_control, mentioned_button, requests_next, navigation_status
 
 BLOCKED = re.compile(r"password|passcode|one.time code|captcha|signature|certify|agree to|consent|social security|\bssn\b|passport|credit card|bank account|verification code", re.I)
@@ -42,6 +44,8 @@ Never invent an answer. A [VALUE_1] token stands for words the user typed: retur
 Only edit listed fields that are actually on the page. Never claim to have submitted a form.
 Use the live navigation description and missing fields to explain blockers. Do not say Next is ready while a required listed field is empty. Suggest typing Next only when enabled. No submission.
 If the user asks you to upload their resume, return {"action":"upload_resume"}. If the user asks you to go on, retry or stop waiting, return {"action":"continue"}.
+waiting_for lists the questions the app has stopped on. filled says whether the page already shows an answer; the answer itself is hidden. While waiting_for is not empty: if the user wants to get on, carry on, move along, push ahead or not be waited for, return {"action":"continue"}, even if they also say that an answer is right. If they only say that an answer is right or done, or want the next question, return {"action":"accept"}. If they ask why, or want time, return {"reply":"..."}. People write casually and with typos, so go by what they mean.
+Never ask what a [VALUE_1] token or a single word means when the rest of the request is clear.
 If the user asks for anything else on the page, such as pressing, opening, closing or choosing something, getting past a screen or fixing what blocks it, return {"action":"act"}. An assistant will do it."""
 FIELD_STOP = {"what", "which", "your", "you", "the", "and", "for", "with", "from", "this", "that", "have", "been", "please", "field", "page"}
 
@@ -89,6 +93,10 @@ def wants_proceed(message):
     return bool(PROCEED.search(message)
                 and not re.search(NEGATED + r"(?:continue|proceed|go|keep|move|carry|retry|restart|resume|try|start)\b", message, re.I)
                 and not re.search(r"\b(?:stop|wait|hold on)\b", message, re.I))
+
+
+def asks(message):
+    return bool(QUESTION.search(message) or message.rstrip().endswith("?")) and not re.search(r"\bnext (?:question|one)\b", message, re.I)
 
 
 def wants_click(message):
@@ -247,7 +255,8 @@ class ApplicationChat:
         choices = [f for f in fields if f["kind"] == "select"]
         named = [choices[i] for i in mentioned_fields(message, choices)]
         missing = [f for f in choices if f.get("required") and not engine._easy_apply_field_answered(f)]
-        targets = named or missing
+        blank = [f for f in choices if not engine._easy_apply_field_answered(f)]
+        targets = named or missing or (blank if re.search(r"\b(?:open|show|list|see|what|which)\b", message, re.I) else [])
         lines = []
         if not targets:
             lines.append("No unanswered required dropdowns are visible.")
@@ -262,7 +271,7 @@ class ApplicationChat:
             else:
                 detail = "Type a search term to load matches." if field.get("searchable") else "No options loaded."
             lines.append(f"{label} ({status}) — {detail}")
-        if not named:
+        if targets is missing or not targets:
             optional = [f["label"] for f in choices if not f.get("required") and not f.get("value")]
             if optional:
                 lines.append("You can leave these blank — " + ", ".join(optional) + ".")
@@ -288,6 +297,13 @@ class ApplicationChat:
             what = "I’ll upload the approved resume when the page asks for it." if wants_upload(message) else "I’ll pause here if I need you."
             return {"reply": "Opening this application again. " + what}
         return {"reply": reason + " Type “try again” and I will reopen this application."}
+
+    def scroll(self, page, way):
+        page.evaluate("""way => { const jump = Math.round(innerHeight * 0.8);
+            way === 'top' ? scrollTo(0, 0) : way === 'bottom' ? scrollTo(0, document.body.scrollHeight) : scrollBy(0, way === 'up' ? -jump : jump); }""", way)
+        page.wait_for_timeout(300)
+        self.engine._capture_live(page)
+        return {"reply": {"up": "Scrolled up.", "down": "Scrolled down.", "top": "You are at the top of the page.", "bottom": "You are at the bottom of the page."}[way]}
 
     def upload(self, state):
         engine = self.engine
@@ -325,9 +341,72 @@ class ApplicationChat:
             return self.assist(state, "upload my resume", result["reply"])
         return result
 
+    def explain(self, state, fields):
+        """Why the app is waiting, from what the page shows."""
+        shown = {normalize_question(f["label"]) for f in fields if f.get("value")}
+        done = [q for q in state.questions if normalize_question(q) in shown]
+        blank = [q for q in state.questions if q not in done]
+        parts = [f"The page already shows an answer for {', '.join(done)}. Say “that’s correct” to keep it." if done else "",
+                 f"Still blank: {' · '.join(blank)}." if blank else ""]
+        return {"reply": "I’m waiting for you. " + " ".join(part for part in parts if part)}
+
+    def accept(self, state, message, go_on=None):
+        """“That is right, go on” while a question is open: trust what the page shows."""
+        engine = self.engine
+        if go_on is None:
+            go_on = wants_proceed(message) or wants_continue(message) or wants_go_on(message)
+        go_on = go_on and not wants_next_question(message)
+
+        def work(page):
+            if engine.state is not state or state.status != "questions" or engine._stop_event.is_set():
+                raise ValueError("The questions changed. Check the current step.")
+            asked = list(state.questions)
+            found = engine._answered_on_page(page, asked)
+            needed = {f["question"] for f in state.question_fields if f.get("required")}
+            # A question that left the page, such as a part of an employer row that is now filled, is settled.
+            there = {normalize_question(str(field.get("label") or "")) for field in engine._read_easy_apply_fields(page)}
+            left = [q for q in asked if q not in found and normalize_question(q) in there]
+            must = [q for q in left if q in needed]
+            kept = "Kept what the page shows for " + ", ".join(f"{q.strip(' *:?')[:80]}" for q in found) + ". " if found else ""
+            if must or (left and not go_on):
+                if found:
+                    engine._answers.update(found)
+                    engine._set(questions=left, question_id=secrets.token_urlsafe(16),
+                                question_fields=[f for f in state.question_fields if f["question"] in left])
+                return {"reply": kept + ("This is still blank and the employer requires it: " + " · ".join(must) if must
+                                         else "Still blank: " + " · ".join(left) + ". Answer, or say “skip”."), "corrected": False}
+            engine.accept_answers(found, left)
+            return {"reply": kept + ("Left blank because optional: " + ", ".join(left) + ". " if left else "") + "Continuing the application."}
+        return engine.run_on_page(work)
+
+    def operate(self, state, message):
+        """A choice on the page, however the site draws it. Handled here, so the choice never reaches the AI."""
+        engine = self.engine
+        if (BLOCKED.search(message) or QUESTION.search(message) or state.status not in {"paused", "review", "questions"}
+                or state.wall in {"captcha", "2fa", "signin", "signup"}):
+            return None
+
+        def work(page):
+            if engine.state is not state or engine._stop_event.is_set() or engine._resume_event.is_set() or engine._visible_wall(page):
+                return None
+            before = engine._read_easy_apply_fields(page)
+            reply = controls.operate(page, message)
+            if not reply:
+                return None
+            self.pending = None
+            engine.keep_choices(before, engine._read_easy_apply_fields(page))
+            engine._capture_live(page)
+            if state.status == "review":
+                engine._set(review={**state.review, "fields": engine._form_fields(page), "screenshot": ""})
+            return {"reply": reply, "corrected": reply.startswith(("Chose", "Ticked", "Unticked", "Set "))}
+        return engine.run_on_page(work)
+
     def assist(self, state, message, fallback=""):
         """Hand the request to the assistant that can look at the page and work through it."""
         engine = self.engine
+        handled = self.operate(state, message)
+        if handled:
+            return handled
         if (not engine._ai_provider().endswith("_api") or BLOCKED.search(message) or QUESTION.search(message)
                 or state.status not in {"paused", "review", "questions"} or state.wall in {"captcha", "2fa", "signin", "signup"}):
             return {"reply": fallback} if fallback else None
@@ -338,19 +417,63 @@ class ApplicationChat:
             self.pending = None
             before, status = step_signature(page), state.status
             engine._assisting = True
+            place, topic = lessons.system(page), "open" if engine._awaiting_form else "next"
             try:
                 result = Assistant(engine).run(page, "Do what the user asks on this page.", message)
             finally:
                 engine._assisting = False
             moved = step_signature(result["page"]) != before
+            if moved and status == "paused":
+                engine.learn_steps(place, topic, {**result, "done": True})
             if result["changed"] and (state.wall == "chat" or engine._awaiting_form or (moved and status == "review")):
                 if status == "review":
                     engine._set(review={}, questions=[], question_fields=[])
                 engine._resume_paused()
             elif result["changed"] and status == "review":
                 engine._set(review={**engine.state.review, "fields": engine._form_fields(result["page"]), "screenshot": ""})
-            return {"reply": report(result) if result["changed"] or result["ask"] or not fallback else fallback, "assisted": True}
+            return {"reply": report(result) if result["changed"] or result["ask"] or not fallback else fallback, "assisted": True, "corrected": bool(result["changed"])}
         return engine.run_on_page(work, timeout=120)
+
+    def pick(self, state, wanted, remember):
+        """“click on no” with a menu open, or with one unanswered question that offers it. None when no option matches."""
+        engine = self.engine
+
+        def choose(page):
+            if engine.state is not state or engine._stop_event.is_set() or engine._resume_event.is_set() or engine._visible_wall(page):
+                return None
+            snapshot = self.inspect(page)
+            fields = snapshot[3]
+            opened = [i for i, f in enumerate(fields) if f.get("expanded")]
+            if not opened and popups.find(page) is not None:
+                return None  # A popup's own button comes first.
+            choices = [i for i, f in enumerate(fields) if engine._is_choice_field(f)]
+            blank = [i for i in choices if not engine._easy_apply_field_answered(fields[i])]
+            hits = []
+            for group in ([opened] if opened else [blank, [i for i in choices if i not in blank]]):
+                for index in group[:8]:
+                    option = match_option(wanted, engine._read_page_choice_options(page, dict(fields[index])))
+                    if option:
+                        hits.append((index, option))
+                if hits:
+                    break
+            needed = [hit for hit in hits if fields[hit[0]].get("required")]
+            hits = needed if len(needed) == 1 else hits
+            if not hits:
+                option = click_open_option(page, wanted)
+                engine._capture_live(page)
+                return {"reply": f"Chose “{option}”."} if option else None
+            if len(hits) > 1:
+                return {"reply": f"More than one question offers “{hits[0][1]}”. Which one? " + " · ".join(fields[i]["label"] for i, _ in hits)}
+            index, option = hits[0]
+            # Reading the options may have closed the menu.
+            current = self.inspect(page)
+            same = [i for i, f in enumerate(current[3]) if f["label"] == fields[index]["label"]]
+            if len(same) != 1:
+                return None
+            self.pending = None
+            result = self.apply(page, {"label": fields[index]["label"], "value": option, "snapshot": current, "index": same[0]}, remember)
+            return {**result, "reply": f"Chose “{option}” for {fields[index]['label']}."}
+        return engine.run_on_page(choose)
 
     def go_back(self, state):
         engine = self.engine
@@ -397,13 +520,26 @@ class ApplicationChat:
         return {"reply": f"Cleared {label}. I'll leave it blank for this application.", "applied": {"label": label, "value": ""}}
 
     def ask(self, session_id, message="", token="", remember=False):
+        result = self._ask(session_id, message, token, remember)
+        if result.get("applied") or result.get("edits") or result.get("corrected"):
+            self.engine._safe_log("correction")  # Only that it happened, never what was said.
+        return result
+
+    def _ask(self, session_id, message="", token="", remember=False):
         if not self.lock.acquire(blocking=False):
             raise ValueError("Finish the previous request first.")
         try:
             engine = self.engine
+            message = without_opening(message)
             state = engine.state
             if not session_id or session_id != state.session_id:
                 raise ValueError("This application has changed. Refresh the browser panel.")
+            if not token and (kind := track.wants_tracking(message)):
+                # About the user's list of jobs, not about the page that is open.
+                done = {"reply": track.track(message, kind, state.job_id), "action": "refresh_jobs"}
+                if not track.LINK.search(message) and state.status not in {"applied", "error", "stopped"}:
+                    done["reply"] += " This application is still open here. Type “stop the application” to close it."
+                return done
             if not token and wants_fetch(message):
                 if engine._shared_linkedin and state.status not in {"applied", "error", "stopped", "idle"}:
                     return {"reply": "This application is using the LinkedIn window. Finish it or type “stop the application”, then ask me to fetch jobs."}
@@ -431,8 +567,21 @@ class ApplicationChat:
                     return self.release(state, "Clicking Apply on this page." if wants_apply(message) else "Rechecking this page for the application form.")
                 result = engine.run_on_page(recheck)
                 return self.assist(state, message, result["reply"]) if result["reply"].startswith("I don't see an Apply") else result
+            if not token and (way := wants_scroll(message)) and state.status in {"review", "questions", "paused"}:
+                return engine.run_on_page(lambda page: self.scroll(page, way))
             if not token and wants_submit(message):
                 return {"reply": "I can't submit or approve this application. Only you can approve submission."}
+            if (not token and state.status == "questions" and state.questions and not BLOCKED.search(message)
+                    and not wants_wait(message) and not asks(message)):
+                go_on = wants_proceed(message) or wants_continue(message) or wants_go_on(message)
+                # A longer sentence may say more than “that is right”, so the AI reads it when there is one.
+                if go_on or wants_accept(message) and (len(message.split()) < 6 or not engine._ai_provider().endswith("_api")):
+                    return self.accept(state, message)
+            option = "" if token or BLOCKED.search(message) or wants_apply(message) or wants_continue(message) else picks(message)
+            if option and (state.status in {"review", "questions"} or (state.status == "paused" and state.wall in {"wizard", "manual", "chat"})):
+                chosen = self.pick(state, option, remember)
+                if chosen:
+                    return chosen
             if (not token and not BLOCKED.search(message) and (wants_apply(message) or wants_continue(message) or wants_click(message)) and
                     (state.status == "review" or (state.status == "paused" and state.wall in {"wizard", "manual", "chat"}))):
                 def navigate(page):
@@ -609,6 +758,9 @@ class ApplicationChat:
                     return {"reply": "I’m waiting for your answers to " + " · ".join(state.questions)}
                 return {"reply": "Required fields still empty: " + ", ".join(missing) if missing
                         else navigation}
+            if state.status == "questions" and state.questions and asks(message) and re.search(
+                    r"\b(?:need|want|waiting|missing|left|remaining|pending)\b.*\b(?:me|else|more|for|anything)\b|\banything (?:else|left|missing|more)\b|\bwhat(?:['’]?s| is) (?:left|missing|remaining|pending)\b", message, re.I):
+                return self.explain(state, fields)
             asked = mentioned_fields(message, fields)
             if not plans and asked and re.search(r"\b(?:what|which|who|current|show|tell|already)\b", message, re.I):
                 reported = []
@@ -625,9 +777,14 @@ class ApplicationChat:
                     return {"reply": "Complete the required fields before continuing: " + ", ".join(missing)}
                 if state.status == "questions":
                     return {"reply": summary + " Save the answers if the page is still waiting, then continue without approving submission."}
+            if not plans:
+                handled = self.operate(state, message)
+                if handled:
+                    return handled
             if not plans and provider.endswith("_api"):
                 context = {"task": "application_chat", "request": message, "status": state.status, "missing": missing, "navigation": navigation,
-                           "fields": [{"index": i, "label": f["label"], "required": bool(f.get("required")),
+                           "waiting_for": list(state.questions or []) if state.status == "questions" else [],
+                           "fields": [{"index": i, "label": f["label"], "required": bool(f.get("required")), "filled": bool(str(f.get("value") or "").strip()),
                                        "options": f.get("options", [])[:50]}
                                       for i, f in enumerate(fields)]}
                 plan = AIAdapter(provider).complete_json(PROMPT + "\nINPUT:\n" + json.dumps(context))
@@ -646,7 +803,11 @@ class ApplicationChat:
                         if handled:
                             return handled
                     return {"reply": summary}
-                if action == "continue":
+                if action in {"accept", "continue"} and state.status == "questions" and state.questions:
+                    if wants_wait(message) or asks(message):
+                        return self.explain(state, fields)
+                    return self.accept(state, message, go_on=action == "continue")
+                if action in {"accept", "continue"}:
                     if state.status == "paused" and not missing and not re.search(r"\b(?:don['’]?t|do not|stop|wait)\b", message, re.I):
                         return engine.run_on_page(lambda page: self.release(state, "Continuing the application."))
                     return {"reply": summary}
@@ -713,7 +874,9 @@ class ApplicationChat:
             raise ValueError("The form changed. Ask again to preview the current field.")
         field = current[3][proposal["index"]]
         label, value = field["label"], proposal["value"]
-        filled = engine._fill_easy_apply_field_once(page, field, value)
+        if field.get("kind") == "date":
+            value = format_date_value(value, str(field.get("format") or "YYYY-MM-DD")) or value
+        filled = engine._fill_with_lessons(page, field, value)
         engine._capture_live(page)
         if not filled and field.get("managed_choice"):
             raise ValueError(f"I could not confirm the selection for {label}. Check its options in the browser.")
@@ -727,6 +890,10 @@ class ApplicationChat:
         )
         if updated[:3] != current[:3] or not verified:
             raise ValueError("I couldn't verify the edit. Check the live browser before continuing.")
+        if remember:
+            engine.lessons.settled([label])
+        else:
+            engine.note_correction(field, value)
         engine._answers[label] = value
         if remember:
             remember_answers({label: value})

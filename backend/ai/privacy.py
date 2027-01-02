@@ -7,6 +7,7 @@ values back on this computer.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from pathlib import Path
@@ -69,6 +70,26 @@ PAGE_WORDS = CHAT_WORDS | set(
     "message more most myself new nothing off old only onto open options others over own paste pick pop popup position positions pop-up "
     "previous profile quickly refresh reload remove rid row same screen scroll search second seem send short should side site skip small "
     "something somewhere spinner stay switch tab text thing tile time top turn until used using version wait want way website window without".split()
+)
+
+
+# How people talk about getting on with a task. Left out on purpose: numbers, yes and no, and any word that could
+# describe a person or answer a question, such as remote, immediately, single, married or disabled.
+EVERYDAY_WORDS = set(
+    "fine same thing things first last everything something nothing anything own ahead actually accept accepted agreed ahead alright answer answered answering answers anymore appears asked asking asks away basically because "
+    "been being bit bot bro bug came carry cause certain checked checking clicked clicking come comes coming completed confirmed continued "
+    "continuing correctly corrected couldnt didnt doesnt dropdown dude easy either enough entered even ever exactly except fact failed failing "
+    "figure filling final finally finished fixed follow followed following forget forward found further furthermore gave give given goes gone "
+    "gonna good got great guess handle handled happen happened happening hasnt havent hello hey hi hmm hopefully idea ignore incorrect instruction "
+    "isnt ive ill im issue keeps kept kindly know lets listen listening little looked looking looks lot made makes making mate maybe mean means "
+    "mentioned might mistake mostly move moved moves moving much must nope nvm okay ones opened otherwise own part perfect perfectly picked picking "
+    "pls plz pressed pressing probably proceeding properly quick rather read reading really reason repeat repeated repeatedly replied reply request "
+    "rest said saved saying says seems seen selected selecting selection shouldnt showed showing shown shows simple simply since skipped skipping so "
+    "some someone soon sorry sort speed started starting stays stopping straight struggling stupid such suppose supposed sure take taken takes "
+    "talking tapped tells thank thanks theres thats though through told took totally tried tries trouble trying understand understood "
+    "unless useless useful usual usually very via waiting wanna wanted wants wasnt way weird went werent whatever whats whenever whether whole wont "
+    "wondering worked works worry wouldnt wrongly yeah yep yet youre youve already asap automatically anyways anyway both chosen chose choosing choice choices "
+    "leaving left listed marked noticed per pretty reached refused regarding remaining seriously shall stuff them twice why".split()
 )
 
 
@@ -247,6 +268,42 @@ def _resume_request(data: dict, vault: Vault) -> dict:
 FIELD = ("label", "kind", "input_type", "format", "options", "required", "placeholder", "app_has_answer")
 
 
+STATES = {"closed", "already_applied", "submitted", "working", "needs_correction", "asks_if_finished", "all_parts_needed", "wants_resume"}
+CONTROLS = {"text", "textarea", "select", "radio", "checkbox", "checkboxes", "date", "number", "file"}
+
+
+GREETING = re.compile(r"\b(welcome(?: back)?|hello|hi|hey|dear|(?:signed|logged) in as|profile of|application (?:of|for:))[,:!]?\s+(?!to\b)[^.!?]+", re.I)
+
+
+def _page_map(entries: Any, private: set[str], labels: set[str], vault: Vault) -> list[str]:
+    """The page as short lines. Only known kinds of entry pass, so running page text cannot."""
+    lines = []
+    for item in entries if isinstance(entries, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind, mark = item.get("kind"), f"[{item['id']}] " if re.fullmatch(r"[bf]\d{1,3}", str(item.get("id") or "")) else ""
+        raw = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()[:240]
+        where = f" ({item['place']})" if item.get("place") in {"above the screen", "further down"} else ""
+        if kind == "question":
+            about = [str(item.get("control")) if item.get("control") in CONTROLS else "choice", "filled" if item.get("filled") else "empty"]
+            about += [word for word in ("required", "open", "error") if item.get(word) is True]
+            lines.append(f"{mark}Question: {vault.hide(raw)} · {' · '.join(about)}{where}")
+        elif kind == "upload":
+            lines.append(f"Upload box{' for the resume' if item.get('resume') is True else ''}{where}")
+        elif kind == "progress" and re.fullmatch(r"[a-z ]{0,10}\d{1,2} ?(?:of|/) ?\d{1,2}[a-z ]{0,12}", raw, re.I):
+            lines.append(f"Progress: {raw}")
+        elif kind in {"heading", "wording", "error", "button"}:
+            # A greeting may hold a name the app does not know.
+            if kind == "error":
+                # A site may repeat what was typed: “Zelda” is not valid, 85799 is invalid.
+                raw = re.sub(r"[“\"‘][^”\"’]*[”\"’]|\d{3,}|\S+@\S+", REMOVED, raw)
+            raw = GREETING.sub(lambda m: m.group(1) + " " + REMOVED, raw)
+            text = _hide_answers(raw, private - labels, vault) or REMOVED
+            name = {"heading": "Heading", "wording": "Asks", "error": "Error", "button": "Button"}[kind]
+            lines.append(f"{mark}{name}: {text}{' · disabled' if item.get('disabled') is True else ''}{where}")
+    return lines[:160]
+
+
 def _page_request(data: dict, vault: Vault) -> dict:
     details = [item for item in data.get("field_details") or [] if isinstance(item, dict)]
     private = {text.casefold() for key in ("profile", "saved_answers", CURRENT) for text in _values(data.get(key))}
@@ -254,11 +311,10 @@ def _page_request(data: dict, vault: Vault) -> dict:
     clean: dict[str, Any] = {
         "goal": vault.hide(data.get("goal")),
         "url": _url(data.get("url")),
-        "page": _hide_answers(data.get("page"), private, vault),
+        "page_map": _page_map(data.get("page_map"), private, {str(item.get("label") or "").strip().casefold() for item in details}, vault),
+        "page_state": [name for name in data.get("page_state") or [] if name in STATES],
         "jd": data.get("jd") or "",
     }
-    if data.get("problem"):
-        clean["problem"] = _hide_answers(data["problem"], private, vault)
     labels = {str(item.get("label") or "").strip().casefold() for item in details}
     clean["controls"] = [
         _hide_answers(text, private - labels, vault) for text in data.get("controls") or []
@@ -325,17 +381,42 @@ def _assist_request(data: dict, vault: Vault) -> dict:
     request = _chat_request({"request": data.get("request"), "fields": [{"label": item.get("label"), "options": item.get("options")} for item in fields]},
                             vault, captions | PAGE_WORDS)["request"] if data.get("request") else ""
     return {
-        "goal": vault.hide(data.get("goal")), "request": request, "popup": bool(data.get("popup")), "url": page["url"], "page": page["page"],
+        "goal": vault.hide(data.get("goal")), "request": request, "popup": bool(data.get("popup")), "url": page["url"],
+        "page_map": page["page_map"], "page_state": page["page_state"],
         "history": [_hide_answers(text, private, vault) for text in data.get("history") or []],
+        "lessons": [f"Pressing {_hide_answers(item.get('caption'), private, vault)}: " + ("helped before" if item.get("helped") is True else "did nothing before")
+                    for item in data.get("lessons") or [] if isinstance(item, dict)][:8],
         "buttons": shown,
         "fields": [{"id": str(item.get("id")), "filled": bool(item.get("filled")), **_question(item, vault, ("label", "kind", "required"))} for item in fields],
     }
 
 
+def _own_words(vault: Vault) -> set[str]:
+    """Single words that are the user's details or saved answers. They stay hidden even if they are everyday words."""
+    return _one_word_answers() | {word for value in vault.values.values() for word in re.findall(r"[^\W\d_]+", value.casefold())}
+
+
+def _one_word_answers() -> set[str]:
+    return {text.strip().casefold() for text in load_answers().values() if re.fullmatch(r"[^\W\d_]{4,}", text.strip())}
+
+
+def _typo(word: str, everyday: set[str]) -> str:
+    """The everyday word a lower-case slip stands for. That word is sent, never what was typed."""
+    if len(word) < 6 or not word.isalpha() or not word.islower():
+        return ""
+    close = [known for known in difflib.get_close_matches(word, everyday, n=1, cutoff=0.85) if known[0] == word[0] and len(known) >= 6]
+    return close[0] if close else ""
+
+
 def _chat_request(data: dict, vault: Vault, captions: set[str] = frozenset()) -> dict:
     fields = [item for item in data.get("fields") or [] if isinstance(item, dict)]
-    known = CHAT_WORDS | captions | {word for item in fields for word in re.findall(r"[^\W\d_]+", str(item.get("label") or "").casefold())}
+    own = _own_words(vault)
+    everyday = EVERYDAY_WORDS - own
+    known = CHAT_WORDS | everyday | captions | {word for item in fields for word in re.findall(r"[^\W\d_]+", str(item.get("label") or "").casefold())}
     known -= {word for item in fields for option in item.get("options") or [] for word in re.findall(r"[^\W\d_]+", str(option).casefold())} - CHAT_WORDS
+    # “Other” may be the answer to a personal question, even though it is an ordinary word.
+    known -= _one_word_answers()
+    spellings = (known & (CHAT_WORDS | everyday)) - own
     message, start, last, out = str(data.get("request") or ""), None, 0, []
 
     def flush(end: int) -> None:
@@ -351,6 +432,9 @@ def _chat_request(data: dict, vault: Vault, captions: set[str] = frozenset()) ->
         if core in known or not re.search(r"\w", core):
             flush(last)
             out.append(match.group())
+        elif core not in own and (meant := _typo(match.group().strip(".,!?;:\"'()"), spellings)):
+            flush(last)
+            out.append(meant)
         elif start is None:
             start = match.start() + len(match.group()) - len(match.group().lstrip("\"'("))
         last = match.start() + len(match.group().rstrip(".,!?;:\"')"))
@@ -360,7 +444,8 @@ def _chat_request(data: dict, vault: Vault, captions: set[str] = frozenset()) ->
         "status": str(data.get("status") or ""),
         "missing": [vault.hide(text, kinds=CONTACT) for text in data.get("missing") or []],
         "navigation": vault.hide(data.get("navigation")),
-        "fields": [_question(item, vault, ("index", "label", "required", "options")) for item in fields],
+        "waiting_for": [vault.hide(text, kinds=CONTACT) for text in data.get("waiting_for") or []],
+        "fields": [{**_question(item, vault, ("index", "label", "required", "options")), "filled": item.get("filled") is True} for item in fields],
     }
 
 

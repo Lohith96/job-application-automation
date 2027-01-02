@@ -71,6 +71,7 @@ def test_ai_preview_is_session_bound(monkeypatch):
 
     monkeypatch.setattr(AIAdapter, "complete_json", model)
     monkeypatch.setattr(engine.chat, "apply", fake_apply)
+    monkeypatch.setattr(engine.chat, "operate", lambda *args: None)  # This stand-in page has nothing to press.
     result = engine.chat.ask(session, "I moved to Chicago, please fix my location")
     assert result["applied"]["value"] == "Chicago"
     with pytest.raises(ValueError, match="application has changed"):

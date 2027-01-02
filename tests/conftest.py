@@ -54,6 +54,13 @@ def _write_pdf(pdf_path: Path, pages: int) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _no_old_lessons():
+    """What one test teaches the bot must not help or hurt the next."""
+    (TEST_DATA / "lessons.json").unlink(missing_ok=True)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _mock_pdf_conversion(monkeypatch, request):
     module = Path(str(request.node.fspath)).name
     live_word = os.environ.get("JOBSEARCH_LIVE_WORD", "").lower() in {"1", "true", "yes"}
