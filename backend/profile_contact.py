@@ -19,7 +19,7 @@ SAMPLE_CONTACT_VALUES = {
 }
 CONTACT_FIELDS = ("full_name", "email", "phone", "linkedin_url")
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.I)
-PHONE_RE = re.compile(r"(\+?\d[\d\s().-]{8,}\d)")
+PHONE_RE = re.compile(r"((?:\+?\d{1,3}[\s.-]?)?\(\d{3}\)\s?\d[\d\s.-]{5,}\d|\+?\d[\d\s().-]{8,}\d)")
 LINKEDIN_RE = re.compile(r"(https?://)?(www\.)?linkedin\.com/in/[A-Za-z0-9_-]+/?", re.I)
 
 

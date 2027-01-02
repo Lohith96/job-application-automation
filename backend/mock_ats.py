@@ -263,7 +263,7 @@ EASY_APPLY_JOB_HTML = """
     <div id="step-resume" hidden>
       <h3>Resume</h3>
       <p>Select or upload a resume in DOC, DOCX, or PDF format that is less than 2MB</p>
-      <label><input type="radio" name="resume_choice" value="Lohith Resume.docx" checked /> Lohith Resume.docx</label>
+      <label><input type="radio" name="resume_choice" value="Old Resume.docx" checked /> Old Resume.docx</label>
       <label>Upload resume <input id="resume" name="resume" type="file" hidden /></label>
       <p id="uploaded-resume" hidden></p>
       <button id="next-resume" type="button">Next</button>
@@ -338,7 +338,7 @@ EASY_APPLY_JOB_HTML = """
       const file = document.getElementById('resume').files[0];
       const data = new FormData();
       if (file) data.append('resume', file);
-      data.append('selected', file ? file.name : 'Lohith Resume.docx');
+      data.append('selected', file ? file.name : 'Old Resume.docx');
       fetch('/easy-apply-resume', { method: 'POST', body: data });
       show('step-questions', 3);
     };

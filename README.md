@@ -5,9 +5,18 @@ Local web application for a one-page `.docx` resume workflow:
 1. Fetch LinkedIn Page 1 jobs for a keyword search.
 2. Pre-filter and score each posting against the uploaded resume.
 3. Review the JD beside the resume, tailor bullets/skills in place, and keep the file to one page.
-4. Save `Lohith_resume_{company}_{role}.docx` and optionally apply with Playwright.
+4. Save `{FirstName}_resume_{company}_{role}.docx` and optionally apply with Playwright.
 
 The uploaded `.docx` is the only resume source of truth. There is no separate master experience bank.
+
+## Get the app
+
+```bash
+git clone https://github.com/Lohith96/job-application-automation.git
+cd job-application-automation
+```
+
+Each person runs their own copy on their own computer, with their own LinkedIn sign-in, AI key and resume. Nothing is shared between copies. File names, the first search and contact details come from the resume you upload and your Settings.
 
 ## Requirements
 
@@ -82,6 +91,7 @@ python -m backend
 
 1. Fill contact info, work authorization, salary expectations, and relocation preferences in Settings. `profile.example.json` is only a sample. `start.sh` / `start.bat` create an empty `profile.json` if it is missing, and Apply does not fill the sample contact values.
 2. Optionally copy `.env.example` to `.env` and add API keys.
+   Without an AI key the app still fetches jobs and fills saved answers, but it can't tailor resumes or answer new questions by itself.
 3. Open the UI and upload your existing 1-page `.docx` resume. Do not commit a personal resume; `*.docx` is gitignored except `fixtures/sample_resume.docx`.
 
 ## Using the app
@@ -107,7 +117,7 @@ python -m backend
 - After tailoring, **Suggested resume points** lists full job-description resume bullets, not short skill-line rewrites. Duplicate points are dropped. A separate group, **Additional JD-specific points — include if you have hands-on experience**, holds JD tools that are not already on the resume. Those tools are not added unless you select or drag one. Edit a point if you want to change the wording, then select it or drag it onto the resume preview to add or replace a line. Each card says where the point goes, the preview highlights that line, and selecting a point keeps the page on the suggestions. Click **Edit** on a preview line, including Professional Experience bullets, to change that text. Saving updates the tailored Word file and the formatted preview, keeps the existing formatting, and rechecks the one-page limit. Drag a bullet off the resume to remove it. The formatted preview updates after every drop. If the preview goes over one page, Studio says so on that preview so you can drag points off until it fits.
 - Use **Suggest a change** when you want to describe a correction yourself.
 - After every tailor, revision, or keep/replace pass, Word or LibreOffice renders a PDF and the app enforces a strict 1-page result, shortening the longest modified bullets if needed. The review page shows that formatted page as an image, and **Open formatted PDF** opens the PDF itself. The app edits the `.docx` itself; Word is used only for that page check and optional PDF export.
-- **Approve Resume and save PDF** writes `~/Documents/jobs/Lohith_resume_{company}_{role}.docx` and the matching PDF to the local output folder.
+- **Approve Resume and save PDF** writes `~/Documents/jobs/{FirstName}_resume_{company}_{role}.docx` and the matching PDF to the local output folder.
 
 ### AI providers
 

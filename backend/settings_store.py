@@ -16,7 +16,7 @@ from .profile_contact import is_sample_contact_value
 load_dotenv(ROOT / ".env")
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "keywords": "Senior Cloud Engineer",
+    "keywords": "",
     "location": "United States",
     "time_filter": "24h",
     "job_type": "F",
@@ -26,7 +26,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "anthropic_model": "claude-haiku-5-5",
     "xai_model": "grok-4.3",
     "output_dir": "~/Documents/jobs",
-    "resume_filename_prefix": "Lohith_resume",
+    "resume_filename_prefix": "",
+    "uploaded_resume_name": "",
     "save_pdf": True,
     "hide_filtered": True,
     "min_fit_score": 0,

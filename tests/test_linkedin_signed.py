@@ -465,7 +465,7 @@ def test_later_pages_of_the_search_can_be_fetched(monkeypatch):
     monkeypatch.setattr("backend.main.SESSION", FakeSession())
     client = TestClient(app)
     for number in (1, 2, 3):
-        result = client.post("/api/jobs/fetch", json={"page": number, "fetch_details": False}).json()
+        result = client.post("/api/jobs/fetch", json={"keywords": "SRE", "page": number, "fetch_details": False}).json()
         assert result["page"] == number and result["page1_count"] == (1 if number < 3 else 0)
     assert asked == [1, 2, 3]
     assert get_job("4600000001")["search_rank"] == 1 and get_job("4600000002")["search_rank"] == 26

@@ -86,6 +86,11 @@ SKILL_HINTS = [
 ]
 
 
+CLOUD_RESUME = {"aws", "azure", "gcp", "kubernetes", "terraform", "devops", "devsecops", "sre", "docker"}
+_TITLE_FILLER = {"senior", "sr", "junior", "jr", "lead", "staff", "principal", "ii", "iii", "iv", "the", "and", "of", "for", "in", "to", "or", "with",
+                 "remote", "hybrid", "onsite", "full", "part", "time", "contract", "us", "usa"}
+
+
 def extract_resume_skills(parsed: ParsedResume) -> set[str]:
     blob = parsed.full_text.lower()
     found = set()
@@ -156,14 +161,21 @@ def score_fit(parsed: ParsedResume, role: str, jd: str) -> tuple[float, list[str
 
     title_score = 0.0
     title_hits = []
-    for word in ("cloud", "devops", "devsecops", "platform", "sre", "infrastructure", "aws", "kubernetes"):
-        if word in role_n:
-            title_hits.append(word)
-    if title_hits:
+    if len(resume_skills & CLOUD_RESUME) >= 2:
+        for word in ("cloud", "devops", "devsecops", "platform", "sre", "infrastructure", "aws", "kubernetes"):
+            if word in role_n:
+                title_hits.append(word)
         title_score = min(25.0, 8.0 * len(title_hits))
+    else:
+        # Any other line of work: how many words of this title the resume itself uses.
+        asked = [w for w in dict.fromkeys(re.findall(r"[a-z0-9+#]{2,}", role_n)) if w not in _TITLE_FILLER]
+        known = set(re.findall(r"[a-z0-9+#]{2,}", parsed.full_text.lower()))
+        title_hits = [w for w in asked if w in known or f"{w}s" in known or w.rstrip("s") in known]
+        title_score = 25.0 * len(title_hits) / len(asked) if asked else 0.0
+    if title_hits:
         reasons.append("Title alignment: " + ", ".join(title_hits))
     else:
-        reasons.append("Title is only loosely related to cloud/DevOps")
+        reasons.append("Title is only loosely related to your resume")
 
     senior_score = 10.0 if re.search(r"\b(senior|sr\.?|lead|staff)\b", role_n) else 4.0
     if senior_score >= 10:

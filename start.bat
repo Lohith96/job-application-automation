@@ -8,6 +8,12 @@ if errorlevel 1 (
   exit /b 1
 )
 
+where npm >nul 2>nul
+if errorlevel 1 (
+  echo Node.js 18 or newer is required. Install it from https://nodejs.org, then run start.bat again.
+  exit /b 1
+)
+
 if exist .venv\Scripts\python.exe (
   .venv\Scripts\python.exe -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
   if errorlevel 1 (
@@ -30,11 +36,11 @@ if not exist .env if exist .env.example copy .env.example .env
 
 if not exist frontend\node_modules (
   pushd frontend
-  npm install
+  call npm install
   popd
 )
 pushd frontend
-npm run build
+call npm run build
 popd
 
 if "%HOST%"=="" set HOST=127.0.0.1

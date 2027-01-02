@@ -89,7 +89,7 @@ def test_resume_upload_tailor_approve_and_filename(fixture_resume, tmp_path):
     assert approved.status_code == 200, approved.text
     saved = Path(approved.json()["saved_resume_path"])
     assert saved.exists()
-    assert saved.name == "Lohith_resume_Early_Warning_Senior_Cloud_Engineer.docx"
+    assert saved.name == "Alex_resume_Early_Warning_Senior_Cloud_Engineer.docx"
     assert saved.parent == tmp_path / "jobs"
     assert approved.json()["formatting"]["identical_formatting"] is True
     assert Path(approved.json()["saved_pdf_path"]).exists()

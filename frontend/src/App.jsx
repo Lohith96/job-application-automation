@@ -933,6 +933,7 @@ export default function App() {
                   Keywords
                   <input
                     value={config.keywords}
+                    placeholder="Job title, for example Nurse Manager"
                     onChange={(e) => setConfig({ ...config, keywords: e.target.value })}
                   />
                 </label>
@@ -1663,6 +1664,7 @@ export default function App() {
                 Filename prefix
                 <input
                   value={config.resume_filename_prefix}
+                  placeholder="Empty uses your first name"
                   onChange={(e) => setConfig({ ...config, resume_filename_prefix: e.target.value })}
                 />
               </label>
