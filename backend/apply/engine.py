@@ -3903,8 +3903,12 @@ class ApplyEngine:
         # A partial match in a filtered component menu can change the answer.
         if field.get("managed_choice") and not address_key(field.get("label", "")):
             # Veteran, disability and race menus show every choice at once, so a reworded one is safe to match.
-            return self._listed_option(answer, options) or (reuse.fit(answer, options) if questions.named_by_options(options) else "")
+            plain = reuse.clearer(field.get("label", ""), answer, self._usable_saved_answers())
+            return next((pick for said in (answer, plain) if said and (pick := self._listed_option(said, options) or (
+                reuse.fit(said, options) if questions.named_by_options(options) else ""))), "")
         mapped = choose_option(answer, options)
+        if not mapped and (plain := reuse.clearer(field.get("label", ""), answer, self._usable_saved_answers())):
+            mapped = choose_option(plain, options)
         if mapped:
             return mapped
         return self._ask_model_for_choice(field, answer, options)
@@ -4119,7 +4123,8 @@ class ApplyEngine:
             return value
         if is_country_label(field.get("label", "")):
             return country_option(value, options)
-        return self._listed_option(value, options) or choose_option(value, options) or ""
+        plain = reuse.clearer(field.get("label", ""), value, self._usable_saved_answers())
+        return self._listed_option(value, options) or choose_option(value, options) or (choose_option(plain, options) if plain else "") or ""
 
     def _place_picker(self, page: Page, field: dict[str, Any]) -> Any | None:
         """A location box that only counts once one of its suggestions is clicked (Lever)."""

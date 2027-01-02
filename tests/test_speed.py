@@ -97,11 +97,11 @@ def test_hispanic_asked_in_two_words_follows_the_saved_answer():
 def test_facts_that_follow_from_saved_answers():
     from backend.apply.questions import agreement
     from backend.apply.reuse import plain_fact
-    saved = {"are you willing to relocate": "Yes", "do you currently have, or are you able to obtain a dod security clearance": "No", "salary expectations": "185,000.00"}
+    saved = {"are you willing to relocate": "Yes", "do you currently have, or are you able to obtain a dod security clearance": "No", "salary expectations": "140,000.00"}
     assert plain_fact("Are you open to relocation?", saved) == "Yes"
     assert plain_fact("Do you have an active security clearance?", saved) == "No"
     assert plain_fact("What level of security clearance do you currently hold?", saved) == "No security clearance"
-    assert plain_fact("What are your current salary requirements?", saved) == "185,000.00"
+    assert plain_fact("What are your current salary requirements?", saved) == "140,000.00"
     for text in ("Are you able to obtain a security clearance?", "What is your current salary?", "Are you open to relocating at your own expense?"):
         assert plain_fact(text, saved) == "", text
     assert plain_fact("Do you have an active security clearance?", {"are you able to obtain a security clearance": "No"}) == ""

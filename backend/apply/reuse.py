@@ -161,11 +161,23 @@ def disagreeing(question, answer, saved):
     return [old for old, value in saved.items() if topic(old) == name and compatible(question, old) and not same_answer(name, str(value), str(answer))]
 
 
+_UNCLEAR = re.compile(r"\bor\b.*\b(?:not (?:like|wish|want)|prefer not|rather not|decline)\b", re.I)
+
+
+def clearer(question, answer, saved):
+    """The user's plain answer to the same question, when the one at hand also says “or I would rather not say”."""
+    if not _UNCLEAR.search(str(answer)) or topic(question) not in {"veteran", "disability"}:
+        return ""
+    match = saved_match(question, saved)
+    return match[1] if match and not _UNCLEAR.search(match[1]) and same_answer(topic(question), match[1], answer) else ""
+
+
 def saved_match(question, saved):
     """The answer to an equivalent saved question. Nothing when saved answers disagree."""
     question = core(question)
     found = [(old, answer.strip()) for old, answer in saved.items() if re.search(r"\w", answer) and same_question(question, old, answer)]  # A lone “-” is not an answer.
-    found.sort(key=lambda pair: len(pair[0]))  # “Veteran status” is a plainer source than a page of survey text.
+    # A clear answer comes before “no, or I would rather not say”. Then, “Veteran status” is a plainer source than a page of survey text.
+    found.sort(key=lambda pair: (bool(_UNCLEAR.search(pair[1])), len(pair[0])))
     agree = all(same_answer(topic(question), answer, found[0][1]) for _, answer in found)
     return found[0] if found and agree else None
 
