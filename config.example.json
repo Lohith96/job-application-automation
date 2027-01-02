@@ -1,5 +1,5 @@
 {
-  "keywords": "Senior Cloud Engineer",
+  "keywords": "",
   "location": "United States",
   "time_filter": "24h",
   "job_type": "F",
@@ -9,7 +9,7 @@
   "anthropic_model": "claude-haiku-5-5",
   "xai_model": "grok-4.3",
   "output_dir": "~/Documents/jobs",
-  "resume_filename_prefix": "Lohith_resume",
+  "resume_filename_prefix": "",
   "save_pdf": true,
   "hide_filtered": true,
   "min_fit_score": 0,

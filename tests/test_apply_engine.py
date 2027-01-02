@@ -173,7 +173,7 @@ def test_easy_apply_url_and_contact_mapping():
     ENGINE._answers.pop("Mark job as a top choice", None)
     required_box = {**optional_box, "required": True, "optional": False}
     assert not ENGINE._optional_choice_can_stay(required_box)
-    assert ENGINE._resume_choice_field({"label": "Casey Resume.docx", "options": []})
+    assert ENGINE._resume_choice_field({"label": "Old Resume.docx", "options": []})
     assert not ENGINE._resume_choice_field({"label": "Are you a U.S. Citizen or Green Card Holder?", "options": ["Yes", "No"]})
     ENGINE._answers[citizen_question] = "no"
     assert ENGINE._saved_answer_differs(

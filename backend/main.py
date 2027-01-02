@@ -42,13 +42,15 @@ from .db import (
     upsert_job,
     utcnow,
 )
-from .filenames import resume_filename
+from .apply.employment import jobs_from_resume
+from .filenames import name_in_file, name_prefix, resume_filename
 from .linkedin_client import LinkedInClient, LinkedInError, LinkedInRateLimited, jd_is_complete, stub_jd
 from .linkedin_signed import LinkedInBusy, SESSION, LinkedInLoginRequired
 from .paths import DATA_DIR, FRONTEND_DIST, ensure_data_dirs
 from .pdf_pages import PdfRenderError, convert_docx_to_pdf, count_pdf_pages, render_pdf_preview
 from .resume_docx import compare_formatting, parse_resume
 from .scoring import evaluate_job
+from .profile_contact import contact_from_resume, usable_contact_value
 from .settings_store import (
     env_keys,
     load_config,
@@ -257,6 +259,22 @@ def put_profile(body: ProfileUpdate) -> dict[str, Any]:
     return save_profile(body.data)
 
 
+def _learn_from_resume(path: Path, text: str, filename: str) -> None:
+    """A new user's own details and latest job title fill the settings they left empty. Nothing already set changes."""
+    profile = load_profile()
+    missing = {field: value for field, value in contact_from_resume(str(path)).items()
+               if not usable_contact_value(field, profile.get(field))}
+    if missing:
+        save_profile(missing)
+    update = {"uploaded_resume_name": filename}
+    if not str(load_config().get("keywords") or "").strip():
+        jobs = jobs_from_resume(text)
+        latest = next((job for job in jobs if not job.end), jobs[0] if jobs else None)
+        if latest and latest.title:
+            update["keywords"] = latest.title
+    save_config(update)
+
+
 @app.post("/api/resume/upload")
 async def upload_resume(file: UploadFile = File(...)) -> dict[str, Any]:
     if not file.filename or not file.filename.lower().endswith(".docx"):
@@ -269,6 +287,7 @@ async def upload_resume(file: UploadFile = File(...)) -> dict[str, Any]:
     if not parsed.slots:
         raise HTTPException(400, "Could not find resume bullet or skill slots in the .docx")
     set_current_resume(dest)
+    _learn_from_resume(dest, parsed.full_text, file.filename)
     pdf = convert_docx_to_pdf(dest, DATA_DIR / "pdfs" / "base_resume.pdf")
     from .pdf_pages import count_pdf_pages
 
@@ -327,7 +346,9 @@ def linkedin_resume() -> dict[str, Any]:
 @app.post("/api/jobs/fetch")
 def fetch_jobs(body: FetchRequest) -> dict[str, Any]:
     cfg = load_config()
-    keywords = body.keywords or cfg.get("keywords") or "Senior Cloud Engineer"
+    keywords = str(body.keywords or cfg.get("keywords") or "").strip()
+    if not keywords:
+        raise HTTPException(400, "Type the job title to search for, or upload your resume to use your latest one.")
     location = body.location or cfg.get("location") or "United States"
     time_filter = body.time_filter or cfg.get("time_filter") or "24h"
     try:
@@ -873,8 +894,11 @@ def approve_resume(job_id: str) -> dict[str, Any]:
             f"This resume is {pages} pages. Drag points off the resume until the preview fits on one page.",
         )
     cfg = load_config()
+    prefix = str(cfg.get("resume_filename_prefix") or "").strip() or name_prefix(
+        usable_contact_value("full_name", load_profile().get("full_name")), parse_resume(current_resume_path()).name,
+        name_in_file(cfg.get("uploaded_resume_name") or ""))
     filename = resume_filename(
-        str(cfg.get("resume_filename_prefix") or "Lohith_resume"),
+        prefix,
         job["company"],
         job["role"],
         ".docx",
@@ -884,7 +908,7 @@ def approve_resume(job_id: str) -> dict[str, Any]:
     pdf_dest = ""
     if cfg.get("save_pdf", True):
         pdf_name = resume_filename(
-            str(cfg.get("resume_filename_prefix") or "Lohith_resume"),
+            prefix,
             job["company"],
             job["role"],
             ".pdf",

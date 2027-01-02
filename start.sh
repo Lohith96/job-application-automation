@@ -23,6 +23,11 @@ PYTHON="$(pick_python)" || {
 
 echo "Using $($PYTHON -c 'import sys; print(sys.executable + " (" + sys.version.split()[0] + ")")')"
 
+if ! command -v npm >/dev/null 2>&1; then
+  echo "Node.js 18 or newer is required. Install it from https://nodejs.org, then rerun ./start.sh" >&2
+  exit 1
+fi
+
 if [[ -d .venv ]]; then
   if [[ ! -x .venv/bin/python ]] || ! .venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
     echo "Recreating the virtualenv because the existing one is unusable."

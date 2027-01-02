@@ -22,8 +22,23 @@ def sanitize_component(value: str, fallback: str = "unknown", max_len: int = 60)
     return text[:max_len]
 
 
+def name_prefix(*names: str) -> str:
+    """“Ann Lee” saves files as “Ann_resume_…”. The first name that is filled in counts."""
+    for name in names:
+        first = sanitize_component((str(name or "").split() or [""])[0], fallback="", max_len=30)
+        if first:
+            return f"{first.capitalize() if first.isupper() or first.islower() else first}_resume"
+    return "My_resume"
+
+
+def name_in_file(filename: str) -> str:
+    """“Ann_Lee-Resume (2).docx” names Ann. Empty when the file is only called “resume”."""
+    words = re.findall(r"[^\W\d_]{2,}", re.sub(r"\.[A-Za-z]{2,5}$", "", str(filename or "")))
+    return next((w for w in words if w.lower() not in {"my", "the", "resume", "résumé", "cv", "final", "updated", "new", "copy", "base", "latest", "version", "curriculum", "vitae", "sample"}), "")
+
+
 def resume_filename(prefix: str, company: str, role: str, ext: str = ".docx") -> str:
-    safe_prefix = sanitize_component(prefix, fallback="Lohith_resume", max_len=40)
+    safe_prefix = sanitize_component(prefix, fallback="My_resume", max_len=40)
     safe_company = sanitize_component(company, fallback="Company")
     safe_role = sanitize_component(role, fallback="Role")
     if not ext.startswith("."):

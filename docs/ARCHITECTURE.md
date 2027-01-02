@@ -43,7 +43,7 @@ Job Search Studio is a local app. The React UI talks to FastAPI. FastAPI fetches
 | `backend/pdf_pages.py` | Convert `.docx` to PDF with Word or LibreOffice and count pages. Tests mock this conversion. |
 | `backend/suggestions.py` | Resume suggestion helpers used by the review page. |
 | `backend/ats_gaps.py` | JD keyword gaps versus the resume. |
-| `backend/filenames.py` | Output names such as `Lohith_resume_{company}_{role}.docx`. |
+| `backend/filenames.py` | Output names such as `{FirstName}_resume_{company}_{role}.docx`. |
 | `backend/profile_contact.py` | Contact fields taken from the resume for Apply, without sample profile values. |
 | `backend/mock_ats.py` | Local mock application pages used by tests. |
 | `backend/ai/payload.py` | Prompt text, payload builders, and JSON extraction. |
