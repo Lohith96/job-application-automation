@@ -12,7 +12,7 @@ def form(monkeypatch):
     engine = ApplyEngine()
     engine._answers = {"Country":"United States", "City":"Boston"}
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         yield engine, browser.new_page()

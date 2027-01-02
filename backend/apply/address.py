@@ -2,7 +2,7 @@
 import re
 from playwright.sync_api import Error as BrowserError
 
-from .questions import CHOSEN_JS, PHONE_CODE, PHONE_CODE_JS, unnamed
+from .questions import CHOSEN_JS, PHONE_CODE, PHONE_CODE_JS, is_phone_code, unnamed
 
 
 def address_key(label):
@@ -12,13 +12,20 @@ def address_key(label):
         ("address2", r"(?:street )?address ?(?:line ?)?2|apt|apartment|suite"),
         ("address", r"(?:street )?address(?: ?(?:line ?)?1)?|street"),
         ("city", r"city(?: town)?|town"),
-        ("postal", r"(?:zip )?postal(?: code)?|zip(?: code)?|postcode"),
+        ("postal", r"(?:zip )?(?:code )?postal(?: code)?(?: zip(?: code)?)?|zip(?: code)?|postcode(?: zip)?"),
         ("state", r"state(?: (?:or )?(?:province|region))*|province"),
         ("country", r"country(?: region)?"),
     ):
         if re.fullmatch(pattern, text):
             return key
     return ""
+
+
+def asks_postal(label):
+    """“Please provide the zip code of your current, permanent address.” is the postal code box, worded as a sentence."""
+    return bool(re.fullmatch(r"(?:please )?(?:provide|enter|list|share|what is|what's) (?:the |your )?(?:(?:current|home|residential) )?(?:zip|postal)(?:/postal)?(?: ?code)?"
+                             r"(?: (?:of|for|where) (?:your (?:(?:current|permanent|home|primary|residential)[, ]+(?:and |or )?)*(?:address|residence|home)|you (?:currently )?(?:live|reside)))?",
+                             re.sub(r"\s+", " ", str(label or "")).strip(" *:?.").lower()))
 
 
 # A menu whose caption is only written near it. Returns that caption and what the closed menu shows.
@@ -201,7 +208,7 @@ def _region(page, key):
 
 
 def is_country_label(label):
-    return address_key(label) == "country" or label == PHONE_CODE or label.strip(" *:").casefold() == "country of residence"
+    return address_key(label) == "country" or is_phone_code(label) or label.strip(" *:").casefold() == "country of residence"
 
 
 def country_name(value):
@@ -222,7 +229,7 @@ def choice_matches(field, value):
     wanted = str(value or "").strip()
     if not wanted or field.get("expanded") or field.get("disabled") or not current:
         return False
-    if field.get("label") == PHONE_CODE and re.fullmatch(r"\+\d+", current) and (code := re.search(r"\+\d+(?=\)?$)", wanted)):
+    if is_phone_code(field.get("label")) and re.fullmatch(r"\+\d+", current) and (code := re.search(r"\+\d+(?=\)?$)", wanted)):
         return code[0] == current  # The closed menu shows only +1.
     if is_country_label(field.get("label", "")):
         return country_name(current) == country_name(wanted)
@@ -342,6 +349,68 @@ OWNED_OPTIONS = r"""function() {
 }"""
 
 
+def _open_for_real(client, page, node):
+    """Some menus ignore a scripted press and open only for the mouse. Waiting on them cost seconds for every question."""
+    page.wait_for_timeout(50)
+    at = _node_call(client, node, """function() {
+        if (!this.isConnected || !this.matches('[role=combobox]') || this.getAttribute('aria-expanded') !== 'false' || window.top !== window) return null;
+        this.scrollIntoView({block:'center', behavior:'instant'});
+        const box = this.closest('.select__value-container') || this, r = box.getBoundingClientRect();
+        const x = r.x + Math.min(r.width / 2, 40), y = r.y + r.height / 2;
+        let hit = document.elementFromPoint(x, y);
+        while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint(x, y) && hit.shadowRoot.elementFromPoint(x, y) !== hit) hit = hit.shadowRoot.elementFromPoint(x, y);
+        return hit && (box.contains(hit) || hit.contains(box)) ? [x, y] : null;
+    }""")
+    if at:
+        page.mouse.click(at[0], at[1])
+
+
+def place_option(value, options, near=()):
+    """The one line such as “89101, Las Vegas, Washoe, NV” for a saved ZIP code or city. Empty unless it is certain."""
+    parts = lambda option: [part.strip().casefold() for part in str(option).split(",")]
+    hits = [option for option in options if len(parts(option)) > 1 and parts(option)[0] == str(value).strip().casefold()]
+    close = [option for option in hits if all(str(word).strip().casefold() in parts(option) for word in near if str(word).strip())]
+    return close[0] if len(close) == 1 else ""
+
+
+def pick_place(page, field, value, near=()):
+    """Type a saved ZIP code or city into a menu of places, and choose the line that matches the rest of the address."""
+    client, node = page.context.new_cdp_session(page), field["address_node"]
+    try:
+        focused = _node_call(client, node, """function() {
+            if (!this.isConnected || !this.matches('input:not([readonly])') || this.disabled) return false;
+            this.focus(); this.select(); return this.getRootNode().activeElement === this;
+        }""")
+        if not focused:
+            return False
+        page.keyboard.insert_text(str(value))
+        for turn in range(16):
+            page.wait_for_timeout(150)
+            option = place_option(value, _node_call(client, node, OWNED_OPTIONS) or [], near)
+            at = option and _node_call(client, node, r"""function(wanted) {
+                const clean = e => (e.innerText || '').replace(/\s+/g, ' ').trim();
+                for (const id of (this.getAttribute('aria-controls') || this.getAttribute('aria-owns') || '').split(/\s+/)) {
+                    const item = [...(document.getElementById(id)?.querySelectorAll('[role=option]') || [])].find(e => clean(e) === wanted);
+                    if (!item) continue;
+                    item.scrollIntoView({block:'nearest', behavior:'instant'});
+                    const r = item.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+                    return item.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+                }
+                return null;
+            }""", option)
+            if at:
+                page.mouse.click(*at)
+                page.wait_for_timeout(600)  # The site now fills the city, state and county itself.
+                shown = _unique_choice(page, field["label"], node) or _unique_choice(page, field["label"])
+                return str((shown or {}).get("value") or "").split(",")[0].strip().casefold() == str(value).strip().casefold()
+        _node_call(client, node, "function(typed) { if (this.value === typed) { this.value = ''; this.dispatchEvent(new Event('input', {bubbles:true})); } this.blur(); }", str(value))
+        return False
+    except BrowserError:
+        return False
+    finally:
+        client.detach()
+
+
 def choice_options(page, field, hint=""):
     """Open a choice control, read the portal options, then close it."""
     label = str((field or {}).get("label") or "")
@@ -374,8 +443,9 @@ def choice_options(page, field, hint=""):
             nested = _read_select_options(client, current["address_node"])
             return nested
         options = []
+        _open_for_real(client, page, current["address_node"])
         for attempt in range(16):
-            page.wait_for_timeout(120)
+            page.wait_for_timeout(120 if attempt else 40)
             options = _node_call(client, current["address_node"], OWNED_OPTIONS)
             if options is None:
                 nodes = client.send("Accessibility.getFullAXTree")["nodes"]
@@ -467,8 +537,9 @@ def _choose(page, field, value):
         if not outcome:
             return False
         if outcome != "selected":
+            _open_for_real(client, page, field["address_node"])
             for attempt in range(24):
-                page.wait_for_timeout(150)
+                page.wait_for_timeout(150 if attempt else 50)
                 nodes = client.send("Accessibility.getFullAXTree")["nodes"]
                 options = [n for n in nodes if not n.get("ignored") and n.get("backendDOMNodeId")
                            and n["role"]["value"] in {"option", "menuitem", "listboxoption"}

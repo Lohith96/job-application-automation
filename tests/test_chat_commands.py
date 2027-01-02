@@ -39,7 +39,7 @@ def chat(browser, monkeypatch):
     engine._page = page
     monkeypatch.setattr(engine, "run_on_page", lambda fn, timeout=30: fn(page))
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "openai_api")
     monkeypatch.setattr(AIAdapter, "complete_json", lambda self, prompt: pytest.fail("this request does not need the AI"))
     engine._set(status="paused", wall="wizard", job_id="chat", message="The site did not move on.")

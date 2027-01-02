@@ -55,7 +55,7 @@ def apply_to(monkeypatch, fixture_resume):
     monkeypatch.setattr(engine_module, "load_apply_profile", lambda path="": dict(PROFILE))
     monkeypatch.setattr(engine_module, "remembered_answer", lambda label: "")
     monkeypatch.setattr(engine, "_ai_provider", lambda: "paste")
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
 

@@ -18,6 +18,7 @@ _QUALIFIER = re.compile(r"\b(any employer|current employer|c2c|corp|citizens?|gr
                         r"|days?|months?|monthly|annual|bonus|total compensation|current|previous|last|minimum|maximum)\b")
 _COUNTRIES = {"us": r"united states(?: of america)?|\bu\.?s\.?a?\b\.?", "canada": r"\bcanada\b", "uk": r"united kingdom|\bu\.?k\.?\b",
               "india": r"\bindia\b", "australia": r"\baustralia\b", "germany": r"\bgermany\b", "ireland": r"\bireland\b", "eu": r"european union|\beu\b"}
+_COUNTRIES_US = re.compile(r"(?:the )?(?:united states(?: of america)?|u\.?s\.?a?\.?)", re.I)
 # True for one employer or office only, so an old answer may be wrong here.
 _EMPLOYER = re.compile(
     r"\b(?:hear(?:d)? about|why (?:are|do|would)|cover letter|previously (?:been )?(?:employed|worked)|ever (?:been )?(?:employed|worked)"
@@ -25,6 +26,10 @@ _EMPLOYER = re.compile(
     r"|headquarters|located|based in|signature|top choice)\b")
 _DECLINE = re.compile(r"\b(?:decline|prefer not|(?:do not|don't) (?:wish|want)|choose not|rather not)\b")
 _SAME = {"male": "man", "man": "male", "female": "woman", "woman": "female"}
+
+
+def same_word(one, other):
+    return _SAME.get(str(one).strip().lower()) == str(other).strip().lower()
 
 
 def _text(question):
@@ -39,7 +44,7 @@ def topic(question):
         return "authorized"
     if re.search(r"\bwork authori[sz]ation\b", text):
         return "authorization status"
-    if re.search(r"\b(?:date|signature|name)\b", text):
+    if re.search(r"\b(?:date|signature|name)\b", text) and not official_form(question):
         return ""
     if re.search(r"\btransgender|sexual orientation|pronouns?\b", text):
         return "other identity"
@@ -47,7 +52,7 @@ def topic(question):
         return "veteran"
     if re.search(r"\bdisabilit(?:y|ies)\b|\bdisabled\b", text):
         return "accommodation" if "accommodat" in text else "disability"
-    if re.search(r"\b(?:are|do) you\b.*\b(?:hispanic|latin[ox@])", text):
+    if re.search(r"\b(?:are|do) you\b.*\b(?:hispanic|latin[ox@])", text) or re.fullmatch(r"\W*hispanic\W*(?:(?:or|and)\W*)?(?:latin[oaxe@/]+)?(?: (?:ethnicity|origin|status))?\W*", text):
         return "hispanic"
     if re.search(r"\b(?:race|racial|ethnicity|ethnic)\b", text):
         return "race"
@@ -85,15 +90,27 @@ def _countries(text):
     return {name for name, pattern in _COUNTRIES.items() if re.search(pattern, text)} or {"us"}
 
 
+def official_form(question):
+    """The government's self-identification page. Its pages of “not” and “or” around the question change nothing."""
+    return len(str(question)) > 200 and bool(re.search(r"substantially limits|protected veterans?\b|paperwork reduction act|self-identif", _text(question)))
+
+
+def _place_of_work(text):
+    """“In the country associated with the location(s) listed on this job posting” says no more than “in the country of this job”."""
+    return re.sub(r"\b(?:in|for) the country (?:(?:where|in which|associated with|of)\b[^?.,;]*\b(?:this|the) (?:role|job|position)(?:'s)?(?: posting)?(?: (?:is|will be))?(?: (?:based|located|listed))?)", "in the country of hire", text)
+
+
 def reusable(question):
     """False when an answer only holds for the exact question it was given to."""
-    text = _text(question)
+    text = _place_of_work(_text(question)) if topic(question) in {"sponsorship", "authorized"} else _text(question)
     return bool(text) and not agreement(question) and not _EMPLOYER.search(text)
 
 
 def compatible(new, old, answer=""):
     """No detail in either question that would let the same answer mean something else."""
     a, b = _text(new), _text(old)
+    if topic(new) == topic(old) in {"veteran", "disability"} and official_form(new):
+        return True
     if not reusable(new) or not reusable(old) or topic(new) != topic(old):
         return False
     if bool(_NEGATIVE.search(a)) != bool(_NEGATIVE.search(b)) or _countries(a) != _countries(b):
@@ -118,6 +135,8 @@ def same_question(new, old, answer=""):
 
 def stance(answer):
     """yes, no or declined, for a veteran or disability answer however it is phrased."""
+    if re.match(r"\s*i (?:do|did) not (?:fall|belong|fit) (?:in|into|to|within|under)\b", str(answer or ""), re.I):
+        return "no"
     text = str(answer or "").strip().lower().replace("’", "'")
     if _DECLINE.search(text) or re.search(r"\bnot to (?:answer|disclose|say|identify|self)|(?:do not|don't) (?:wish|want|care)", text):
         return "declined"
@@ -145,7 +164,8 @@ def disagreeing(question, answer, saved):
 def saved_match(question, saved):
     """The answer to an equivalent saved question. Nothing when saved answers disagree."""
     question = core(question)
-    found = [(old, answer.strip()) for old, answer in saved.items() if answer.strip() and same_question(question, old, answer)]
+    found = [(old, answer.strip()) for old, answer in saved.items() if re.search(r"\w", answer) and same_question(question, old, answer)]  # A lone “-” is not an answer.
+    found.sort(key=lambda pair: len(pair[0]))  # “Veteran status” is a plainer source than a page of survey text.
     agree = all(same_answer(topic(question), answer, found[0][1]) for _, answer in found)
     return found[0] if found and agree else None
 
@@ -160,7 +180,7 @@ def plain_fact(question, saved, company="", resume_text="", source=""):
         groups = {bool(re.search(r"\bnot hispanic|\bnon-?hispanic", str(value).lower())) for key, value in saved.items()
                   if re.search(r"hispanic|latin[ox]", str(value).lower())}
         return "No" if groups == {True} else ""
-    if re.fullmatch(r"(?:current |home )?location,? \(?city(?:,? (?:and |& )?state)?\)?", text):
+    if re.fullmatch(r"(?:your )?(?:current |home )?location,? \(?city(?:,? (?:and |& )?state)?\)?|your (?:current |home )?location\W*", text):
         parts = [str(saved.get(key) or "").strip() for key in ("city", "state", "country")]
         return ", ".join(parts) if all(parts) else ""
     if (re.search(r"\b(?:country|countries)\b.*\b(?:citizen|citizenship|nationality)\b|^(?:your )?(?:citizenship|nationality)$|\b(?:citizenship|nationality)\b.*\bcountry\b", text)
@@ -185,14 +205,39 @@ def plain_fact(question, saved, company="", resume_text="", source=""):
 
         now = [job for job in jobs_from_resume(resume_text) if not job.end]
         return now[0].company if len(now) == 1 else ""
+    given = {_text(key): str(value).strip().lower() for key, value in saved.items()}
+    if re.fullmatch(r"are you (?:currently |presently |physically )*(?:located|living|residing|based) in the (?:united states|u\.?s\.?a?\.?)\W*", text) and country:
+        return "Yes" if _COUNTRIES_US.fullmatch(country.strip()) else "No"
+    if re.fullmatch(r"(?:will|do) you (?:need|require) relocation (?:assistance|support)(?: (?:to|for) [^?]*\b(?:role|job|position|location)\b[^?]*)?\W*", text):
+        said = {re.match(r"yes|no|$", value)[0] if re.match(r"yes|no", value) else "" for key, value in given.items() if re.search(r"\b(?:need|require) relocation (?:assistance|support)", key)}
+        return said.pop().capitalize() if len(said) == 1 else ""
+    if re.fullmatch(r"(?:are you|would you be) (?:open|willing|able) to (?:relocation|relocating|relocate)(?: (?:if (?:the (?:role|job|position) )?(?:requires it|required|needed|necessary)|for (?:this|the) (?:role|job|position)))?\W*", text):
+        known = {value for key, value in given.items() if re.fullmatch(r"are you (?:open|willing|able) to (?:relocation|relocating|relocate)\W*", key)}
+        return known.pop().capitalize() if len(known) == 1 and known <= {"yes", "no"} else ""
+    if re.fullmatch(r"(?:do you (?:currently )?(?:have|hold) an? (?:active |current )?(?:u\.?s\.? )?(?:government )?security clearance|(?:what|which) (?:level|type) of security clearance do you (?:currently )?(?:hold|have))\W*", text):
+        # “No” to “have, or able to obtain” also says there is none now.
+        none = [value for key, value in given.items() if "clearance" in key and re.match(r"do you (?:currently )?have\b", key)]
+        return ("No security clearance" if re.match(r"what|which", text) else "No") if none and set(none) == {"no"} else ""
+    if re.fullmatch(r"(?:(?:what is |what's )?(?:your |the )?(?:desired|earliest|preferred|available|possible|earliest (?:available|possible)|desired) start(?:ing)? date|when (?:can|could|are) you (?:able to |available to )?start(?: work(?:ing)?)?|earliest date you can start)\W*", text):
+        dates = {str(value).strip() for key, value in saved.items() if re.match(r"what is (?:the|your) earliest (?:date you|(?:available |possible )?start)", _text(key))}
+        return dates.pop() if len(dates) == 1 else ""
+    if re.fullmatch(r"what (?:are|is) your (?:current )?(?:base )?salary (?:requirements?|expectations?)\W*", text):
+        return next((str(value) for key, value in saved.items() if _text(key) in {"salary expectations", "salary expectation"}), "")
     place = re.fullmatch(r"are you (?:currently |presently )?(?:located|based|living|residing) in (?:the )?(?:greater )?([a-z .,/-]+?)(?: (?:metro )?area)?\??", text)
     home = [str(saved.get(key) or "").strip().lower() for key in ("city", "state", "country")]
     if place and all(home) and not any(part in place[1] for part in home) and not re.search(
             r"\b(?:or|and|us|u\.s\.?|usa|america|country|region|zone|time|[a-z]st|[a-z]t|coast|west|southwest|az)\b", place[1]):
         return "No"
     name = (re.findall(r"[a-z0-9]{3,}", str(company).lower()) or [""])[0]
+    # “…or a subsidiary, including A, B and C”: the names are listed, so the resume can rule each of them out.
+    named = re.search(r"\b(?:subsidiar|affiliat)\w*\b[^?]*?\b(?:including|such as)\b([^?]+)", text)
+    listed_names = [part.strip(" .,") for part in re.split(r",|;|\band\b|\bor\b|\betc\b", named[1])] if named else []
+    ruled_out = bool(named) and not any(len(part) > 2 and part in resume_text.lower() for part in listed_names)
+    own = re.sub(r"\b(?:subsidiar|affiliat)\w*\b", " ", text) if ruled_out else text
+    text = re.sub(r"\bfor (?:this|our) (?:organi[sz]ation|company|employer|firm)\b", f"for {name}", text) if name else text
+    own = re.sub(r"\bfor (?:this|our) (?:organi[sz]ation|company|employer|firm)\b", f"for {name}", own) if name else own
     if (name and resume_text and re.search(rf"\b{re.escape(name)}", text) and not re.search(rf"\b{re.escape(name)}", resume_text.lower())
-            and not _OTHER_COMPANY.search(text) and re.match(r"(?:are|have|were|do) you\b", text)
+            and not _OTHER_COMPANY.search(own) and re.match(r"(?:are|have|were|do) you\b", text)
             and re.search(r"\b(?:current|former|previous|existing)(?:ly)? (?:\w+ ){0,2}(?:employee|employed|team member)|\bcurrently (?:work|employed)|\bever (?:been )?(?:worked|employed)|\bpreviously (?:been )?(?:worked|employed)", text)):
         return "No"
     return ""
@@ -234,6 +279,8 @@ def fit(answer, options):
         picks = [option for option in options if _DECLINE.search(option.lower().replace("’", "'"))]
     elif named_by_options(options) in {"Veteran status", "Disability status"} and stance(text):
         picks = [option for option in options if stance(option) == stance(text)]
+    elif text == "linkedin":
+        picks = [option for option in options if "linkedin" in option.lower()] or [option for option in options if re.search(r"\b(?:online )?job (?:boards?|sites?)\b", option, re.I)]
     elif lead := re.match(r"(yes|no)\b", text):
         picks = [option for option in options if re.match(lead[1] + r"\b", option.lower())]
     elif text in _SAME:

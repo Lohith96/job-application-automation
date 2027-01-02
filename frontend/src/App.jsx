@@ -364,6 +364,9 @@ export default function App() {
   const [applyLiveStamp, setApplyLiveStamp] = useState(0);
   const [savedApplyAnswers, setSavedApplyAnswers] = useState({});
   const [busy, setBusy] = useState("");
+  const [lastFetch, setLastFetch] = useState(() => {
+    try { return JSON.parse(localStorage.getItem("lastFetch")) || {}; } catch { return {}; }
+  });
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [includeFiltered, setIncludeFiltered] = useState(false);
@@ -597,17 +600,30 @@ export default function App() {
     }
   }
 
-  function fetchJobs() {
-    return run("Fetching LinkedIn jobs", async () => {
+  // Each search remembers how far it was fetched, also after a restart.
+  const searchKey = config ? [config.keywords, config.location, config.time_filter].join("|") : "";
+  const lastPage = lastFetch.key === searchKey ? lastFetch.page : 0;
+  const nextPage = lastPage + 1;
+
+  function fetchJobs(page = 1) {
+    return run(`Fetching LinkedIn jobs, page ${page}`, async () => {
       await api.saveConfig(config);
       const result = await api.fetchJobs({
         keywords: config.keywords,
         location: config.location,
         time_filter: config.time_filter,
+        page,
       });
+      if (result.page1_count) {
+        const reached = { key: searchKey, page };
+        setLastFetch(reached);
+        localStorage.setItem("lastFetch", JSON.stringify(reached));
+      }
       setDetailsPending(Boolean(result.details_pending));
       setNotice(
-        `Signed-in Page 1 returned ${result.page1_count} jobs; ${result.new_count} new after SQLite dedupe.`
+        result.page1_count
+          ? `Page ${page} returned ${result.page1_count} jobs; ${result.new_count} are new.`
+          : `LinkedIn has no jobs on page ${page}. You have reached the end of this search.`
       );
     });
   }
@@ -789,7 +805,7 @@ export default function App() {
   return (
     <div className="app">
       {applyState?.session_id && !["idle", "stopped"].includes(applyState.status) && (
-        <ApplyChat onJobs={() => api.jobs(true).then((jobList) => setJobs(jobList.jobs || [])).catch(() => {})} onFetch={() => { if (busy) { setNotice("Wait for the current task, then fetch jobs."); return; } navigateTo("fetch"); fetchJobs(); }} answers={applyAnswers} setAnswers={setApplyAnswers} key={applyState.session_id} state={applyState} provider={config?.ai_provider}
+        <ApplyChat onJobs={() => api.jobs(true).then((jobList) => setJobs(jobList.jobs || [])).catch(() => {})} onFetch={(page) => { if (busy) { setNotice("Wait for the current task, then fetch jobs."); return; } navigateTo("fetch"); fetchJobs(page === 0 ? nextPage : page || 1); }} answers={applyAnswers} setAnswers={setApplyAnswers} key={applyState.session_id} state={applyState} provider={config?.ai_provider}
           onUpdate={({state, applied, edits}) => {
             setApplyState(prev => prev?.session_id === state.session_id ? state : prev);
             if (state.status === "resuming") {
@@ -950,10 +966,15 @@ export default function App() {
                 <button
                   className="btn"
                   disabled={!!busy}
-                  onClick={fetchJobs}
+                  onClick={() => fetchJobs(1)}
                 >
                   Fetch Page 1
                 </button>
+                {lastPage > 0 && (
+                  <button className="btn secondary" disabled={!!busy} onClick={() => fetchJobs(nextPage)}>
+                    Fetch Page {nextPage}
+                  </button>
+                )}
               </div>
             </div>
             <div className="card">

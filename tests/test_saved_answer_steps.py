@@ -62,7 +62,7 @@ def engine(monkeypatch):
     engine._running = True
     engine._resume_sent = "Casey_resume.docx"
     engine.paused, engine.asked = [], []
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "paste")
     monkeypatch.setattr(engine, "_fill_profile", lambda page: None)
     monkeypatch.setattr("backend.apply.engine.load_apply_profile", lambda *_: {})

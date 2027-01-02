@@ -14,7 +14,7 @@ from playwright.sync_api import Error as BrowserError
 
 from ..ai.adapter import AIAdapter, AIError
 from ..ai.playbook import FORM, OPEN, STUCK, taught
-from . import lessons, pagemap, popups, resume_gate
+from . import lessons, pagemap, popups, resume_gate, rightjob
 from .commands import linked, match_option, normal
 from .steps import FINAL, NEXT, application_frames, final_control, step_signature
 
@@ -144,7 +144,7 @@ class Assistant:
     # ---- decide -----------------------------------------------------------
     def decide(self, goal, request, view, history, hints=()):
         payload = {
-            "task": "assist_step", "goal": goal, "request": request, "popup": bool(view["popup"]), "url": self.engine._page.url,
+            "task": "assist_step", "goal": goal, "job_title": self.engine._chosen_role(), "request": request, "popup": bool(view["popup"]), "url": self.engine._page.url,
             "page_map": view["map"], "page_state": view["states"], "history": history[-10:], "lessons": list(hints),
             "buttons": [{"id": item["id"], "text": "(a menu)" if item["menu"] else item["text"] or f"(no text) {item['hint']}", "disabled": item["disabled"]} for item in view["buttons"]],
             "fields": [{"id": f"f{index}", "label": field.get("label"), "kind": field.get("kind"), "required": bool(field.get("required")),
@@ -173,6 +173,9 @@ class Assistant:
         if final is not None and item["handle"].evaluate("(e, other) => e === other || e.contains(other) || other.contains(e)", final.element_handle()):
             raise Refused("that sends the application, so only the user may approve it")
         has_form = self.engine._has_application_form(page)
+        role = self.engine._chosen_role()
+        if not has_form and rightjob.opens_another(item["text"], role):
+            raise Refused(f"that opens a different job. The user chose “{role}”")
         if re.search(r"\bapply\b", caption, re.I) and (has_form or final is not None):
             raise Refused("the form is already open, so that could send the application")
         if item["submits"] and item["inputs"] >= 2 and not NEXT.fullmatch(item["text"]) and not ADDS.search(item["text"]):

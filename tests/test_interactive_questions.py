@@ -45,7 +45,7 @@ def test_assistant_ui_to_browser_follow_up(monkeypatch):
     monkeypatch.setattr(main, "ENGINE", engine)
     monkeypatch.setattr(engine, "_ai_provider", lambda: "mock")
     monkeypatch.setattr(engine, "_capture_live", lambda page: None)
-    monkeypatch.setattr(engine, "_pace", lambda: None)
+    monkeypatch.setattr(engine, "_pace", lambda **_: None)
     engine._set(status="filling", job_id="local-assistant-test")
     saved = load_answers()
     sock = socket.socket()

@@ -59,7 +59,7 @@ const genericSlider = (text) => /^(?:percent(?:age)?|slider|range|value)?(?: val
 """
 
 AGREEMENT = re.compile(
-    r"\b(?:i (?:hereby |also )?(?:agree|certify|consent|acknowledge|attest|authorize|confirm|understand|accept|have read)"
+    r"\b(?:i(?:'m|’m| am) (?:\w+ )?(?:agreeing|consenting|certifying|acknowledging|attesting|authorizing|confirming|accepting)|i (?:hereby |also )?(?:agree|certify|consent|acknowledge|attest|authorize|confirm|understand|accept|have read)"
     r"|you (?:confirm|agree|consent|certify|acknowledge)|(?:do|can|may|would) (?:you|we) (?:agree|consent|certify|acknowledge)"
     r"|(?:indicate|give|provide|confirm) your (?:agreement|consent)|(?:complete|true) and accurate)\b", re.I)
 _PERSONAL = re.compile(r"\brelocat|\btravel|\bown expense\b|\bpermission to (?:text|call|contact|message|e-?mail)|\b(?:receive|get) (?:sms|text)|\bsms\b", re.I)
@@ -106,6 +106,13 @@ def worth_asking(label):
 
 # The country menu inside a phone number box only picks the dialling code.
 PHONE_CODE = "Country phone code"
+
+
+def is_phone_code(label):
+    """Sites name the dialling code in many ways: “Phone country code”, “Country calling code”."""
+    return bool(re.fullmatch(r"(?:mobile |cell |home |primary )?(?:country phone|phone(?: number)? country|country (?:calling|dial(?:l?ing)?)|phone|(?:international )?(?:calling|dial(?:l?ing)?)) code", str(label or "").strip(" *:").lower()))
+
+
 PHONE_CODE_JS = r"""((el) => {
     if (el.closest('[data-testid="phone_number-code"]')) return true;
     if (!el.matches('select,[role=combobox],[aria-autocomplete]')) return false;
@@ -219,3 +226,16 @@ def named_question(fields, target):
 
 # A step that names no field but wants everything answered.
 ALL_NEEDED = re.compile(r"(?:complete|answer|fill (?:in|out)) all (?:of )?(?:the )?(?:required |mandatory )?(?:questions|fields)", re.I)
+
+
+_NO_AI = re.compile(
+    r"\bno (?:ai|chatgpt|llm)(?:[- ](?:generated|written))? (?:text|answers?|responses?|content|writing)\b|"
+    r"(?:do not|don't|not to|without|refrain from|avoid|never|prohibit\w*|not (?:allowed|permitted))\b[^.?!]{0,60}\b(?:ai|a\.i\.|chatgpt|llms?|artificial intelligence|generative)\b"
+    r"[^.?!]{0,60}\b(?:application|answers?|respon\w+|questions?|writ\w+)\b"
+    r"|\b(?:reject|disqualif\w+|discard)\b[^.?!]{0,40}\b(?:chatgpt|ai)\b|\b(?:chatgpt|ai)(?:-| )(?:generated|written)\b[^.?!]{0,60}\b(?:reject|disqualif|not (?:be )?(?:accept|consider))\w*"
+    r"|\b(?:write|answer) (?:this|these)(?: \w+)? (?:your|in your own)", re.I)
+
+
+def asks_for_no_ai(text):
+    """The employer wants the candidate's own words. The saved details may still be filled in, but the AI writes nothing."""
+    return bool(_NO_AI.search(re.sub(r"\s+", " ", str(text or "").replace("’", "'"))))

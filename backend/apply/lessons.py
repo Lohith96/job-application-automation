@@ -205,8 +205,8 @@ def _fresh_option(page, frame, listed, option):
     from . import controls
     from .commands import match_option
 
-    for _ in range(8):
-        page.wait_for_timeout(200)
+    for tried in range(8):
+        page.wait_for_timeout(200 if tried else 60)
         fresh = [item for item in controls.scan(frame, listed)[0] if item["fresh"] and item["caption"] and controls.usable(item)]
         captions = list(dict.fromkeys(item["caption"] for item in fresh))
         found = next((c for c in captions if c.casefold() == option.casefold()), "") or match_option(option, captions)
